@@ -89,7 +89,41 @@ def resolve(broker, run_id, binding):
             if parsed is None:
                 raise ValueError("value_source_date_invalid")
             value = parsed.isoformat()
-    return value, binding.evidence_ref, amount, {"row_key": tuple(row[k] for k in p['technical_key']), "field": field}
+    return value, binding.evidence_ref, amount, {
+        "row_key": tuple(row[k] for k in p['technical_key']), "field": field,
+        # A source null and the reviewed clearing-date absence have a known
+        # empty display in v2. Other empty strings are still actual strings.
+        "source_absence": not amount and (row[field] is None or
+            (row[field] == '' and field == p.get('clearing_date_field')))}
+
+
+def projection_null_cells(broker, run_id, presentation):
+    """Host-only rendering proof; never change a cell or projection value.
+
+    Legacy unbound tables have no such proof and keep the literal-null rule.
+    resolve checks ownership, full typed source keys and declared source fields.
+    Invalid bindings remain errors in verify and cannot acquire this proof.
+    """
+    if presentation.schema_version != '2.0':return set()
+    result=set()
+    for bi,block in enumerate(presentation.blocks):
+        if block.type != 'table':continue
+        for ri,row in enumerate(block.rows):
+            for ci,col in enumerate(block.columns):
+                if row.values[ci].zh!='' or row.values[ci].en!='':continue
+                binding=row.value_bindings.get(col.key)
+                if not binding or binding.kind!='source':continue
+                # Null display compatibility must not invent a field mapping.
+                # A different business alias needs its own reviewed mapping.
+                fold=lambda name:str(name).replace('_','').casefold()
+                if fold(col.key)!=fold(binding.source_field):continue
+                try:
+                    value,ref,amount,proof=resolve(broker,run_id,binding)
+                except ValueError:continue
+                if (proof.get('source_absence') and value=='' and row.values[ci].zh=='' and row.values[ci].en==''
+                        and ref in set(row.evidence_refs)|set(block.evidence_refs)):
+                    result.add((bi,ri,col.key))
+    return result
 
 
 def verify(broker, run_id, presentation, *, required):

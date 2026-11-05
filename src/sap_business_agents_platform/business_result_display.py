@@ -51,7 +51,8 @@ def rule_record_summary(output: Any, *, execution_status: str) -> dict:
     if rows is None:
         return {"summary_kind": "rule_check", "record_count": None, "preview_rows": [],
                 "evidence_status": "not_applicable"}
-    incomplete = output.get("source_complete") is False or output.get("evidence_complete") is False or output.get("business_complete") is False
+    from .deterministic_result import completion
+    incomplete = completion(output)["business_complete"] is False
     status = "partial" if incomplete else "available" if rows else "not_found"
     explicit = output.get("evidence_status") or output.get("status")
     if explicit in {"failed", "source_unavailable", "capability_blocked"}:
@@ -76,6 +77,15 @@ def project(result: dict, output_schema: dict) -> dict:
                        if isinstance(x, dict) and isinstance(x.get("business_report"), dict)), {})
     sources, groups = {}, {}
     blocks = presentation["blocks"]
+    from .deterministic_result import completion
+    declared = completion(workflow_output, *(result.get("rule_results") or []))
+    if declared["business_complete"] is False and (result.get("completeness") or {}).get("business_complete") is True:
+        notice = {"type": "notice", "tone": "warning", "claim_scope": "diagnostic",
+            "title": {"zh": "历史完成标记与证据不一致", "en": "Historical completion conflicts with evidence"},
+            "text": {"zh": "原试运行记录保留，但本结果仍有证据缺口，不能据此认定业务完整或取得发布资格。",
+                "en": "The original trial record is retained. Unresolved evidence gaps mean this result does not prove business completeness or publication eligibility."}}
+        if not any(b.get("title") == notice["title"] for b in blocks):
+            blocks.insert(0, notice)
 
     def add_source(index: int, rows: list, schemas: dict, *, groupable: bool = False):
         block = blocks[index]
@@ -111,6 +121,22 @@ def project(result: dict, output_schema: dict) -> dict:
     record_schema = properties.get("records") or {}
     item_properties = (record_schema.get("items") or {}).get("properties") or {}
     records = report.get("records")
+    # Older saved reports legitimately used `columns`; the execution renderer
+    # did not produce their main table. Restore a display-only projection from
+    # saved, schema-declared records. Never rewrite the stored report or verdict.
+    from .deterministic_result import record_columns
+    declared_columns = record_columns(report)
+    if (isinstance(records, list) and records and visible(record_schema)
+            and report.get("display_records") is not False and declared_columns
+            and item_properties and all(c.get("key") in item_properties for c in declared_columns)
+            and not any(block.get("title", {}).get("zh") == "业务记录" for block in blocks
+                        if isinstance(block.get("title"), dict))):
+        columns = [{**c, "label": pair(item_properties[c["key"]].get("title") or c.get("label") or c["key"]),
+                    "format": c.get("format") or "text"} for c in declared_columns if visible(item_properties[c["key"]])]
+        if columns:
+            blocks.append({"type": "table", "title": {"zh": "业务记录", "en": "Business records"},
+                "claim_scope": "customer_business_fact", "columns": columns, "rows": [],
+                "total_rows": len(records), "source_complete": (result.get("completeness") or {}).get("source_complete")})
     if (visible(record_schema) and report.get("display_records") is not False
             and isinstance(records, list) and all(isinstance(r, dict) for r in records)):
         for index, block in enumerate(blocks):
@@ -118,7 +144,8 @@ def project(result: dict, output_schema: dict) -> dict:
             if block.get("type") != "table" or not columns or not all(c.get("key") in item_properties and visible(item_properties[c["key"]]) for c in columns):
                 continue
             # Identify the exact saved public table, not a similarly shaped table.
-            matched = bool(report.get("record_columns") and block.get("title") in [pair("业务记录"), {"zh": "业务记录", "en": "Business records"}])
+            from .deterministic_result import record_columns
+            matched = bool(record_columns(report) and block.get("title") in [pair("业务记录"), {"zh": "业务记录", "en": "Business records"}])
             for table in report.get("evidence_tables", []) + report.get("action_tables", []):
                 if (table.get("rows") == records and pair(table.get("title")) == block.get("title")
                         and [c.get("key") for c in table.get("columns", [])] == [c.get("key") for c in columns]):

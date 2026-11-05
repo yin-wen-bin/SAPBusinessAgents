@@ -68,6 +68,28 @@ function Write-JsonAtomic {
     Move-Item -LiteralPath $temporary -Destination $Path -Force
 }
 
+function Invoke-ActiveLauncher {
+    param([string]$Python, [string[]]$Arguments)
+    $savedPreference = $ErrorActionPreference
+    $exitCode = -1
+    try {
+        # Windows PowerShell wraps native stderr in ErrorRecord objects. Stream
+        # both channels to the existing log without treating stderr as exit.
+        $ErrorActionPreference = 'Continue'
+        $global:LASTEXITCODE = -1
+        & $Python @Arguments 2>&1 | ForEach-Object {
+            $line = [string]$_
+            Add-Content -LiteralPath $LauncherLog -Value $line -Encoding UTF8
+            Write-Host $line
+        }
+        $exitCode = $global:LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $savedPreference }
+    if ($exitCode -ne 0) {
+        throw "Activated-version startup failed (exit $exitCode). Actual output: $LauncherLog"
+    }
+}
+
 function Invoke-StartupPhase {
     param([string]$Name, [scriptblock]$Action)
     $script:CurrentPhase = $Name
@@ -561,8 +583,7 @@ try {
         if ($NoBrowser) { $launcherArguments += '--no-browser' }
         if ($Dev) { $launcherArguments += '--dev' }
         if ($VerifyReuseOnly) { $launcherArguments += '--reuse-only' }
-        & $PlatformPython @launcherArguments
-        if ($LASTEXITCODE -ne 0) { throw 'Version-aware startup failed; existing tasks were not cancelled. Review the startup log.' }
+        Invoke-ActiveLauncher -Python $PlatformPython -Arguments $launcherArguments
         return
     }
     Invoke-StartupPhase -Name "preflight" -Action {

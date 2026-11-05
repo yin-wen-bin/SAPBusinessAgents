@@ -40,12 +40,48 @@ business requirement, not read authorization. A ledger restriction must also sat
 original frozen input scope and provider metadata. `current` configuration applicability
 must not be used to claim a historical posting-date conclusion.
 
+`categories` declares required business coverage, not the set of possible output enum
+values. The formal-acceptance readiness check compares the declared material sources'
+reviewed view and coverage before Runtime preparation or baseline dispatch. For example,
+an account-item source without balance-carryforward coverage cannot meet a contract
+requiring that category. Identifier-only lookups do not claim material item coverage.
+The check reports the missing categories; it never deletes requirements, adds a source,
+changes a saved revision or starts a model to repair the definition.
+
 Declare `record_kind` as a schema-typed fact with the reviewed enum. Keep source rows
 represented at the declared grain; projection validation rejects dropped rows and category
 relabeling. Multi-ledger scalar decimal totals are rejected; keep ledger-separated measures.
 Multiple source views or overlapping scopes need a reviewed mapping: the platform does
 not invent one or accept "take the last result". Unknown classifications/configuration
 time, missing keys, conflicting records and unproved coverage remain explicit blockers.
+
+For a full confirmed scope plus supplementary reads of that **same registered source**,
+the shared Broker can produce an owned population receipt. The primary must match the
+existing confirmed-scope parser, not simply be the latest or largest response. Every
+supplement must preserve the primary predicates, be complete, use the same technical
+key, contain only primary keys and agree on all shared raw facts and classification.
+Limits, duplicate/missing keys, cross-source joins and conflicts remain blocked. The
+receipt binds the original evidence hashes, plans, question, assessments and full key
+set. It does not union/deduplicate rows or authorize reads. Validation and final handoff
+recompute it; changed evidence requires a new report validation. Historical readers use
+only the matching server-owned accepted envelope, without rewriting original calls.
+
+## Canonical null display and repair feedback
+
+Projection null is distinct from a blank string, zero, missing field or translated
+"unknown". Legacy unbound acceptance tables must display the literal `null` in both
+locales. A v2 source-bound cell retains its exact source display. The host recognizes
+an empty display as null **only** when its owned full-key binding proves a source null
+or the registered source's absent clearing date; other blank strings get no exception.
+The typed projection is never changed. This reconciles value verification and visible
+projection checks without dropping either check or repairing model input.
+
+Record mismatch feedback identifies the locale, report cell, projection field and
+expected type, without reflecting customer row values. Gap codes must remain explicit
+canonical key-value entries in both locales; prose alone is insufficient. Missing-gap
+feedback points to the exact projection entry. Shared instructions and error feedback
+give the same rendering requirements to Codex and WorkBuddy. Neither an accepted shape
+nor a corrected display is a business PASS or permission to ignore missing coverage.
 
 Existing stored manifests, trials, Campaign reports and PASS are not migrated or rewritten.
 An old financial draft without this reviewed definition must be revised and trialled before

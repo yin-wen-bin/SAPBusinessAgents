@@ -118,6 +118,7 @@ def test_advisory_fixed_agent_policy_executes_without_codex_and_records_guidance
             "fixture",
             relationship_policy_value=ADVISORY_RELATIONSHIP_POLICY,
             relationship_advisories=advisories,
+            call_id="call_advisory",
         )
 
         assert output["ok"] is True

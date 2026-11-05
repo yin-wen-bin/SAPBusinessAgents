@@ -59,7 +59,7 @@ def report(store, task_id):
     update = task.get("application", {}).get("startup_update")
     if update:
         lines.append("启动更新登记：" + update["status"] + (" · " + update["code"] if update.get("code") else "")
-                     + "。登记成功表示下次普通启动可受控激活，不代表正式 API 已切换。")
+                     + "。登记成功后仍需在获授权的上线任务中显式激活；普通启动不会应用更新，不代表正式 API 已切换。")
     if coverage_gaps:
         lines.extend(["", "未覆盖操作：" + "、".join(f"{gap['feature']}/{gap['operation']}" for gap in coverage_gaps)])
     atomic_bytes(store.task_dir(task_id) / "report.md", ("\n".join(lines) + "\n").encode("utf-8"))

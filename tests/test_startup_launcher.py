@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -137,3 +138,32 @@ def test_launcher_parses_in_windows_powershell() -> None:
     )
 
     assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+@pytest.mark.skipif(shutil.which('powershell.exe') is None, reason='Windows PowerShell is unavailable')
+@pytest.mark.parametrize('exit_code', [0, 7])
+def test_parameter_launcher_keeps_actual_child_stdout_stderr_and_exit(tmp_path, exit_code):
+    source = LAUNCHER.read_text(encoding='utf-8')
+    helper = source[source.index('function Invoke-ActiveLauncher'):source.index('function Invoke-StartupPhase')]
+    child = tmp_path / 'fake-start.py'
+    child.write_text('import sys\nprint("startup_fixture_progress", flush=True)\n'
+        'print("startup_fixture_not_ready", file=sys.stderr, flush=True)\n'
+        f'sys.exit({exit_code})\n', encoding='utf-8')
+    log = tmp_path / 'launcher.log'
+    harness = tmp_path / 'harness.ps1'
+    quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+    harness.write_text("$ErrorActionPreference='Stop'\n" + helper + '\n'
+        f'$LauncherLog={quote(log)}\n'
+        'try {\n'
+        f'  Invoke-ActiveLauncher -Python {quote(sys.executable)} -Arguments @(\'-I\',\'-B\',{quote(child)})\n'
+        f'  if ({exit_code} -ne 0) {{ throw "nonzero child was accepted" }}\n'
+        '} catch {\n'
+        f'  if ({exit_code} -eq 0 -or $_.Exception.Message -notmatch "exit {exit_code}") {{ throw }}\n'
+        '}\n'
+        'if ($ErrorActionPreference -ne \'Stop\') { throw "error preference leaked" }\n', encoding='utf-8')
+    result = subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(harness)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stdout + result.stderr
+    content = log.read_text(encoding='utf-8-sig')
+    assert 'startup_fixture_progress' in content and 'startup_fixture_not_ready' in content
+    assert 'startup_fixture_progress' in result.stdout and 'startup_fixture_not_ready' in result.stdout

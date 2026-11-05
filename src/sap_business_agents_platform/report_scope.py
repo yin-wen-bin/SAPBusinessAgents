@@ -86,7 +86,7 @@ def same_filters(plan, read_scope, question, answer, frozen=None):
             and not plan.get("top") and not plan.get("tuple_filters") and not plan.get("filter_from_previous"))
 
 
-def assess_coverage(broker, run_id, presentation, prior_issues=()):
+def scope_for_run(broker,run_id):
     from .runtime_query_contract import ReadScope
     run = broker.store.get_run(run_id)
     answer = confirmed_scope(run)
@@ -98,6 +98,11 @@ def assess_coverage(broker, run_id, presentation, prior_issues=()):
         from datetime import date
         scope = SimpleNamespace(constraints=saved['constraints'], unresolved=saved['unresolved'],
                                 bounds=[{**b, 'day': date.fromisoformat(b['day'])} for b in saved['bounds']])
+    return run,answer,scope
+
+
+def assess_coverage(broker, run_id, presentation, prior_issues=()):
+    run,answer,scope=scope_for_run(broker,run_id)
     used = refs_in_report(presentation)
     calls = broker.store.list_harness_tool_calls(run_id)
     # A late verified proof is append-only. Coverage must use the same fresh

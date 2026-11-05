@@ -991,6 +991,15 @@ def _acceptance_prompt(case: CanonicalTestCase, contract: JsonObject) -> str:
             + json.dumps(contract["source_semantics"], ensure_ascii=False)
             + ". Retain all source rows and their proved economic kinds. Keep carryforward, posted balances and noted requests separate; "
               "never add ledgers together, remove date conditions, drop rows or switch sources merely to obtain MATCH.")
+    if contract.get("business_definition_requirements"):
+        policies = [{k: v for k, v in p.items() if k not in {"system_context_digest", "review_reference", "review_sha256"}}
+                    for p in contract.get("business_definition_policies") or []]
+        instructions.append("- Frozen deployment-reviewed business definitions (not candidate answers): "
+            + json.dumps(policies, ensure_ascii=False)
+            + ". Apply only within their exact source/company/historical scope. Unmatched, missing or ambiguous facts stay unknown. "
+              "Observed RE/Y1 reads are supplementary subsets, not an exhaustive invoice definition. "
+              "The platform independently verifies invoice_scope_status and open_invoice_count from the owned full population; "
+              "text claims or a successful SDK response cannot replace this proof.")
     return f"{case.question['en']}\n\n" + "\n".join(instructions)
 
 
@@ -1014,6 +1023,9 @@ def _projection_spec(contract: JsonObject) -> JsonObject:
         else "none"
     )
     return AcceptanceProjectionSpec(
+        business_definition_requirements=list(contract.get("business_definition_requirements") or []),
+        business_definition_digest=contract.get("business_definition_digest"),
+        business_definition_keys=list(contract.get("business_keys") or []) if contract.get("business_definition_requirements") else [],
         source_semantics=contract.get("source_semantics"),
         integer_fields=list(contract.get("integer_fields") or []),
         enum_values=contract.get("enum_values") or {},

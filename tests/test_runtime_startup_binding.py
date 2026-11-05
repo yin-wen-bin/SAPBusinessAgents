@@ -171,11 +171,16 @@ def test_codex_saved_binding_and_event_cleanup_do_not_depend_on_other_default(tm
     atomic(settings.data_root / 'sdk-runtimes/authentication.json', {'version': 1, 'accounts': {
         'codex': {'revision': 2, 'status': 'authenticated', 'authenticated': True}}, 'operations': {}})
     auth = RuntimeAuthenticationService(settings.data_root / 'sdk-runtimes', {'codex': SimpleNamespace(context=lambda: {})})
+    lookups = []
     class Manager:
         default_provider_id = 'workbuddy'
         authentication_service = auth
         def runtime_snapshot(self, provider):
             pytest.fail('Saved Codex task must not read the disabled WorkBuddy default')
+        def runtime_snapshot_for_model(self, provider, model):
+            assert (provider, model) == ('codex', snapshot['model'])
+            lookups.append((provider, model))
+            return dict(snapshot)
     trace = []
     @contextmanager
     def bind(sink):
@@ -204,6 +209,7 @@ def test_codex_saved_binding_and_event_cleanup_do_not_depend_on_other_default(tm
     else:
         asyncio.run(coordinator._execute_free_query('codex-offline'))
     assert trace == ['events_entered', 'codex_harness', 'events_exited']
+    assert lookups and all(value == ('codex', snapshot['model']) for value in lookups)
     assert router.current_provider_id == 'workbuddy'
     assert router._authentication_snapshot.get() is None
     assert store.get_run('codex-offline').runtime.model == 'codex-frozen'

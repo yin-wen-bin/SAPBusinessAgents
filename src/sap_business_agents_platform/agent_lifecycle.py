@@ -1365,10 +1365,14 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
                 schema_complete = True
             except WorkflowError:
                 schema_complete = False
+        from .deterministic_result import completion
+        declared = completion(result.workflow_output, *(getattr(result, "rule_results", []) or [])) if result else {}
         complete = bool(
             result
             and result.completeness.source_complete
             and result.completeness.business_complete
+            and declared.get("business_complete") is not False
+            and declared.get("source_complete") is not False
         )
         from .authoring_checks import trial_business_output_summary
 
@@ -1416,9 +1420,14 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
                 "timeout_seconds", self.settings.deterministic_run_seconds
             ),
             **business_output,
-            "source_complete": bool(result and result.completeness.source_complete),
-            "evidence_complete": bool(result and isinstance(result.workflow_output, dict) and result.workflow_output.get("evidence_complete", result.completeness.business_complete)),
-            "business_complete": bool(result and result.completeness.business_complete),
+            "source_complete": bool(result and result.completeness.source_complete and declared.get("source_complete") is not False),
+            "evidence_complete": bool(result and result.completeness.source_complete
+                and declared.get("evidence_complete", None) is not False
+                and (declared.get("evidence_complete") is True or complete)),
+            "business_complete": complete,
+            "missing_evidence": sorted(set((list(result.completeness.missing_evidence)
+                if result and hasattr(result.completeness, "missing_evidence") else [])
+                + declared.get("missing_evidence", []))),
             "errors": run_errors,
         }
         from .acceptance_contract import readiness, result_payload

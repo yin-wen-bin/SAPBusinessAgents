@@ -57,7 +57,7 @@ def valid_receipt(receipt, source, *, run_id, binding, known_refs):
         for a,b in zip(before,after))
 
 
-def effective_assessments(calls, receipts, *, run_id, binding):
+def effective_assessments(calls, receipts, *, run_id, binding, population=None):
     """Return a projection; neither original calls nor receipts are modified."""
     from .source_semantics import plan_context, issue
     by_id = {c.get('call_id'):c for c in calls}
@@ -76,10 +76,19 @@ def effective_assessments(calls, receipts, *, run_id, binding):
             continue
         replaced[key] = receipt['after']
     contexts = []
+    by_call = {}
     for call in calls:
         if not call.get('evidence_ref'): continue
         actual = replaced.get(call.get('call_id'), assessment(call))
-        contexts.extend(copy.deepcopy(actual) if actual else plan_context((call.get('input') or call.get('safe_input') or {}).get('plan') or {}))
+        values=copy.deepcopy(actual) if actual else plan_context((call.get('input') or call.get('safe_input') or {}).get('plan') or {})
+        contexts.extend(values)
+        if values:by_call[call['call_id']]=values
+    if population is not None and not invalid:
+        from .source_population import mapped_contexts
+        mapped=mapped_contexts(calls,by_call,population,run_id=run_id,binding=binding)
+        if mapped is None:
+            contexts.append({'business_complete':False,'issues':[issue('source_join_mapping_unproven','/records')]})
+        else:contexts=mapped
     if invalid:
         contexts.append({'business_complete':False,'issues':[issue('source_reassessment_invalid','/source_semantics')]})
     return list({_digest(c):c for c in contexts}.values())

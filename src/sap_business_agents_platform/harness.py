@@ -1499,11 +1499,18 @@ class HarnessToolBroker:
         calls, _ = self.snapshot(run_id)
         configurations = self._configuration_proofs(run_id, contract=contract)
         receipts = []
-        if configurations:
-            state = self.store.get_harness_state(run_id)
+        population = None
+        state = self.store.get_harness_state(run_id)
+        definition = (state.get('acceptance_spec') or {}).get('source_semantics')
+        eligible = [c for c in self.store.list_harness_tool_calls(run_id)
+            if c.get('tool_name') == 'sap_query_execute' and c.get('status') == 'completed'
+            and (c.get('output') or {}).get('ok') is True and c.get('evidence_ref')
+            and (c.get('output') or {}).get('source_semantics')]
+        map_population = definition is not None and len(eligible) > 1
+        sources = []
+        if configurations or map_population:
             frozen = state['source_semantics_catalog']
-            definition = (state.get('acceptance_spec') or {}).get('source_semantics')
-            raw_calls = self.store.list_harness_tool_calls(run_id)
+            raw_calls = eligible
             for source in raw_calls:
                 plan = (source.get('safe_input') or {}).get('plan') or {}
                 if (source.get('tool_name') != 'sap_query_execute' or source.get('status') != 'completed'
@@ -1522,12 +1529,29 @@ class HarnessToolBroker:
                     and source['output'].get('source_complete') is True,
                     configurations=configurations, definition=definition)
                 after = _safe_public([public_assessment(result)], preserve_rows=True)
-                after[0]['source_evidence_ref'] = source['evidence_ref']
-                receipts.append(make_receipt(run_id=run_id, binding=contract['digest'], source=source,
-                    after=after, configurations=configurations, definition=definition))
+                if configurations:
+                    after[0]['source_evidence_ref'] = source['evidence_ref']
+                    receipts.append(make_receipt(run_id=run_id, binding=contract['digest'], source=source,
+                        after=after, configurations=configurations, definition=definition))
+                elif after != source['output']['source_semantics']:
+                    from .runtime_contract import RuntimeContractError
+                    raise RuntimeContractError('source_population_assessment_changed')
+                if map_population:
+                    snapshot_call = next(c for c in calls if c['call_id'] == source['call_id'])
+                    sources.append({'call': snapshot_call, 'raw': raw, 'rows': rows,
+                                    'contexts': after, 'details': result})
                 if len(receipts) > 200:
                     from .runtime_contract import RuntimeContractError
                     raise RuntimeContractError('source_reassessment_limit_exceeded')
+            if map_population:
+                from .report_scope import scope_for_run, same_filters
+                from .source_population import make_population
+                run, answer, scope = scope_for_run(self,run_id)
+                primary_refs = {s['call']['evidence_ref'] for s in sources
+                    if same_filters((s['call'].get('input') or {}).get('plan') or {}, scope, run.query or '', answer, frozen)}
+                population = make_population(run_id=run_id,binding=contract['digest'],
+                    question_digest=_json_fingerprint({'query':run.query,'input':run.input}),
+                    sources=sources,primary_refs=primary_refs)
         # Stop/cancel/config changes cannot acquire a late report receipt.
         if for_handoff:
             # Native cleanup closes SDK/tool capabilities before finalization.
@@ -1541,19 +1565,26 @@ class HarnessToolBroker:
         if self.report_contract(run_id)['digest'] != contract['digest']:
             raise ReportContractError()
         envelope = {'run_id':run_id,'binding':contract['digest'],'receipts':receipts}
-        return effective_assessments(calls, receipts, run_id=run_id, binding=contract['digest']), envelope
+        if population is not None:envelope['population']=population
+        return effective_assessments(calls, receipts, run_id=run_id, binding=contract['digest'],population=population), envelope
 
     def assert_source_reassessment_current(self, run_id, *, validation_ref=None):
         """A report validated before later evidence cannot silently close a run."""
-        _, expected = self.source_reassessment(run_id, for_handoff=True)
+        contexts, expected = self.source_reassessment(run_id, for_handoff=True)
         accepted = next((c.get('output') or {} for c in reversed(self.store.list_harness_tool_calls(run_id))
             if c.get('tool_name') == 'sap_final_report_validate' and c.get('status') == 'completed'
             and (c.get('output') or {}).get('ok') is True
             and (validation_ref is None or (c.get('output') or {}).get('validation_ref') == validation_ref)), {})
         saved = accepted.get('_source_reassessment')
-        if (saved or expected['receipts']) and saved != expected:
+        if (saved or expected['receipts'] or expected.get('population')) and saved != expected:
             from .runtime_contract import RuntimeContractError
             raise RuntimeContractError('source_reassessment_required')
+        spec = self.store.get_harness_state(run_id).get("acceptance_spec") or {}
+        if spec.get("business_definition_requirements"):
+            from .business_definitions import projection_issues
+            if projection_issues(self, run_id, spec, accepted.get("_validated_acceptance_projection"), contexts, expected):
+                from .runtime_contract import RuntimeContractError
+                raise RuntimeContractError("business_definition_revalidation_required")
 
     def _calculate_money(self, run_id, evidence_ref):
         from .runtime_money import calculate, reject
@@ -2259,11 +2290,15 @@ class HarnessToolBroker:
         if spec is not None:
             issues.extend(validate_projection(spec, projection, known))
             if not issues:
-                issues.extend(visible_projection_issues(spec, projection, report))
+                from .report_verification import projection_null_cells
+                issues.extend(visible_projection_issues(spec, projection, report,
+                    source_null_cells=projection_null_cells(self,run_id,presentation)))
             from .source_semantics import contexts_from_run, comparison_issues, projection_issues
             contexts = source_contexts
             issues.extend(comparison_issues(contexts, contexts, spec.get("source_semantics")))
             issues.extend(projection_issues(projection, contexts, spec.get("source_semantics")))
+            from .business_definitions import projection_issues as definition_projection_issues
+            issues.extend(definition_projection_issues(self, run_id, spec, projection, contexts, reassessment))
         elif "acceptance_projection" in arguments:
             issues.append({"code": "acceptance_projection_not_requested", "path": "/acceptance_projection",
                 "expected": "absent", "actual_type": "object" if isinstance(projection, dict) else "null",
@@ -2333,7 +2368,7 @@ class HarnessToolBroker:
                 budget = self.budget_snapshot(run_id)
                 self.store.update_harness_state(run_id, {"terminal_handoff_elapsed_deadline": min(
                     budget["hard_limit_seconds"], self._elapsed_seconds(run_id) + budget["finalization_seconds_reserved"])})
-            if reassessment['receipts']:
+            if reassessment['receipts'] or reassessment.get('population'):
                 output['_source_reassessment'] = reassessment
                 output['source_reassessment_refs'] = [r['receipt_ref'] for r in reassessment['receipts']]
             output["validated_report"] = {**presentation.model_dump(mode="json"),

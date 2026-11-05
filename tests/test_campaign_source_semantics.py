@@ -129,9 +129,18 @@ def test_campaign_admission_to_true_source_guard_and_comparison(tmp_path, monkey
             error.detail = {'validation_issues':checked['validation_issues']}
             raise error
         context['thread_id'] = 'offline-thread'
-        return RuntimeResult({'status':'completed','intent':'read','clarification_question':'','input_kind':None,'input_field':None,
+        payload={'status':'completed','intent':'read','clarification_question':'','input_kind':None,'input_field':None,
             'summary':text('Offline only'),'source_complete':True,'business_complete':True,'missing_evidence':[],
-            'evidence_refs':refs,'executed_plans':[],'presentation':checked['validated_report'],'acceptance_projection':projection},
+            'evidence_refs':refs,'executed_plans':[],'presentation':checked['validated_report'],'acceptance_projection':projection}
+        # The simulated vendor must follow the frozen terminal protocol too.
+        # v2 uses clarification tools, not the three legacy terminal fields.
+        version=store.get_harness_state(rid).get('terminal_protocol',1)
+        if version==2:
+            for key in ('clarification_question','input_kind','input_field'):payload.pop(key)
+        from sap_business_agents_platform.runtime_harness_contract import terminal_schema
+        from jsonschema import Draft202012Validator
+        Draft202012Validator(terminal_schema(store.get_harness_state(rid)['acceptance_spec'],version=version)).validate(payload)
+        return RuntimeResult(payload,
             RuntimeSession(provider,'offline-thread'),cleanup_complete=True)
     monkeypatch.setattr(CodexHarnessDriver,'harness_turn',native)
     monkeypatch.setattr(WorkBuddyHarnessDriver,'harness_turn',native)

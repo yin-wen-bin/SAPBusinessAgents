@@ -1,4 +1,4 @@
-"""Register only exact, completed auto-test applications for the next startup."""
+"""Register exact completed applications for explicit activation, not opening."""
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -31,6 +31,13 @@ def test_completed_exact_application_publishes_proof_without_activation(applied)
     assert len(calls)==1 and calls[0][2]['passed'] is True
     proof=calls[0][2]['evidence']
     assert len(proof)==1 and (store.repository/next(iter(proof))).is_file()
+
+
+def test_report_does_not_tell_users_ordinary_start_activates_proposal():
+    from sap_business_agents_test_agent import report
+    source=Path(report.__file__).read_text(encoding='utf-8')
+    assert '普通启动不会应用更新' in source
+    assert '下次普通启动可受控激活' not in source
 
 
 @pytest.mark.parametrize('failure',['phase','final','patch','regression','failed_case','source','implementation'])

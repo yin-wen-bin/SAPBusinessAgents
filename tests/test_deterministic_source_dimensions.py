@@ -69,7 +69,7 @@ def test_engine_compiles_before_provider_validation_and_keeps_failure_gate(metad
         store=SimpleNamespace(append_event=lambda *a: None, get_harness_state=lambda *a: {}),
         relationships=SimpleNamespace(validate_plans=lambda *a: []))
     rendered = {"plan": legacy_plan()}
-    request = RunCoordinator._execute_step(owner, "offline", {"id": "collect", "executor": "sap_read", "operation": "execute_plan"}, rendered, "unchanged business scope")
+    request = RunCoordinator._execute_step(owner, "offline", {"id": "collect", "executor": "sap_read", "operation": "execute_plan"}, rendered, "unchanged business scope", call_id="offline-call")
     if metadata_available:
         assert asyncio.run(request)["ok"]
     else:

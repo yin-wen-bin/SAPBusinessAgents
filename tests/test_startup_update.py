@@ -194,14 +194,19 @@ def test_wrong_actual_health_cannot_mark_update_complete(target):
 
 
 @pytest.mark.parametrize('maintenance',[[],['--restart']])
-def test_start_and_restart_automatically_apply_one_verified_proposal(target,monkeypatch,maintenance):
+def test_start_and_restart_leave_verified_proposal_for_explicit_activation(target,monkeypatch,maintenance):
     calls=[]
+    original=target.path.read_bytes()
     monkeypatch.setattr(simple,'resolve',lambda root:(Path('bound-python.exe'),Path('frozen.py')))
     monkeypatch.setattr(simple.subprocess,'call',lambda argv,**kwargs:calls.append(argv) or 0)
-    monkeypatch.setattr(simple,'simple_start',lambda *args:pytest.fail('Must finish the update before opening'))
+    monkeypatch.setattr(simple,'simple_start',lambda *args:calls.append('fast_start') or 0)
     assert simple.main(['ensure','--root',str(target.root),'--no-browser',*maintenance])==0
-    assert len(calls)==1 and 'apply' in calls[0] and '--no-browser' in calls[0]
-    assert ('--restart' in calls[0])==bool(maintenance)
+    assert len(calls)==1
+    if maintenance:
+        assert 'frozen.py' in calls[0] and '--restart' in calls[0] and 'apply' not in calls[0]
+    else:
+        assert calls==['fast_start']
+    assert target.path.read_bytes()==original and target.events==[]
 
 
 def test_completed_update_is_not_reapplied_after_normal_agent_publication(target,monkeypatch):
@@ -215,14 +220,15 @@ def test_completed_update_is_not_reapplied_after_normal_agent_publication(target
     assert simple.main(['ensure','--root',str(target.root)])==0 and calls==['fast_start']
 
 
-def test_frontend_only_verified_update_also_enters_activation(target,monkeypatch):
+def test_frontend_only_verified_update_does_not_change_ordinary_start(target,monkeypatch):
     target.api['source_digest']=target.manifest['digest']
     update.atomic(target.root/'.local-data/startup-api-current.json',target.api)
     calls=[]
     monkeypatch.setattr(simple,'resolve',lambda root:(Path('python.exe'),Path('frozen.py')))
-    monkeypatch.setattr(simple.subprocess,'call',lambda argv,**kwargs:calls.append(argv) or 0)
+    monkeypatch.setattr(simple.subprocess,'call',lambda *args,**kwargs:pytest.fail('No implicit frontend activation'))
+    monkeypatch.setattr(simple,'simple_start',lambda *args:calls.append('fast_start') or 0)
     assert simple.main(['ensure','--root',str(target.root)])==0
-    assert len(calls)==1 and 'apply' in calls[0]
+    assert calls==['fast_start'] and target.events==[]
 
 
 def test_another_launcher_completion_is_reused_without_build_or_switch(target,monkeypatch):
@@ -243,11 +249,33 @@ def test_reuse_only_never_applies_queued_update(target,monkeypatch):
     assert simple.main(['ensure','--root',str(target.root),'--reuse-only'])==0
 
 
-def test_updater_edit_before_start_is_rejected_without_executing_it(target,monkeypatch):
+def test_updater_edit_does_not_break_open_but_explicit_activation_still_rejects_it(target,monkeypatch):
     (target.root/'scripts/startup-update.py').write_text('raise AssertionError("unverified code")')
+    calls=[]
     monkeypatch.setattr(simple,'resolve',lambda root:(Path('python.exe'),Path('frozen.py')))
-    with pytest.raises(ValueError,match='verifier_changed'):
-        simple.main(['ensure','--root',str(target.root)])
+    monkeypatch.setattr(simple,'simple_start',lambda *args:calls.append('fast_start') or 0)
+    assert simple.main(['ensure','--root',str(target.root)])==0 and calls==['fast_start']
+    with pytest.raises(ValueError,match='source_changed'):
+        update.apply(target.root,target.path,boot=target.boot)
+    assert target.events==[]
+
+
+def test_completed_old_update_cannot_break_later_active_code(target,monkeypatch):
+    update.apply(target.root,target.path,boot=target.boot)
+    assert update.consumed(target.root,target.value)
+    target.api['source_digest']='c'*64
+    update.atomic(target.root/'.local-data/startup-api-current.json',target.api)
+    (target.root/'src/app.py').write_text('later_verified_release=3')
+    original=target.path.read_bytes()
+    calls=[]
+    monkeypatch.setattr(simple,'resolve',lambda root:(Path('bound-python.exe'),Path('frozen.py')))
+    monkeypatch.setattr(simple,'simple_start',lambda *args:calls.append('fast_start') or 0)
+    monkeypatch.setattr(simple.subprocess,'call',lambda *a,**k:pytest.fail('Do not replay historical deployment'))
+    assert simple.main(['ensure','--root',str(target.root)])==0
+    assert calls==['fast_start'] and target.path.read_bytes()==original
+    # The explicit updater retains its strict source/evidence binding.
+    with pytest.raises(ValueError,match='source_changed'):
+        update.apply(target.root,target.path,boot=target.boot)
 
 
 def test_verification_uses_real_pytest_result_and_never_registers_failure(tmp_path,monkeypatch):

@@ -1,4 +1,4 @@
-"""Publish a startup proposal after verified application; never activate here."""
+"""Publish a verified proposal for explicit activation; never activate here."""
 from __future__ import annotations
 
 import hashlib

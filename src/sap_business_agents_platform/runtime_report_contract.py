@@ -23,8 +23,10 @@ CHECKER_FILES = ("models.py", "acceptance_projection.py", "harness.py",
                 "runtime_query_contract.py", "runtime_money.py", "source_semantics.py", "source_reassessment.py", "runtime_evidence_bindings.py",
                 "runtime_harness_contract.py", "runtime_harness_result.py", "runtime_terminal_contract.py", "mcp_server.py")
 CHECKER_FILES += ("report_verification.py", "report_scope.py", "runtime_relations.py")
+CHECKER_FILES += ("source_population.py",)
 CHECKER_FILES += ("runtime_strict_schema.py",)
 CHECKER_FILES += ("runtime_query_clock.py", "financial_classification.py")
+CHECKER_FILES += ("business_definitions.py", "../../config/business-definitions.json")
 
 
 def checker_binding():
@@ -104,7 +106,14 @@ def acceptance_display_instructions() -> str:
         "Use friendly bilingual labels, but value.zh and value.en must both contain the same "
         "canonical value: raw status identifier, lowercase true/false for booleans, literal null "
         "for unknown, and exact numeric strings for numeric metrics. Do not translate these "
-        "values or add units. Derive all conclusions from this run's owned evidence; rendering "
+        "values or add units. For projection record tables use literal null for an unknown, "
+        "except a v2 source-bound cell must retain the exact owned source display: an empty "
+        "source null or reviewed absent clearing date stays an empty string. The platform must "
+        "prove that absence from the full owned source key and field; a generic blank or missing "
+        "binding cannot stand for null. Do not change a typed projection null to an empty string. "
+        "Render each evidence_gap_codes item as a visible key_value entry whose value.zh and value.en "
+        "both equal the exact code; a translated bullet or prose alone does not satisfy this contract. "
+        "Derive all conclusions from this run's owned evidence; rendering "
         "a projection value does not prove it or permit changing an unknown flag to true."
     )
 

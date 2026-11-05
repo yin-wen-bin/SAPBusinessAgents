@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import re
+from collections import Counter
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
@@ -32,9 +33,17 @@ class AcceptanceProjectionSpec(BaseModel):
         default=None, max_length=20
     )
     source_semantics: dict[str, Any] | None = None
+    business_definition_requirements: list[str] = Field(default_factory=list, max_length=20)
+    business_definition_digest: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
+    business_definition_keys: list[str] = Field(default_factory=list, max_length=20)
 
     @model_validator(mode="after")
     def check_fields(self) -> "AcceptanceProjectionSpec":
+        if (len(set(self.business_definition_requirements)) != len(self.business_definition_requirements)
+                or any(not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", v) for v in self.business_definition_requirements)
+                or self.business_definition_requirements and (not self.business_definition_digest
+                    or not self.business_definition_keys or not set(self.business_definition_keys) <= set(self.record_fields))):
+            raise ValueError("business_definition_projection_invalid")
         from .source_semantics import definition_issues
         if definition_issues(self.source_semantics):
             raise ValueError("source_scope_definition_invalid")
@@ -248,7 +257,7 @@ def validate_projection(raw_spec: Any, value: Any, known: dict[str, Any]) -> lis
     return []
 
 
-def visible_projection_issues(raw_spec: Any, value: dict[str, Any], report: dict[str, Any]) -> list[dict[str, str]]:
+def visible_projection_issues(raw_spec: Any, value: dict[str, Any], report: dict[str, Any], *, source_null_cells=()) -> list[dict[str, str]]:
     """Compare exact canonical cells in both languages, never infer from prose.
 
 The acceptance report includes canonical identifiers as column keys/metric IDs.
@@ -271,18 +280,69 @@ Localized labels remain user friendly; unknown values use an explicit null.
         return str(value).strip()
     for locale in ("zh", "en"):
         actual = []
-        for block in blocks:
+        positions = []
+        for block_index, block in enumerate(blocks):
             keys = [col.get("key") for col in block.get("columns") or []]
             if not set(spec.record_fields) <= set(keys):
                 continue
-            for row in block.get("rows") or []:
+            for row_index, row in enumerate(block.get("rows") or []):
                 cells = dict(zip(keys, row.get("values") or []))
-                actual.append(tuple(normalized(cell(cells[name], locale), name in spec.decimal_fields)
+                actual.append(tuple('null' if (block_index,row_index,name) in source_null_cells
+                                    and cell(cells[name],locale)=='' else
+                                    normalized(cell(cells[name], locale), name in spec.decimal_fields)
                                     for name in spec.record_fields))
+                positions.append((block_index, row_index, keys, cells))
         expected = [tuple(normalized(row[name], name in spec.decimal_fields)
                           for name in spec.record_fields) for row in value["records"]]
         if sorted(actual) != sorted(expected):
-            return [{"code": "acceptance_projection_visible_records_mismatch"}]
+            # Match unchanged records first; row order is not a business key.
+            # Diagnose only an unambiguous closest remaining record, without
+            # returning customer cell values. This is feedback, never coercion.
+            remaining = Counter(expected)
+            unmatched = []
+            for index, record in enumerate(actual):
+                if remaining[record]:
+                    remaining[record] -= 1
+                else:
+                    unmatched.append(index)
+            candidates = {record for record, count in remaining.items() if count}
+            issues = []
+            for index in unmatched:
+                if not candidates:
+                    break
+                scores = {record: sum(a == b for a, b in zip(actual[index], record)) for record in candidates}
+                best = max(scores.values())
+                matches = [record for record, score in scores.items() if score == best]
+                if len(matches) != 1:
+                    continue
+                record = matches[0]
+                expected_index = expected.index(record)
+                block_index, row_index, keys, cells = positions[index]
+                for field_index, name in enumerate(spec.record_fields):
+                    if actual[index][field_index] == record[field_index]:
+                        continue
+                    canonical = value['records'][expected_index][name]
+                    raw = cells[name].get(locale, '') if isinstance(cells[name], dict) else cells[name]
+                    null = canonical is None
+                    issues.append({'code': 'acceptance_projection_visible_records_mismatch',
+                        'field': name, 'locale': locale,
+                        'path': f'/report/blocks/{block_index}/rows/{row_index}/values/{keys.index(name)}/{locale}',
+                        'projection_path': f'/acceptance_projection/records/{expected_index}/{name}',
+                        'constraint': 'canonical_null_required' if null else 'canonical_value_mismatch',
+                        'expected_type': 'null' if null else type(canonical).__name__,
+                        'actual_type': type(raw).__name__,
+                        'actual_kind': 'blank_string' if raw == '' else 'noncanonical_value',
+                        'repair_action': ('Render the literal string null in both locale cells for the explicit projection null. '
+                            'An empty string, zero or translated unknown is not null. ' if null else
+                            'Render exactly the canonical value at projection_path in both locale cells. ')
+                            + 'Do not modify the projection, source rows, scope or evidence to make the display agree.'})
+                    if len(issues) >= 20:
+                        return issues
+            return issues or [{'code': 'acceptance_projection_visible_records_mismatch',
+                'path': '/report/blocks', 'constraint': 'canonical_record_set_mismatch',
+                'visible_record_count': len(actual), 'projection_record_count': len(expected),
+                'repair_action': 'Render every canonical record exactly once with all declared field keys and canonical values. '
+                    'Keep unknown null distinct from an empty string. Do not add, remove or alter business records or evidence.'}]
         metrics = {item.get("id"): cell(item.get("value"), locale)
                    for block in blocks for item in block.get("metrics") or []}
         expected_metrics = {**value["metrics"], **{name: value[name] for name in (
@@ -299,8 +359,13 @@ Localized labels remain user friendly; unknown values use an explicit null.
                         "the projection, business scope or evidence to make presentation agree."})
         if metric_issues:
             return metric_issues
-        for gap in value["evidence_gap_codes"]:
+        for gap_index,gap in enumerate(value["evidence_gap_codes"]):
             if not any(cell(entry.get("value"), locale) == gap
                        for block in blocks for entry in block.get("entries") or []):
-                return [{"code": "acceptance_projection_visible_gap_missing"}]
+                return [{"code": "acceptance_projection_visible_gap_missing", "path":"/report/blocks",
+                    "projection_path":f"/acceptance_projection/evidence_gap_codes/{gap_index}",
+                    "locale":locale,"constraint":"missing_gap_entry",
+                    "repair_action":"Render this exact projection gap code as a key_value entry value in both locales. "
+                        "A translated bullet or prose does not satisfy the canonical gap entry. "
+                        "Keep all limitations, source rows, scope and evidence unchanged."}]
     return []

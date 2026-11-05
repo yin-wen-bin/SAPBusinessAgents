@@ -2153,6 +2153,9 @@ class RunCoordinator:
         execution = agent["execution"]
         self.store.update_harness_state(run_id, {"source_semantics_definition":
             copy.deepcopy((execution.get("acceptance") or {}).get("sourceSemantics"))})
+        from . import business_definitions
+        if business_definitions.requirements(agent):
+            self.store.update_harness_state(run_id, {"business_definition_catalog": business_definitions.catalog()})
         fixed_relationship_policy = relationship_policy(agent)
         total_steps = len(execution["steps"])
         self._set_progress(
@@ -2660,7 +2663,13 @@ class RunCoordinator:
                             code="sap_read_plan_rejected",
                             detail=validation,
                         )
-                    return await self.sap_read.execute_plan(plan, query)
+                    output = await self.sap_read.execute_plan(plan, query)
+                    from .deterministic_evidence import bind_read
+                    try:
+                        return bind_read(_redact_sensitive(output), run_id=run_id, step_id=step["id"],
+                                         call_id=call_id, plan=plan)
+                    except ValueError as exc:
+                        raise RunExecutionError(str(exc), code=str(exc)) from exc
             if operation == "execute_get":
                 return await self.sap_read.execute_get(rendered)
         if executor == "skill":
@@ -2691,7 +2700,30 @@ class RunCoordinator:
         if executor == "rule":
             if str(operation) == "managed_agent_rule":
                 try:
+                    from .deterministic_evidence import owned_reads, verify_inputs
+                    try:
+                        persisted = self.store.get_run(run_id).result
+                        owned = owned_reads(persisted.evidence if persisted else [], run_id=run_id)
+                        verify_inputs(rendered, run_id=run_id, owned=owned)
+                    except ValueError as exc:
+                        raise RunExecutionError(str(exc), code=str(exc)) from exc
                     snapshot = self.store.get_agent_run_snapshot(run_id)
+                    from . import business_definitions
+                    required_definitions = business_definitions.requirements(snapshot["manifest"])
+                    proofs = []
+                    if required_definitions:
+                        if business_definitions.INPUT in rendered:
+                            raise RunExecutionError("business_definition_input_reserved", code="business_definition_input_reserved")
+                        frozen = self.store.get_harness_state(run_id).get("business_definition_catalog")
+                        if frozen != business_definitions.catalog():
+                            raise RunExecutionError("business_definition_binding_changed", code="business_definition_binding_changed")
+                        selected_reads = business_definitions.input_reads(rendered, owned)
+                        proofs = business_definitions.make_proofs(selected_reads, run_id=run_id, required=required_definitions,
+                            frozen=frozen, system_context=business_definitions.context_digest(self.settings))
+                        rendered = {**rendered, business_definitions.INPUT: copy.deepcopy(proofs)}
+                        saved = dict(self.store.get_harness_state(run_id).get("business_definition_proofs") or {})
+                        saved[str(call_id or step["id"])] = proofs
+                        self.store.update_harness_state(run_id, {"business_definition_proofs": saved})
                     source = snapshot.get("rules_source")
                     managed = snapshot["manifest"].get("managedRule") or {}
                     if not source:
@@ -2699,12 +2731,17 @@ class RunCoordinator:
                             "The managed Agent rule source is unavailable.",
                             code="managed_rule_source_unavailable",
                         )
-                    return await asyncio.to_thread(
+                    output = await asyncio.to_thread(
                         execute_managed_rule,
                         source,
                         rendered,
                         expected_digest=str(managed.get("sha256") or ""),
                     )
+                    try:
+                        business_definitions.verify_completion(output, proofs, required_definitions)
+                    except ValueError as exc:
+                        raise RunExecutionError(str(exc), code=str(exc)) from exc
+                    return output
                 except ManagedRuleError as exc:
                     raise RunExecutionError(
                         str(exc), code=exc.code
@@ -4373,6 +4410,41 @@ class RunCoordinator:
             item.get("business_complete", True) is not False
             for item in conclusive_rules
         )
+        if result.mode == RunMode.agent:
+            from .deterministic_result import completion
+            declared = completion(result.workflow_output, *conclusive_rules)
+            source_complete = source_complete and declared["source_complete"] is not False
+            business_complete = business_complete and declared["business_complete"] is not False
+            missing_evidence = sorted(set(missing_evidence + declared["missing_evidence"]))
+            if not business_complete and not missing_evidence:
+                missing_evidence.append("deterministic_business_evidence_incomplete")
+            from .deterministic_evidence import legacy_case_refs, owned_reads, verify_references
+            try:
+                reads = owned_reads(result.evidence, run_id=run_id)
+                owned = set(reads)
+                definition_refs = set()
+                from . import business_definitions
+                snapshot = self.store.get_agent_run_snapshot(run_id)
+                required = business_definitions.requirements(snapshot["manifest"])
+                if required:
+                    state = self.store.get_harness_state(run_id)
+                    frozen = state.get("business_definition_catalog")
+                    if frozen != business_definitions.catalog():
+                        raise ValueError("business_definition_binding_changed")
+                    saved_proofs = state.get("business_definition_proofs") or {}
+                    if not saved_proofs:
+                        raise ValueError("business_definition_proofs_missing")
+                    for proofs in saved_proofs.values():
+                        business_definitions.verify_saved(proofs, owned=reads, run_id=run_id, required=required,
+                            frozen=frozen, system_context=business_definitions.context_digest(self.settings))
+                        business_definitions.verify_completion({"workflow_output": result.workflow_output}, proofs, required)
+                        owned.update(p["evidence_ref"] for p in proofs)
+                        definition_refs.update(p["evidence_ref"] for p in proofs)
+                if owned:
+                    verify_references(result.workflow_output, owned, case_refs=legacy_case_refs(reads), definition_refs=definition_refs)
+                    verify_references(conclusive_rules, owned, case_refs=legacy_case_refs(reads), definition_refs=definition_refs)
+            except ValueError as exc:
+                raise RunExecutionError(str(exc), code=str(exc)) from exc
         if missing_evidence:
             completeness_reason += " Missing required business evidence: " + ", ".join(
                 missing_evidence
@@ -6038,7 +6110,7 @@ def _default_presentation(
             for index, item in enumerate(metrics):
                 metric_id = str(item.get("id") or item.get("name") or f"metric_{index + 1}")
                 metric_schema = _output_property_schema(output_schema, metric_id)
-                metric_value = _presentation_value(
+                metric_value = LocalizedText(zh="尚不能确定", en="Not established") if item.get("value") is None else _presentation_value(
                     item.get("value"),
                     str(item.get("format") or "text"),
                     metric_schema,
@@ -6186,9 +6258,8 @@ def _default_presentation(
                             source_complete=source_complete,
                         )
                     )
-        record_columns = [
-            item for item in report.get("record_columns") or [] if isinstance(item, dict)
-        ]
+        from .deterministic_result import record_columns as declared_columns
+        record_columns = declared_columns(report)
         records = (
             []
             if report.get("display_records") is False
@@ -6619,11 +6690,9 @@ def _business_markdown_report(
                     f"{_markdown_cell(metric.get('value'))} |"
                 )
             lines.append("")
-        record_columns = [
-            column
-            for column in business_report.get("record_columns") or []
-            if isinstance(column, dict) and str(column.get("key") or "").strip()
-        ]
+        from .deterministic_result import record_columns as declared_columns
+        record_columns = [column for column in declared_columns(business_report)
+                          if str(column.get("key") or "").strip()]
         records = (
             []
             if business_report.get("display_records") is False
@@ -6847,6 +6916,13 @@ def _step_execution_envelope(
     evidence_complete = payload.get("evidence_complete")
     if evidence_complete is None:
         evidence_complete = completeness.get("evidence_complete", source_complete)
+    if step.get("executor") == "rule":
+        from .deterministic_result import completion
+        declared = completion(payload)
+        if declared["source_complete"] is not None:
+            source_complete = declared["source_complete"]
+        if declared["evidence_complete"] is not None:
+            evidence_complete = declared["evidence_complete"]
     raw_status = str(payload.get("evidence_status") or payload.get("status") or "")
     status_map = {
         "complete": "available",

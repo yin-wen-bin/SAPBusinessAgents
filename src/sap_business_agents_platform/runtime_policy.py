@@ -59,6 +59,7 @@ def orchestration_digest(operation: str) -> str:
 ORCHESTRATION_FILES = ("runtime_legacy_protocol.py", "runtime_input_control.py", "runtime_contract.py", "runtime_policy.py", "runtime_prompts.py", "shared_planner.py",
              "runtime_report_contract.py", "runtime_report_convergence.py", "runtime_money.py",
              "runtime_query_contract.py", "runtime_evidence_bindings.py", "source_reassessment.py", "../../config/runtime-evidence-bindings.json",
+             "business_definitions.py", "../../config/business-definitions.json",
              "runtime_workflow_contract.py", "runtime_agent_authoring.py",
              "runtime_workflow_authoring.py", "runtime_harness_contract.py", "runtime_harness_result.py",
              "runtime_role_contract.py", "runtime_role_consolidation.py", "role_matching.py", "runtime_diagnostics.py", "runtime_sample.py", "runtime_harness.py",

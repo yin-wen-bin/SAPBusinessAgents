@@ -22,6 +22,7 @@ import xml.etree.ElementTree as ET
 VERSION = 'sapba.verified-startup-update/1'
 DEFAULT_TESTS = (
     'tests/test_startup_update.py', 'tests/test_startup_simple.py',
+    'tests/test_startup_separation.py',
     'tests/test_startup_active.py', 'tests/test_startup_versioning.py',
     'tests/test_startup_initialization.py', 'tests/test_startup_archive_publish.py',
     'tests/test_startup_approved_dependencies.py',

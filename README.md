@@ -135,7 +135,7 @@ try { & $skillCheckPython .\scripts\check_environment.py } finally { Pop-Locatio
 
 当前 `main` 源码在安装依赖后，首次普通启动会为没有部署历史的新目录初始化本机 Python 环境绑定、冻结源码、构建前端并生成激活记录；不需要复制其他机器的 `.local-data`、数据库、草稿或报告。启动不会访问 SAP 或调用模型。缺少依赖会提示安装步骤，不会自动安装；已有记录损坏或切换未完成时不会重新初始化覆盖。发布标签使用其随附版本的启动实现。
 
-代码更新经过验证并登记后，正常运行 `start-sap-business-agents.cmd` 即会等待任务空闲，自动构建、切换和核对新版本；`restart-sap-business-agents.cmd` 也支持该流程。没有更新时保持快速启动，不运行常驻监控。自动测试 Agent 在完整复核和文件回写后自动登记；手工开发可运行 `.\.venv\Scripts\python.exe -X utf8 -B scripts\startup-update.py verify --root D:\SAPBusinessAgents` 完成相关启动回归和登记。操作与状态边界见 [启动与更新说明](docs/startup-and-activation.md)。
+`start-sap-business-agents.cmd` 只打开或补启已激活版本，不检查工作区更新、不读取待更新登记、不构建或部署代码。`restart-sap-business-agents.cmd` 只显式重启当前已激活版本。代码更新须在已授权的上线任务中完成验证和显式激活，不能留给下一次普通启动；旧更新记录不影响现有版本启动。开发／维护人员可使用现有 `scripts\startup-update.py verify` 与 `apply` 命令完成受控上线，具体步骤见 [启动与更新说明](docs/startup-and-activation.md)。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Start-SAPBusinessAgents.ps1
@@ -352,6 +352,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Start-SAPBusinessA
 ```
 
 After dependency installation, the current `main` source initializes a new checkout's local Python binding, frozen API source, frontend build and activation records on its first ordinary start. Do not copy another machine's `.local-data`, database, drafts or reports. Startup makes no SAP/model calls and does not install dependencies automatically. Existing corrupt records or unfinished switches require recovery rather than reinitialization. Release tags retain their bundled startup implementation.
+
+After initialization, the ordinary launcher only opens or starts the activated version. It does not inspect checkout changes, read update proposals, build or deploy code. The restart launcher restarts that same activated version. Authorized code updates must finish verification and explicit activation in the update task, not during the next ordinary startup; historical proposals cannot block opening the existing release. See [Startup and activation](docs/startup-and-activation.md).
 
 Open the [local English home](http://127.0.0.1:4321/en/); the API listens on `127.0.0.1:8765` by default. For natural-language features, use System settings → Agent Runtime and SDK to confirm login, refresh the model catalog, check compatibility, choose a model, enable the Runtime and select the default Runtime. Model choices come from the installed SDK and account, not a fixed list.
 

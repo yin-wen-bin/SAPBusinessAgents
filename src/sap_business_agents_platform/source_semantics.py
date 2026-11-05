@@ -86,6 +86,7 @@ def issue(code, path="/select_fields", **details):
         "source_configuration_applicability_missing": "If registered, call sap_financial_classification_read with this original owned evidence reference; retain all items and historical scope. Never infer historical validity from current configuration.",
         "source_summary_scope_unverified": "A ledger summary needs an explicitly confirmed ledger scope; do not silently select one.",
         "source_scope_definition_required": "Review and freeze sourceSemantics in a new business-contract revision before formal acceptance; do not change the source to obtain MATCH.",
+        "source_join_mapping_unproven": "Prove an owned full-scope primary read and exact same-source supplementary subsets, with complete rows, unchanged base predicates, stable keys and matching shared facts. Do not pick the last/largest read, union overlapping rows or discard a source.",
     }
     return {"code": code, "path": path, "classification": "source_semantics",
             "repair_action": actions.get(code, "Preserve the evidence and report the precise scope, grain or configuration gap; never manufacture a comparable result."), **details}
@@ -148,13 +149,13 @@ def definition_issues(value):
     return []
 
 
-def manifest_profiles(manifest, frozen=None):
+def manifest_profiles(manifest, frozen=None, *, material_only=False):
     frozen = frozen or catalog()
     found = []
     def walk(v):
         if isinstance(v, dict):
             p = profile(v, frozen)
-            if p:
+            if p and (not material_only or material_plan(v,p)):
                 found.append(p["id"])
             for child in v.values():
                 walk(child)
@@ -163,6 +164,39 @@ def manifest_profiles(manifest, frozen=None):
                 walk(child)
     walk((manifest.get("execution") or {}).get("steps") or [])
     return sorted(set(found))
+
+
+def preflight_issues(manifest, frozen=None):
+    """Check declared source capabilities, not current SAP rows or enum values.
+
+    categories remains a reviewed coverage requirement. An output enum is not
+    evidence that a source covers every possible kind. Never shrink the saved
+    contract or broaden a source to make it acceptable.
+    """
+    execution=manifest.get('execution') or {}
+    if not isinstance(execution,dict):return []
+    contract=execution.get('acceptance') or {}
+    if not isinstance(contract,dict):return []
+    definition=contract.get('sourceSemantics')
+    if not definition or definition_issues(definition):
+        return []
+    frozen=frozen or catalog()
+    ids=manifest_profiles(manifest,frozen,material_only=True)
+    candidates=[p for p in frozen['sources'] if p['id'] in ids]
+    issues=[]
+    for p in candidates:
+        if p['view']!=definition['view']:
+            issues.append(issue('source_view_not_comparable','/execution/acceptance/sourceSemantics/view',
+                source_id=p['id'],expected_view=definition['view'],actual_view=p['view']))
+        missing=sorted(set(definition['categories'])-{'unknown'}-set(p['coverage']))
+        if missing:
+            issues.append(issue('source_category_coverage_gap','/execution/acceptance/sourceSemantics/categories',
+                source_id=p['id'],required_categories=missing,available_categories=list(p['coverage']),
+                message={'zh':'验收要求的业务类别超出已声明来源能力；请审核业务范围和来源证明，不能为通过直接删除类别。',
+                         'en':'Required categories exceed the declared source capability. Review scope and source evidence; do not remove requirements to obtain a pass.'},
+                repair_action='Review the frozen business category requirements against this source profile before dispatch. '
+                    'Output enum values do not establish coverage. Preserve all rows and scope; any business-scope change requires a reviewed revision.'))
+    return issues
 
 
 def day(value):
@@ -333,7 +367,8 @@ def contexts_from_run(run):
             # This path reads saved server-owned report output. A digest alone
             # never grants execution or authorizes a model-provided receipt.
             run_id = run.get('run_id') or result.get('run_id')
-            contexts = effective_assessments(calls, envelope['receipts'], run_id=run_id, binding=envelope.get('binding'))
+            contexts = effective_assessments(calls, envelope['receipts'], run_id=run_id, binding=envelope.get('binding'),
+                                             population=envelope.get('population'))
     for call in ([] if envelope else calls):
         if not call.get("evidence_ref"):
             continue
@@ -363,7 +398,9 @@ def comparison_issues(expected, actual, definition):
             if c.get("view") != (definition or {}).get("view"):
                 issues.append(issue("source_view_not_comparable", "/source_semantics", side=side))
             if definition and not set(definition["categories"]) - {"unknown"} <= set(c.get("coverage") or []):
-                issues.append(issue("source_category_coverage_gap", "/source_semantics", side=side))
+                issues.append(issue("source_category_coverage_gap", "/source_semantics", side=side,
+                    required_categories=sorted(set(definition['categories'])-{'unknown'}-set(c.get('coverage') or [])),
+                    available_categories=list(c.get('coverage') or [])))
     if bool(expected) != bool(actual):
         issues.append(issue("source_comparison_evidence_missing", "/source_semantics"))
     if definition and (not expected or not actual):
@@ -385,6 +422,20 @@ def projection_issues(projection, contexts, definition):
     records = projection.get("records") or []
     if len(records) != value.get("row_count"):
         return [issue("source_projection_grain_mismatch", "/records")]
+    proof=value.get('_population_key_proof')
+    if proof is not None:
+        # Only spelling-equivalent identifiers are recognized, never an
+        # inferred business join. Nonstandard aliases need an explicit review.
+        names=list(records[0]) if records else []
+        fold=lambda name:str(name).replace('_','').casefold()
+        mapping=[[n for n in names if fold(n)==fold(k)] for k in proof['technical_key']]
+        if records and any(len(v)!=1 for v in mapping):
+            return [issue('source_projection_key_mapping_unproven','/records')]
+        try:
+            actual=sorted(digest([row[v[0]] for v in mapping]) for row in records)
+        except (KeyError,TypeError):actual=None
+        if actual!=proof['key_hashes']:
+            return [issue('source_projection_key_mismatch','/records')]
     counts = {kind: sum(r.get("record_kind") == kind for r in records if isinstance(r, dict)) for kind in KINDS}
     if counts != value.get("record_kind_counts"):
         return [issue("source_projection_category_mismatch", "/records")]
