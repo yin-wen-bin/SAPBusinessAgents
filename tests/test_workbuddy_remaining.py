@@ -271,23 +271,34 @@ def test_workflow_feedback_reserves_before_shared_3600_deadline(monkeypatch):
 @pytest.mark.parametrize("bad", ["unknown", "missing", "normalized"])
 def test_harness_denies_before_business_read_and_uses_native_schema(tmp_path, monkeypatch, bad):
     from sap_business_agents_platform import workbuddy_harness as module
-    schema = {"type": "object", "properties": {"status": {"const": "completed"}}, "required": ["status"]}
-    monkeypatch.setattr("sap_business_agents_platform.acceptance_projection.output_schema", lambda *_: schema)
-    # This fixture exercises native transport admission, not the separately
-    # tested persisted-evidence finalizer. Both providers now use that finalizer.
-    monkeypatch.setattr("sap_business_agents_platform.runtime_harness_result.finalize",
-        lambda *_, **__: SimpleNamespace(status="completed", clarification_question=""))
-    state, calls, events = {}, [], []
-    record = SimpleNamespace(input={}, query="Bound query", started_at=None,
-        runtime=SimpleNamespace(model_dump=lambda **_: {"model": "bound"}))
-    store = SimpleNamespace(get_run=lambda _: record, get_harness_state=lambda _: state,
-        update_harness_state=lambda _, value: state.update(value), append_event=lambda *value: events.append(value),
-        get_free_query_session_by_run=lambda _: None, update_run=lambda *_, **__: None)
+    from sap_business_agents_platform.config import Settings
+    from sap_business_agents_platform.database import RunStore
+    from sap_business_agents_platform.models import RunCreate, RunMode
+    from sap_business_agents_platform.runtime_harness_contract import terminal_schema
+    from sap_business_agents_platform.runtime_report_contract import freeze
+    from sap_business_agents_platform.runtime_strict_schema import NativeContract
+    from tests.runtime_native_trace_fixture import inconclusive_terminal
+    settings = Settings(repository_root=tmp_path, data_root=tmp_path / "data")
+    store = RunStore(settings.database_path)
+    query = "查询采购订单4500001466"
+    snapshot = {"model": "bound", "provider_id": "workbuddy"}
+    store.create_run("owned", RunCreate(mode=RunMode.free_query, query=query), runtime={
+        **snapshot, "sdk_id": "workbuddy", "configuration_digest": "offline"})
+    store.update_run("owned", status="planning")
+    calls, events = [], []
+    append_event = store.append_event
+    def record_event(*args, **kwargs):
+        events.append(args)
+        return append_event(*args, **kwargs)
+    monkeypatch.setattr(store, "append_event", record_event)
+    native = NativeContract(terminal_schema(version=2))
     broker = SimpleNamespace(open_session=lambda _: "cap", close_session=lambda _: None,
-        budget_snapshot=lambda _: {"hard_limit_seconds": 600, "query_seconds_granted": 540, "finalization_seconds_reserved": 60},
+        budget_snapshot=lambda _: {"hard_limit_seconds": 600, "query_seconds_granted": 540,
+            "finalization_seconds_reserved": 60, "extension_count": 0, "extension_reasons": []},
         review_deadline=lambda _: {"deadline_phase": "querying", "hard_limit_seconds": 600,
             "elapsed_seconds": 0}, _elapsed_seconds=lambda _: 0,
-        normalizer=SimpleNamespace(normalize_plan=copy.deepcopy))
+        normalizer=SimpleNamespace(normalize_plan=copy.deepcopy), report_contract=lambda run_id: freeze(run_id, "offline", snapshot),
+        snapshot=lambda _: ([], []), assert_source_reassessment_current=lambda *_, **__: None)
     async def handle(run_id, token, name, arguments):
         calls.append(name)
         # Simulate Provider normalization losing a filter: execution must recheck.
@@ -296,20 +307,21 @@ def test_harness_denies_before_business_read_and_uses_native_schema(tmp_path, mo
         return True
     broker.handle, broker.cancel_tools = handle, cancel
     async def run(**kwargs):
-        assert kwargs["payload"]["output_schema"] == schema
+        assert kwargs["payload"]["output_schema"] == native.schema
         assert 599000 <= kwargs["payload"]["timeout_ms"] <= 600000
-        assert kwargs["snapshot"] == {"model": "bound"}
+        assert kwargs["snapshot"] == snapshot
         candidate = {**PLAN, "filter": "private"} if bad == "unknown" else {**PLAN, "filters": []} if bad == "missing" else PLAN
         result = await kwargs["tool_handler"]("sap_query_execute", {"plan": candidate})
         assert result["ok"] is False and result["code"].startswith("workbuddy_")
         assert "private" not in json.dumps(result)
-        return {"text": '{"status":"completed"}', "output_format": "native_json_schema"}
+        return {"text": json.dumps(native.encode(inconclusive_terminal("free_query"))), "output_format": "native_json_schema"}
     supervisor = SimpleNamespace(check_operation=lambda *_: None, run=run, cleanup_deadlines={}, reconcile=lambda: [])
-    manager = SimpleNamespace(supervisor=supervisor, bound_snapshot=lambda value, **_: value)
-    controller = module.WorkBuddyHarnessController(SimpleNamespace(data_root=tmp_path, max_harness_turns=10), store, broker, manager)
-    controller.conversation_context = lambda *_, **__: {}
-    controller.validate_result = lambda *_: SimpleNamespace(status="completed")
-    asyncio.run(controller.run("owned", "查询采购订单4500001466"))
+    manager = SimpleNamespace(supervisor=supervisor, environment=None,
+        bound_snapshot=lambda value, **_: {key: value[key] for key in snapshot})
+    controller = module.WorkBuddyHarnessController(settings, store, broker, manager)
+    outcome = asyncio.run(controller.run("owned", query))
+    assert outcome.status == "inconclusive" and not outcome.business_complete and outcome.presentation is None
+    assert "final_report_validation_missing" in outcome.missing_evidence
     assert "sap_query_execute" not in calls
     assert calls == (["sap_query_validate"] if bad == "normalized" else [])
     assert any(event[1] == "workbuddy_tool_rejected" for event in events)

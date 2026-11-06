@@ -3,6 +3,7 @@ import type { Locale } from "../lib/types";
 import { canRetryFeedback, draftStatus, feedbackDuration, feedbackFailureText, feedbackTiming, feedbackValidationIssues, localText } from "../lib/agentDraft";
 import { resultPresentation } from "../lib/assistantPresentation";
 import SafeMarkdown from "./SafeMarkdown";
+import { clarificationState, clarificationLabel } from "../lib/assistantClarification";
 import AssistantRound from "./AssistantRound";
 import AssistantHistory from "./AssistantHistory";
 import type { FeedbackObjectReference } from "../lib/agentDraft";
@@ -13,7 +14,7 @@ const auditKinds: Record<string, [string, string]> = {
   technical_id: ["确认技术 ID", "Technical ID confirmed"], technical_id_confirmed: ["确认技术 ID", "Technical ID confirmed"], technical_id_renamed: ["修改技术 ID", "Technical ID changed"],
 };
 
-export default function AgentDraftConversation({ turns, locale, onRetry, onWithdraw, currentRevision, retryDisabled = false }: { turns: any[]; locale: Locale; onRetry?: (turn: any) => void; onWithdraw?: (turn: any) => void; onLocate?: (reference: FeedbackObjectReference) => void; currentRevision?: number; diagnostics?: any[]; retryDisabled?: boolean }) {
+export default function AgentDraftConversation({ turns, locale, onRetry, onWithdraw, currentRevision, pendingClarifications, retryDisabled = false }: { turns: any[]; locale: Locale; onRetry?: (turn: any) => void; onWithdraw?: (turn: any) => void; onLocate?: (reference: FeedbackObjectReference) => void; currentRevision?: number; pendingClarifications?: any[]; diagnostics?: any[]; retryDisabled?: boolean }) {
   const [now, setNow] = useState(() => Date.now());
   const hasActiveTurn = turns.some(turn => feedbackTiming(turn).active);
   useEffect(() => {
@@ -34,8 +35,10 @@ export default function AgentDraftConversation({ turns, locale, onRetry, onWithd
     const failureCode = turn.decision?.error_code || (turn.status === "cancelled" ? "agent_feedback_cancelled" : turn.status === "interrupted" ? "agent_feedback_interrupted" : turn.status === "timed_out" ? "agent_feedback_timeout" : "");
     const issues = failed ? feedbackValidationIssues(turn, locale) : [];
     const question = turn.decision?.pending_clarification;
-    const answered = question && turns.some(later => ["completed", "queued", "running", "waiting"].includes(later.status) && later.decision?.reply_to_clarification_id === question.id);
-    const expired = question && currentRevision !== undefined && question.revision !== currentRevision;
+    const answerState = clarificationState(question && [...turns].reverse().find(later => later.decision?.reply_to_clarification_id === question.id));
+    const answered = answerState === "confirmed";
+    const projectedQuestion = pendingClarifications?.find(item => item.id === question?.id);
+    const expired = projectedQuestion ? projectedQuestion.state === "expired" : question && currentRevision !== undefined && question.revision !== currentRevision;
     const reply = localText(turn.assistant_message || turn.decision?.assistant_message || turn.decision?.summary, locale);
     const result = resultPresentation({ status: turn.status, action: turn.decision?.action, intent: turn.decision?.intent,
       version: turn.decision?.presentation_version, reply, baseRevision: turn.base_revision, resultRevision: turn.result_revision, diff: turn.diff }, locale);
@@ -46,7 +49,7 @@ export default function AgentDraftConversation({ turns, locale, onRetry, onWithd
         summary={<strong>{title}{!audit && <> · {draftStatus(turn.status || turn.decision?.action, locale)}</>}</strong>}>
         {audit ? <p>{identityChange ? <>{tr("技术 ID", "Technical ID")}: <code>{String(identityChange.before ?? "")}</code> → <code>{String(identityChange.after ?? "")}</code></> : title}</p> : <>
           <p className="draft-user-message">{turn.user_message || turn.feedback || tr("历史用户消息未记录", "Historical user message was not recorded")}</p>
-          {question && <div className="draft-pending-question"><strong>{answered ? tr("已回复的澄清问题", "Answered clarification") : expired ? tr("已过期的澄清问题", "Expired clarification") : tr("待确认问题", "Question to confirm")}</strong>
+          {question && <div className="draft-pending-question"><strong>{clarificationLabel(expired && !answered ? "expired" : answerState, locale)}</strong>
             <SafeMarkdown text={localText(question.question, locale)} />
             {question.options?.length > 0 && <ul>{question.options.map((option: any) => <li key={option.id}>{localText(option.label, locale)}</li>)}</ul>}
           </div>}

@@ -5,6 +5,7 @@ import type { FeedbackObjectReference, FeedbackRequest } from "../lib/agentDraft
 import AgentDraftInputs from "./AgentDraftInputs";
 import AgentDraftResult from "./AgentDraftResult";
 import AgentDraftConversation from "./AgentDraftConversation";
+import { clarificationLabel } from "../lib/assistantClarification";
 import { AssistantResize, useAssistantWidth } from "./AssistantResize";
 import { AnnotationButton, AnnotationPending, AssistantAnnotationOverlay, useAssistantAnnotations } from "./AssistantAnnotations";
 import { annotationFeedback, type AnnotationItem } from "../lib/assistantAnnotations";
@@ -214,7 +215,7 @@ export default function AgentDraftWorkspace({ initialDraft, apiBase, locale, run
   const assistantCanSubmit = !busy && !remoteConflict && draft.status !== "published"
     && (!active || feedbackTaskActive);
   const currentClarifications = Array.isArray(draft.pending_clarifications)
-    ? draft.pending_clarifications.filter((item: any) => item.state === "pending" && item.revision === draft.revision)
+    ? draft.pending_clarifications.filter((item: any) => item.state !== "expired" && (item.applicable_revision || item.revision) === draft.revision)
     : conversation.filter((item: any) => item.status === "completed" && item.decision?.pending_clarification?.revision === draft.revision
       && !conversation.some((later: any) => ["completed", "queued", "running", "waiting"].includes(later.status) && later.decision?.reply_to_clarification_id === item.decision.pending_clarification.id))
       .map((item: any) => item.decision.pending_clarification);
@@ -659,14 +660,14 @@ export default function AgentDraftWorkspace({ initialDraft, apiBase, locale, run
     setNotice(tr("认证已核对，尚未提交修改。请核对原意见后再点击修改草稿；无法安全恢复的旧绑定仍会被阻止。", "Authentication was checked; no edit was submitted. Review your request before clicking Revise draft. Old bindings without safe recovery evidence remain blocked."));
     await refresh(false);
   });
-  const submitFeedback = (intent: "explain" | "revise", annotationSend = false) => {
-    if (!assistantCanSubmit || (!feedback.trim() && !annotations.length && !uncertainFeedback)) return;
-    const message = annotationSend || annotations.length ? annotationFeedback(feedback, annotations.length, locale) : feedback;
+  const submitFeedback = (intent: "explain" | "revise", annotationSend = false, deferQuestion?: string) => {
+    if (!assistantCanSubmit || (deferQuestion && (dirty || uncertainFeedback || feedbackTaskActive)) || (!deferQuestion && !feedback.trim() && !annotations.length && !uncertainFeedback)) return;
+    const message = deferQuestion ? tr("暂无法确认", "I don't know") : annotationSend || annotations.length ? annotationFeedback(feedback, annotations.length, locale) : feedback;
     const workbuddy = draft.metadata?.runtime_snapshot?.provider_id === "workbuddy";
     if (!uncertainFeedback && dirty && (intent === "revise" || annotations.length > 0 || feedbackSelection)) {
       setError(tr("请先保存当前修改，再重新核对标注后发送。", "Save the current edits, then review the annotations before sending.")); return;
     }
-    if (!uncertainFeedback && (annotation.stale || annotations.some((item) => item.revision !== draft.revision || !item.comment.trim()) || (feedbackSelection && feedbackSelection.revision !== draft.revision))) {
+    if (!deferQuestion && !uncertainFeedback && (annotation.stale || annotations.some((item) => item.revision !== draft.revision || !item.comment.trim()) || (feedbackSelection && feedbackSelection.revision !== draft.revision))) {
       setError(tr("标注已过期或缺少意见，请重新标注并填写。", "An annotation is stale or has no comment. Select the target again and add a comment.")); return;
     }
     if (uncertainFeedback && pendingFeedbackRequest.current?.intent !== intent) return;
@@ -685,6 +686,9 @@ export default function AgentDraftWorkspace({ initialDraft, apiBase, locale, run
       ...(feedbackImages.length ? { imageIds: feedbackImages.map((item) => item.id) } : {}),
       ...(feedbackSelection ? { selection: feedbackSelection } : {}),
       ...(workbuddy && intent === "revise" ? { executionMode: "trusted_local" as const, trustedLocalConfirmed: workbuddyTrusted } : {}),
+      ...(deferQuestion ? { replyToClarificationId: deferQuestion, clarificationDisposition: "defer" as const,
+        clarificationOptionId: undefined, annotations: [], imageIds: [], selection: undefined,
+        fieldPath: undefined, runId: undefined, acceptanceCampaignId: undefined, retryOfTurn: undefined } : {}),
     }, () => crypto.randomUUID());
     const expectedTurn = request.baseTurn + 1;
     pendingFeedbackRequest.current = request;
@@ -713,7 +717,8 @@ export default function AgentDraftWorkspace({ initialDraft, apiBase, locale, run
       pendingFeedbackRequest.current = null; setUncertainFeedback(false); setRetryOfTurn(undefined); setRetryIntent(null);
       pendingFocus.current = true;
       setFeedbackLaunch((current: any) => ({ ...current, turn: value.turn ?? value.turn_number ?? expectedTurn, status: value.status || "queued", decision: { ...(current?.decision || {}), task_id: value.task_id } }));
-      setFeedback(""); setAnnotationItems([]); setReplyToClarificationId(undefined); setClarificationOptionId(undefined); setAnnotationMode(false); setAssistantOpen(true); setFeedbackImages([]); setImageReviewed(false); setFeedbackSelection(undefined);
+      if (!deferQuestion) { setFeedback(""); setAnnotationItems([]); setReplyToClarificationId(undefined); setClarificationOptionId(undefined); setAnnotationMode(false); setFeedbackImages([]); setImageReviewed(false); setFeedbackSelection(undefined); }
+      setAssistantOpen(true);
       if (value.status === "waiting") { setFeedbackDialogOpen(false); setFeedbackLaunch(null); }
       if (value.task_id) setOperation({ ...(value.task || value), kind: "feedback", status: value.status || "queued", turn: value.turn ?? value.turn_number });
       await refresh(false); progressRef.current?.focus();
@@ -1168,10 +1173,18 @@ export default function AgentDraftWorkspace({ initialDraft, apiBase, locale, run
         {!annotationMode && error && <p className="agent-alert error" role="alert">{error}</p>}
         {!annotationMode && notice && <p className="agent-alert" role="status">{notice}</p>}
         {feedbackTaskActive && <div className="draft-feedback-progress-card"><FeedbackProgressSummary turn={feedbackProgressTurn} operation={feedbackOperation} locale={locale} connectionError={feedbackConnectionError} /><button type="button" className="agent-secondary-action" onClick={() => setFeedbackDialogOpen(true)}>{tr("查看进度", "View progress")}</button></div>}
-        <AgentDraftConversation key={draft.draft_id} turns={conversation} locale={locale} currentRevision={draft.revision} onRetry={retryFeedback} onWithdraw={withdrawFeedback} onLocate={locateObject} diagnostics={runtimeDiagnostics} retryDisabled={!actionable || uncertainFeedback} />
+        <AgentDraftConversation key={draft.draft_id} turns={conversation} locale={locale} currentRevision={draft.revision} pendingClarifications={draft.pending_clarifications} onRetry={retryFeedback} onWithdraw={withdrawFeedback} onLocate={locateObject} diagnostics={runtimeDiagnostics} retryDisabled={!actionable || uncertainFeedback} />
         <AnnotationPending controller={annotation} />
         {feedbackSelection && <div className="draft-selected-excerpt"><code>{feedbackSelection.path}</code><blockquote>{feedbackSelection.excerpt}</blockquote><button type="button" className="agent-secondary-action" onClick={() => setFeedbackSelection(undefined)}>{tr("移除引用", "Remove quote")}</button></div>}
-        {currentClarifications.map((question: any) => <div className="draft-pending-question" key={question.id}><strong>{tr("助手正在等待确认", "The assistant awaits confirmation")}</strong><p>{localText(question.question, locale)}</p>{(question.options || []).map((option: any) => <button type="button" className="agent-secondary-action" key={option.id} aria-pressed={replyToClarificationId === question.id && clarificationOptionId === option.id} onClick={() => { setReplyToClarificationId(question.id); setClarificationOptionId(option.id); setFeedback(localText(option.label, locale)); chatRef.current?.focus(); }}>{localText(option.label, locale)}</button>)}<button type="button" className="agent-secondary-action" onClick={() => { setReplyToClarificationId(question.id); setClarificationOptionId(undefined); chatRef.current?.focus(); }}>{tr("回复这个问题", "Reply to this question")}</button>{replyToClarificationId === question.id && <small>{tr("本次回复将引用此问题；这不会增加 SAP 授权。", "This message references the question; it does not grant SAP authorization.")}</small>}</div>)}
+        {currentClarifications.map((question: any) => <div className="draft-pending-question" key={question.id}>
+          <strong role="status">{clarificationLabel(question.state || "pending", locale)}</strong><p>{localText(question.question, locale)}</p>
+          {["pending", "deferred", undefined].includes(question.state) && <>
+            {(question.options || []).map((option: any) => <button type="button" className="agent-secondary-action" key={option.id} disabled={feedbackTaskActive || uncertainFeedback} aria-pressed={replyToClarificationId === question.id && clarificationOptionId === option.id} onClick={() => { setReplyToClarificationId(question.id); setClarificationOptionId(option.id); setFeedback(localText(option.label, locale)); chatRef.current?.focus(); }}>{localText(option.label, locale)}</button>)}
+            <button type="button" className="agent-secondary-action" disabled={feedbackTaskActive || uncertainFeedback} onClick={() => { setReplyToClarificationId(question.id); setClarificationOptionId(undefined); chatRef.current?.focus(); }}>{tr("回复这个问题", "Reply to this question")}</button>
+            {question.state !== "deferred" && <button type="button" className="agent-secondary-action" disabled={!assistantCanSubmit || dirty || feedbackTaskActive || uncertainFeedback} onClick={() => submitFeedback("explain", false, question.id)}>{tr("暂无法确认", "I don't know")}</button>}
+          </>}
+          <small>{tr("回答只用于本次需求，不代替事实证据，也不增加 SAP 授权。", "Answers define this task only, not factual evidence or SAP authorization.")}</small>
+        </div>)}
         {uncertainFeedback && <p className="agent-alert">{tr("上次发送未确认；原样重传会复用同一请求。", "The previous send was unconfirmed; resending unchanged reuses the same request.")}</p>}
         <label htmlFor="draft-feedback">{tr("输入问题或修改要求", "Enter a question or revision request")}
           <textarea ref={chatRef} id="draft-feedback" rows={5} value={feedback} disabled={busy || draft.status === "published" || remoteConflict || uncertainFeedback || (active && !feedbackTaskActive)} onChange={(event) => { setFeedback(event.target.value); setClarificationOptionId(undefined); pendingFeedbackRequest.current = null; setUncertainFeedback(false); }} />

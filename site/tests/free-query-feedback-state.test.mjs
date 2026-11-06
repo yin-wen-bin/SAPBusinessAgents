@@ -48,8 +48,9 @@ function harness() {
   context.ui.connectFeedback('feedback-1');
   return {nodes, steps, calls, alerts, question, ui: context.ui,
     async emit(name) {await streams.at(-1).listeners.get(name)();},
-    waiting() {
-      feedback = {...feedback, status: 'waiting_input', phase: 'deciding', decision: {clarification_question: question}};
+    waiting(resolution) {
+      feedback = {...feedback, status: 'waiting_input', phase: 'deciding', decision: {clarification_question: question,
+        ...(resolution ? {_clarifications:[{question, resolution}]} : {})}};
       session = {...session, status: 'waiting_input', active_feedback_request: feedback, pending_feedback: feedback};
     },
   };
@@ -74,6 +75,16 @@ test('feedback waiting-input event reveals the clarification form without reload
     'http://test/api/free-query-sessions/session-1/feedback-requests/feedback-1',
     'http://test/api/free-query-sessions/session-1',
   ]);
+});
+
+test('deferred answers retain their question without pretending the review continues', async () => {
+  const h = harness();
+  h.waiting('deferred');
+  await h.emit('feedback_waiting_input');
+  assert.equal(h.nodes.get('[data-feedback-progress-detail]').textContent, '暂无法确认，问题已保留：' + h.question);
+  assert.equal(h.nodes.get('[data-session-feedback-question]').textContent, '暂无法确认，问题和待办已保留。 ' + h.question);
+  assert.equal(h.steps.some(step => step.classes.has('is-active')), false);
+  assert.equal(h.calls.length, 2);
 });
 
 test('ongoing feedback review keeps its progress state and does not expose a clarification form', async () => {

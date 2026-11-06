@@ -178,6 +178,8 @@ def test_real_workbuddy_driver_returns_control_pause_after_owned_cleanup(tmp_pat
     broker, store, run_id, token = make_broker(tmp_path, runtime=binding)
     state = store.update_harness_state(run_id, {"terminal_protocol": 2})
     async def native(**kwargs):
+        from sap_business_agents_platform.runtime_clarification import POLICY
+        assert kwargs["payload"]["prompt"].count(POLICY) == 1
         result = await kwargs["tool_handler"]("request_query_clarification", {"question": "Company?"})
         assert result["_runtime_report_stop_code"] == "runtime_input_requested"
         raise WorkBuddyError("runtime_input_requested")

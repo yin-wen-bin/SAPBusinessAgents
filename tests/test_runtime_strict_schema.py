@@ -117,6 +117,8 @@ def test_real_driver_full_terminal_with_same_question_and_synthetic_evidence(tmp
     async def scenario():
         broker,store,run,token,accepted=await prepared_report(tmp_path,provider)
         from tests.test_workbuddy_harness_nullable import envelope
+        from sap_business_agents_platform.runtime_clarification import POLICY
+        expected_prompt = QUERY + '\n\n' + POLICY
         canonical=envelope()
         for key in ('input_kind','input_field','clarification_question'):canonical.pop(key)
         canonical.update(presentation=accepted['validated_report'],evidence_refs=[
@@ -132,6 +134,7 @@ def test_real_driver_full_terminal_with_same_question_and_synthetic_evidence(tmp
         if provider=='workbuddy':
             from sap_business_agents_platform.workbuddy_driver import WorkBuddyHarnessDriver as Driver
             async def native(**kwargs):
+                assert kwargs['payload']['prompt'] == expected_prompt
                 observed.append(kwargs);preflight(kwargs['payload']['output_schema'])
                 return {'text':json.dumps(wire),'output_format':'native_json_schema','actual_model':'fixture-model'}
             owner.manager=SimpleNamespace(supervisor=SimpleNamespace(run=native,cleanup_deadlines={},reconcile=lambda:[]))
@@ -150,7 +153,7 @@ def test_real_driver_full_terminal_with_same_question_and_synthetic_evidence(tmp
                 async def __aexit__(self,*_):pass
                 async def thread_start(self,**kwargs):observed.append(kwargs);return self
                 async def turn(self,prompt,**kwargs):
-                    assert prompt==QUERY;observed.append(kwargs);preflight(kwargs['output_schema']);return Turn()
+                    assert prompt==expected_prompt;observed.append(kwargs);preflight(kwargs['output_schema']);return Turn()
             monkeypatch.setattr(harness,'_safe_codex',lambda *a,**kw:Client())
             async def monitor(*a):await asyncio.Event().wait()
             owner._monitor_deadline=monitor

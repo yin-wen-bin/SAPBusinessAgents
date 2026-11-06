@@ -177,6 +177,8 @@ def finalize(settings, store, broker, run_id, payload, *, thread_id, turn_count,
         {"thread_id": thread_id, "turn_count": turn_count, "active_turn_id": None},
     )
     budget = broker.budget_snapshot(run_id)
+    from .runtime_input_control import finish_answer
+    finish_answer(store, run_id, report_validated=final_report_validated and status != "waiting_input")
     return HarnessOutcome(
         thread_id=thread_id,
         turn_count=turn_count,

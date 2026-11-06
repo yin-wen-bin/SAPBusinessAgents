@@ -726,18 +726,19 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
     } finally { setBusy(false); }
   };
 
-  const continueComposition = async () => {
-    if (!draft || !clarificationInput.trim()) return;
+  const continueComposition = async (defer = false) => {
+    if (!draft || (!defer && !clarificationInput.trim())) return;
     setBusy(true); setMessage("");
     try {
       const response = await fetch(`${apiBase}/api/authoring/workflows/${encodeURIComponent(draft.draft_id)}/composition-input`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ input: clarificationInput.trim() }),
+        body: JSON.stringify({ input: defer ? "暂无法确认 / I don't know" : clarificationInput.trim(),
+          ...(defer ? { clarificationDisposition: "defer", expectedRevision: draft.revision, expectedQuestion: composition?.clarification_question } : {}) }),
       });
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.detail?.message ?? payload.detail ?? "Composition failed");
-      setClarificationInput(""); applyDraft(payload as Draft); pollDraft(payload.draft_id);
+      if (!defer) setClarificationInput(""); applyDraft(payload as Draft); if (!defer) pollDraft(payload.draft_id);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : String(error));
     } finally { setBusy(false); }
@@ -795,18 +796,19 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
     } finally { setBusy(false); }
   };
 
-  const continueWorkflowFeedback = async () => {
-    if (!draft || !conversation || !feedbackInput.trim()) return;
+  const continueWorkflowFeedback = async (defer = false) => {
+    if (!draft || !conversation || (!defer && !feedbackInput.trim())) return;
     setBusy(true); setMessage("");
     try {
       const response = await fetch(`${apiBase}/api/authoring/workflows/${encodeURIComponent(draft.draft_id)}/feedback-input`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ baseTurn: conversation.current_turn, input: feedbackInput.trim() }),
+        body: JSON.stringify({ baseTurn: conversation.current_turn, input: defer ? "暂无法确认 / I don't know" : feedbackInput.trim(),
+          ...(defer ? { clarificationDisposition: "defer", expectedRevision: draft.revision, expectedQuestion: composition?.clarification_question } : {}) }),
       });
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.detail?.message ?? payload.detail ?? "Workflow feedback failed");
-      setFeedbackInput(""); applyDraft(payload as Draft); await refreshConversation(payload.draft_id); pollDraft(payload.draft_id);
+      if (!defer) setFeedbackInput(""); applyDraft(payload as Draft); await refreshConversation(payload.draft_id); if (!defer) pollDraft(payload.draft_id);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : String(error));
     } finally { setBusy(false); }
@@ -1111,7 +1113,9 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
       {message && <p className="workflow-builder-message" role="status">{message}</p>}
       {draft && conversation && activeStep !== "publish" && <WorkflowConversationTimeline conversation={conversation} locale={locale} labels={t} onUndo={undoRevision} busy={busy} />}
       {draft?.status === "planning" && pendingFeedback && <section className="workflow-composition-state" aria-live="polite"><span className="workflow-spinner" />{t.feedbackPlanning}</section>}
-      {draft?.status === "waiting_input" && pendingFeedback && <section className="workflow-clarification-card"><p className="eyebrow">{t.feedbackClarification}</p><h2>{composition?.clarification_question}</h2><div><input value={feedbackInput} placeholder={t.feedbackInput} onChange={(event) => setFeedbackInput(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") void continueWorkflowFeedback(); }} /><button disabled={busy || !feedbackInput.trim()} onClick={continueWorkflowFeedback}>{t.continueCompose}</button></div></section>}
+      {draft?.status === "waiting_input" && pendingFeedback && <section className="workflow-clarification-card"><p className="eyebrow">{t.feedbackClarification}</p><h2>{composition?.clarification_question}</h2><div><input value={feedbackInput} placeholder={t.feedbackInput} onChange={(event) => setFeedbackInput(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") void continueWorkflowFeedback(); }} /><button disabled={busy || !feedbackInput.trim()} onClick={() => continueWorkflowFeedback()}>{t.continueCompose}</button></div>
+        {composition?.clarification_deferred ? <p role="status">{locale === "zh" ? "暂无法确认，保留问题和待办。" : "Unconfirmed; question and follow-up retained."}</p> : <button disabled={busy} onClick={() => continueWorkflowFeedback(true)}>{locale === "zh" ? "暂无法确认" : "I don't know"}</button>}
+      </section>}
 
       {activeStep === "compose" && <section className="workflow-wizard-stage">
         <section className="workflow-intent-panel">
@@ -1123,7 +1127,9 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
         {compositionError?.message && <section className="workflow-composition-state is-error workflow-composition-error" role="alert"><strong>{t.compositionFailed}</strong><p>{compositionErrorText}</p><dl><div><dt>{t.issueNode}</dt><dd><code>{compositionErrorNode}</code></dd></div><div><dt>{t.issuePort}</dt><dd><code>{compositionErrorPort}</code></dd></div></dl>{compositionRetryable && <button disabled={busy} onClick={retryComposition}>{busy ? t.retryingComposition : t.retryComposition}</button>}</section>}
         {draft && !["planning", "waiting_input"].includes(draft.status) && !composition?.error?.message && <section className={`workflow-draft-ready${gaps.length ? " is-warning" : ""}`} role="status" aria-live="polite"><strong>{gaps.length ? `${t.draftReadyWithGaps} · ${gaps.length}` : t.draftReady}</strong><p>{draft.workflow.nodes.length} {t.draftStepUnit}{locale === "zh" ? "。" : "."} {t.draftReadyDetail}</p></section>}
         {dismissedRequestedOutputs.length > 0 && !compositionError?.message && <section className="workflow-normalization-note" role="note"><strong>{t.normalizedOutputs} · {dismissedRequestedOutputs.length}</strong><p>{t.normalizedOutputsHelp}</p><code>{dismissedRequestedOutputs.map((item) => `${item.stage_id}.${item.port}`).join(" · ")}</code></section>}
-        {draft?.status === "waiting_input" && !pendingFeedback && <section className="workflow-clarification-card"><p className="eyebrow">{t.clarify}</p><h2>{composition?.clarification_question}</h2><div><input value={clarificationInput} placeholder={t.clarifyPlaceholder} onChange={(event) => setClarificationInput(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") void continueComposition(); }} /><button disabled={busy || !clarificationInput.trim()} onClick={continueComposition}>{t.continueCompose}</button></div></section>}
+        {draft?.status === "waiting_input" && !pendingFeedback && <section className="workflow-clarification-card"><p className="eyebrow">{t.clarify}</p><h2>{composition?.clarification_question}</h2><div><input value={clarificationInput} placeholder={t.clarifyPlaceholder} onChange={(event) => setClarificationInput(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") void continueComposition(); }} /><button disabled={busy || !clarificationInput.trim()} onClick={() => continueComposition()}>{t.continueCompose}</button></div>
+          {composition?.clarification_deferred ? <p role="status">{locale === "zh" ? "暂无法确认，保留问题和待办。" : "Unconfirmed; question and follow-up retained."}</p> : <button disabled={busy} onClick={() => continueComposition(true)}>{locale === "zh" ? "暂无法确认" : "I don't know"}</button>}
+        </section>}
         {draft && !["planning", "waiting_input"].includes(draft.status) && !compositionError?.message && <div className="workflow-stage-actions"><button className="primary" onClick={() => moveToStep("review", draft.draft_id)}>{t.nextReview}</button></div>}
       </section>}
 

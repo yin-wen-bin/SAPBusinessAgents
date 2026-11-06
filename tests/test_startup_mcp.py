@@ -264,6 +264,51 @@ def test_real_participant_passes_writer_guard_but_unknown_process_does_not(tmp_p
     finally: stream.close()
 
 
+def test_workbuddy_switch_coordinates_existing_stdio_connection(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from sap_business_agents_platform.sdk_manager import SDKManagerError
+    from sap_business_agents_platform.workbuddy_online_update import UpdateBackend
+
+    stream = Stream(tmp_path)
+    try:
+        stream.request(1, 'initialize')
+        registered = json.loads(next(directory(stream.root).glob('[0-9]*.json')).read_bytes())
+        rows = [{**row(registered['pid']), 'CommandLine':f'python -m {COMPONENT} --repository {stream.root}'}]
+        monkeypatch.setattr(launcher.subprocess, 'check_output', lambda *a, **k: json.dumps(rows))
+        registry = SimpleNamespace(
+            repository_root=stream.root,
+            selection_path=stream.root / '.local-data/sdk-runtimes/selection.json',
+            workbuddy=SimpleNamespace(environment=SimpleNamespace(state=lambda: {})),
+        )
+        record = {'operation_id':'update_'+'a'*32, 'deadline_at':time.time()+30}
+        backend = UpdateBackend(registry, record, anchor={'backend':{}})
+        monkeypatch.setattr(backend, 'preflight', lambda: None)
+
+        async def run():
+            barrier = await asyncio.to_thread(backend.enter_switch)
+            try:
+                await asyncio.to_thread(backend._switch_action, backend.clearance)
+                result = stream.tool(2, 'test_prepare')
+                assert result['structuredContent']['accepted'] is False
+            finally:
+                await asyncio.to_thread(backend.leave_switch, barrier)
+            assert not stream.tool(3)['isError']
+
+            rows.append({**row(999999), 'CommandLine':f'python {stream.root}/unknown.py'})
+            with pytest.raises(SDKManagerError) as exc:
+                await asyncio.to_thread(backend.enter_switch)
+            assert exc.value.code == 'startup_other_writers_active'
+            assert '999999' not in str(exc.value)
+            assert not (directory(stream.root) / 'maintenance.json').exists()
+            assert not stream.tool(4)['isError']
+
+        asyncio.run(run())
+    finally:
+        stream.close()
+
+
 def test_queued_calls_are_admitted_before_dispatch_and_new_calls_reject_immediately(tmp_path):
     program = '''
 import sys,time,uuid

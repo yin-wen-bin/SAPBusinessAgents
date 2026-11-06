@@ -15,6 +15,8 @@ def turn_prompt(query, *, continuing, acceptance_spec=None, version=1):
         prompt = prompt[:start] + ("For a missing business condition call request_query_clarification. "
             "For a missing bank receipt reference call request_secure_receipt_reference; never put its value in a tool argument or ordinary conversation. "
             "These tools pause the run through the platform; do not return a waiting_input business terminal. ") + prompt[end:]
+    from .runtime_clarification import POLICY
+    prompt += "\n" + POLICY
     prompt += "\n" + report_instructions(acceptance=acceptance_spec is not None)
     from .runtime_terminal_contract import handoff_instructions
     prompt += handoff_instructions(terminal_schema(acceptance_spec, version=version))

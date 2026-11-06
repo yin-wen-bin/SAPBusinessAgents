@@ -112,6 +112,7 @@ class RunPageLease(BaseModel):
 class RunInput(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
     input_request_id: str | None = Field(default=None, alias="inputRequestId")
+    clarification_disposition: Literal["defer"] | None = Field(default=None, alias="clarificationDisposition")
     input: str | None = Field(default=None, min_length=1)
     sensitive_inputs: dict[str, str] = Field(
         default_factory=dict, alias="sensitiveInputs"
@@ -128,7 +129,9 @@ class RunInput(BaseModel):
             for name, value in self.sensitive_inputs.items()
             if isinstance(value, str) and value.strip()
         }
-        if self.input is None and not self.sensitive_inputs:
+        if self.clarification_disposition and (not self.input_request_id or self.sensitive_inputs):
+            raise ValueError("defer requires a bound inputRequestId and no sensitive input")
+        if self.input is None and not self.sensitive_inputs and not self.clarification_disposition:
             raise ValueError("input or sensitiveInputs is required")
         return self
 
@@ -171,12 +174,16 @@ class FreeQueryFeedbackInput(BaseModel):
 
     base_iteration: int = Field(alias="baseIteration", ge=1)
     input: str = Field(min_length=1, max_length=12_000)
+    feedback_request_id: str | None = Field(default=None, alias="feedbackRequestId", max_length=120)
+    expected_question: str | None = Field(default=None, alias="expectedQuestion", max_length=12_000)
     sensitive_inputs: dict[str, str] = Field(
         default_factory=dict, alias="sensitiveInputs"
     )
 
     @model_validator(mode="after")
     def strip_input(self) -> "FreeQueryFeedbackInput":
+        if bool(self.feedback_request_id) != bool(self.expected_question):
+            raise ValueError("feedbackRequestId and expectedQuestion must be supplied together")
         self.input = self.input.strip()
         if not self.input:
             raise ValueError("input must not be blank")
@@ -694,6 +701,7 @@ class AgentFeedbackRequest(BaseModel):
     annotations: list[AgentFeedbackAnnotation] = Field(default_factory=list, max_length=20)
     reply_to_clarification_id: str | None = Field(default=None, alias="replyToClarificationId", max_length=100)
     clarification_option_id: str | None = Field(default=None, alias="clarificationOptionId", max_length=80, pattern=r"^[A-Za-z0-9_-]+$")
+    clarification_disposition: Literal["defer"] | None = Field(default=None, alias="clarificationDisposition")
     enqueue_if_busy: bool = Field(default=False, alias="enqueueIfBusy")
     image_ids: list[str] = Field(default_factory=list, alias="imageIds", max_length=3)
     selection: AgentFeedbackSelection | None = None
@@ -702,6 +710,8 @@ class AgentFeedbackRequest(BaseModel):
 
     @model_validator(mode="after")
     def strip_feedback(self) -> "AgentFeedbackRequest":
+        if self.clarification_disposition and (not self.reply_to_clarification_id or self.clarification_option_id or self.annotations or self.image_ids or self.selection):
+            raise ValueError("defer must only answer a bound clarification")
         self.feedback = self.feedback.strip()
         if not self.feedback:
             raise ValueError("feedback must not be blank")
@@ -927,6 +937,9 @@ class WorkflowCompositionInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     input: str = Field(min_length=1, max_length=4_000)
+    clarificationDisposition: Literal["defer"] | None = None
+    expectedRevision: int | None = Field(default=None, ge=1)
+    expectedQuestion: str | None = Field(default=None, max_length=12_000)
 
     @model_validator(mode="after")
     def strip_input(self) -> "WorkflowCompositionInput":
@@ -964,9 +977,12 @@ class WorkflowFeedbackRequest(BaseModel):
     references: list[WorkflowAssistantReference] = Field(default_factory=list, max_length=20)
     allowed_change_paths: list[str] | None = Field(default=None, alias="allowedChangePaths", min_length=1, max_length=20)
     reply_to_clarification_id: str | None = Field(default=None, alias="replyToClarificationId", max_length=150)
+    clarification_disposition: Literal["defer"] | None = Field(default=None, alias="clarificationDisposition")
 
     @model_validator(mode="after")
     def strip_feedback(self) -> "WorkflowFeedbackRequest":
+        if self.clarification_disposition and (not self.reply_to_clarification_id or self.references or self.allowed_change_paths):
+            raise ValueError("defer must only answer a bound clarification")
         self.feedback = self.feedback.strip()
         if not self.feedback:
             raise ValueError("feedback must not be blank")
@@ -983,6 +999,9 @@ class WorkflowFeedbackInput(BaseModel):
 
     base_turn: int = Field(alias="baseTurn", ge=1)
     input: str = Field(min_length=1, max_length=4_000)
+    clarificationDisposition: Literal["defer"] | None = None
+    expectedRevision: int | None = Field(default=None, ge=1)
+    expectedQuestion: str | None = Field(default=None, max_length=12_000)
 
     @model_validator(mode="after")
     def strip_input(self) -> "WorkflowFeedbackInput":

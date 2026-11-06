@@ -360,7 +360,7 @@ class CodexThread:
             from .runtime_stage import stage_metadata
             run = observed_role_run if stage_metadata() and callable(getattr(self.native, "turn", None)) else None
             arguments = {"output_schema": native_output_schema(output_schema), "effort": effort, **native_options(options)}
-            result = await run(self.native, prompt, **arguments) if run else await self.native.run(prompt, **arguments)
+            result = await run(self.native, request.prompt, **arguments) if run else await self.native.run(request.prompt, **arguments)
         except Exception as exc:
             failure = role_schema_error(exc, output_schema)
             if failure is not None:

@@ -273,6 +273,8 @@ class RuntimeRequest:
         # Own request data so model output and later defaults cannot mutate it.
         for name in ("binding", "prompt", "output_schema", "permissions", "tools", "tool_session", "context"):
             object.__setattr__(self, name, copy.deepcopy(getattr(self, name)))
+        from .runtime_clarification import prompt
+        object.__setattr__(self, "prompt", prompt(self.prompt, self.operation))
 
     def remaining(self) -> float | None:
         if self.deadline is None:

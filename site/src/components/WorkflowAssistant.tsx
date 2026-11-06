@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import SafeMarkdown from "./SafeMarkdown";
+import { clarificationLabel } from "../lib/assistantClarification";
 import AssistantRound from "./AssistantRound";
 import AssistantHistory from "./AssistantHistory";
 import { AssistantResize, useAssistantWidth } from "./AssistantResize";
@@ -12,7 +13,7 @@ import { createWorkflowRefresh } from "../lib/workflowRefresh";
 type Round = { request_id: string; status: string; intent: "explain" | "revise"; message: string;
   answer?: string; presentation_version?: string; question?: string; clarification_id?: string; base_revision: number; result_revision?: number;
   failure_code?: string; validation_issues?: { path: string; constraint: string }[]; diff?: unknown[]; binding_changes?: boolean; runtime?: unknown; capabilities?: unknown };
-type Snapshot = { rounds: Round[]; events: { id: number; phase: string; request_id: string }[] };
+type Snapshot = { rounds: (Round & { clarification_resolution?: string; clarification_disposition?: string })[]; events: { id: number; phase: string; request_id: string }[] };
 type Props = { apiBase: string; locale: Locale; draftId?: string; revision?: number; step: string;
   fieldPath?: string; fieldLabel?: string; openRequest?: number; published: boolean; dirty: boolean; busy: boolean;
   prepare: (intent: "explain" | "revise", requestId: string) => Promise<{ draft_id: string; revision: number }>;
@@ -52,7 +53,7 @@ export default function WorkflowAssistant(props: Props) {
   const cursor = useRef(0);
   const refreshRef = useRef(props.refresh);
   refreshRef.current = props.refresh;
-  const reply = snapshot.rounds.find(r => r.status === "waiting_input");
+  const reply = [...snapshot.rounds].reverse().find(r => r.status === "waiting_input" || r.clarification_resolution === "deferred");
   const running = snapshot.rounds.find(r => ["running", "cancelling", "cleanup_pending"].includes(r.status));
   useEffect(() => { setRestrictFields(false); }, [props.fieldPath, props.draftId, props.revision, props.dirty]);
   useEffect(() => { if (props.openRequest) setOpen(true); }, [props.openRequest]);
@@ -121,23 +122,24 @@ export default function WorkflowAssistant(props: Props) {
     return () => { closed = true; reads.cancel(); events.close(); window.clearTimeout(timer); };
   }, [props.apiBase, props.draftId]);
 
-  const send = async (intent: "explain" | "revise", annotationSend = false) => {
-    if (!text.trim() && !annotationItems.length && !pending.current) return;
+  const send = async (intent: "explain" | "revise", annotationSend = false, defer = false) => {
+    if (defer && (!reply || props.dirty || pending.current || running || sending)) return;
+    if (!defer && !text.trim() && !annotationItems.length && !pending.current) return;
     setSending(true); setError("");
     try {
       if (!pending.current) {
-        if (annotationItems.length && (props.dirty || annotation.stale)) {
+        if (!defer && annotationItems.length && (props.dirty || annotation.stale)) {
           throw new Error(zh ? "请先保存，再重新选择并核对标注。" : "Save first, then select and review the annotations again.");
         }
         if (intent === "revise" && restrictFields && props.dirty) {
           throw new Error(zh ? "请先显式保存，再重新选择字段并确认修改范围。" : "Save explicitly, then select the field and confirm the scope again.");
         }
-        if (mode === "full_access" && !window.confirm(zh
+        if (!defer && mode === "full_access" && !window.confirm(zh
           ? "可信本地模式允许原生命令，工作副本不是操作系统沙箱。平台工具仍受授权控制。确认使用？"
           : "Trusted local mode permits native commands and is not an OS sandbox. Platform tools remain authorized. Continue?")) return;
         const requestId = crypto.randomUUID();
-        const draft = await props.prepare(intent, requestId);
-        if (annotationItems.some(item => item.reference.draftId !== draft.draft_id || item.reference.revision !== draft.revision)) {
+        const draft = defer && props.draftId && props.revision ? { draft_id: props.draftId, revision: props.revision } : await props.prepare(intent, requestId);
+        if (!defer && annotationItems.some(item => item.reference.draftId !== draft.draft_id || item.reference.revision !== draft.revision)) {
           throw new Error(zh ? "标注所属草稿或修订已变化，请重新核对。" : "The annotation draft or revision changed. Review the targets again.");
         }
         const references = annotationItems.length ? annotationItems.map(item => ({ ...item.reference, comment: item.comment }))
@@ -147,7 +149,8 @@ export default function WorkflowAssistant(props: Props) {
           replyToClarificationId: reply?.clarification_id ?? null,
           references,
           ...(intent === "revise" && restrictFields && props.fieldPath && !annotationItems.length ? { allowedChangePaths: [props.fieldPath] } : {}),
-          ...(intent === "revise" && restrictFields && annotationItems.length ? { allowedChangePaths: annotationItems.map(item => item.reference.path) } : {}) };
+          ...(intent === "revise" && restrictFields && annotationItems.length ? { allowedChangePaths: annotationItems.map(item => item.reference.path) } : {}),
+          ...(defer ? { clarificationDisposition: "defer", feedback: zh ? "暂无法确认" : "I don't know", references: [], allowedChangePaths: undefined } : {}) };
         pending.current = { url: `${props.apiBase}/api/authoring/workflows/${encodeURIComponent(draft.draft_id)}/feedback`, body };
         sessionStorage.setItem(`workflow-assistant-pending:${draft.draft_id}`, JSON.stringify(pending.current));
       }
@@ -160,7 +163,7 @@ export default function WorkflowAssistant(props: Props) {
         throw new Error(value.detail?.code ?? value.detail?.message ?? "Request rejected");
       }
       sessionStorage.removeItem(`workflow-assistant-pending:${value.draft_id}`);
-      pending.current = null; setText(""); setAnnotationItems([]); setAnnotationMode(false); setOpen(true);
+      pending.current = null; if (!defer) { setText(""); setAnnotationItems([]); setAnnotationMode(false); } setOpen(true);
       refreshRef.current();
       const state = await fetch(`${props.apiBase}/api/authoring/workflows/${value.draft_id}/assistant`);
       if (state.ok) setSnapshot(await state.json());
@@ -212,7 +215,7 @@ export default function WorkflowAssistant(props: Props) {
         summary={<strong>{label} · {round.status === "completed" ? (zh ? "已完成" : "Completed") : round.status === "failed" ? (zh ? "执行失败" : "Failed") : (zh ? "待处理" : "In progress / needs attention")}</strong>}>
         <p>{round.message}</p>{!round.question && result.text && <SafeMarkdown text={result.text} />}
         {result.saved && <p className="assistant-save-result">{zh ? "修改已保存，尚未发布；请重新核对设计和验证状态。" : "Changes saved, not published. Review design and validation status."}</p>}
-        {round.question && <p>{round.question}</p>}
+        {round.question && <><p role="status">{clarificationLabel(round.clarification_resolution || "pending", props.locale)}</p><p>{round.question}</p></>}
         {round.failure_code && <p role="alert">{failureMessage(round.failure_code, zh)}</p>}
         {round.validation_issues?.length ? <ul>{round.validation_issues.map(issue => <li key={`${issue.path}:${issue.constraint}`}>{zh ? "定义校验未通过，请核对修改范围和工作流连接。" : "Definition validation failed. Review the change scope and workflow connections."}</li>)}</ul> : null}
         {round.binding_changes && <p role="alert">{zh ? "本轮改变了固定 Agent 或连接绑定，必须重新确认设计与验证。" : "Fixed Agent or connection bindings changed; design confirmation and validation are required again."}</p>}
@@ -225,7 +228,9 @@ export default function WorkflowAssistant(props: Props) {
 
         {["queued", "needs_review", "waiting_input", "running"].includes(round.status) && <button onClick={() => void cancel(round)}>{zh ? "撤回／取消" : "Withdraw / cancel"}</button>}
       </AssistantRound> }; })} /></div>
-      {reply && <p role="status">{zh ? "待回答：" : "Awaiting your answer: "}{reply.question}</p>}
+      {reply && <div><p role="status">{clarificationLabel(reply.clarification_resolution || "pending", props.locale)}: {reply.question}</p>
+        {reply.clarification_resolution !== "deferred" && <button type="button" disabled={sending || !!running || props.dirty || !!pending.current} onClick={() => send(reply.intent, false, true)}>{zh ? "暂无法确认" : "I don't know"}</button>}
+        <small>{zh ? "回答不代替事实证据，也不增加权限。" : "Answers are not factual evidence and do not grant permissions."}</small></div>}
       {snapshot.rounds.at(-1)?.failure_code && <p role="alert">{failureMessage(snapshot.rounds.at(-1)!.failure_code!, zh)}</p>}
       {running && <p role="status">{snapshot.events.filter(e => e.request_id === running.request_id).at(-1)?.phase} · {zh ? "关闭后继续执行" : "Continues when closed"}</p>}
       {running?.status === "cleanup_pending" && <p role="alert">{zh ? "旧 SDK 任务清理尚未确认，暂不派发新消息。请核对服务进程。" : "SDK cleanup is unconfirmed. New messages remain blocked; check service processes."}</p>}

@@ -667,7 +667,10 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
             if not self.store.list_agent_conversation_turns(managed_id):
                 self.store.save_agent_conversation_turn({
                     "draft_id": managed_id, "turn": 1, "parent_turn": None, "kind": "initial",
-                    "status": "completed", "decision": {"source": "free_query", "source_draft_id": source_id},
+                    "status": "completed", "decision": {"source": "free_query", "source_draft_id": source_id,
+                        **({"pending_clarification": copy.deepcopy(source.origin["pending_clarification"])}
+                           if source.origin.get("pending_clarification") else {}),
+                        "clarification_history": copy.deepcopy(source.origin.get("clarification_history") or [])},
                     "base_revision": None, "result_revision": 1, "diff": [], "completed_at": utc_now(),
                 })
             self.store.save_draft_import(source_id, managed_id, source_hash)
@@ -797,7 +800,8 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
             "revisions": self.store.list_agent_authoring_revisions(draft_id),
             "conversation": [self._public_feedback_turn(turn) for turn in self.store.list_agent_conversation_turns(draft_id)],
             "conversation_event_sequence": self.store.latest_agent_conversation_event_sequence(draft_id),
-            "pending_clarifications": pending_questions(self.store.list_agent_conversation_turns(draft_id), int(draft["revision"])),
+            "pending_clarifications": pending_questions(self.store.list_agent_conversation_turns(draft_id), int(draft["revision"]),
+                agent_execution_digest(revision["package"]["manifest"], revision["package"].get("rules"))),
             "assistant_capabilities": self._assistant_capabilities((draft.get("metadata") or {}).get("runtime_snapshot") or {}),
             "feedback_sources": feedback_sources,
             "active_operation": active_operation,

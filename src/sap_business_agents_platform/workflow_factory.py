@@ -440,7 +440,7 @@ class WorkflowDraftService:
         return draft
 
     def provide_composition_input(
-        self, draft_id: str, clarification_input: str
+        self, draft_id: str, clarification_input: str, *, disposition=None, expected_revision=None, expected_question=None
     ) -> WorkflowDraftRecord:
         draft = self.store.get_workflow_draft(draft_id)
         if draft.status != "waiting_input":
@@ -448,14 +448,23 @@ class WorkflowDraftService:
                 "This workflow draft is not waiting for composition input.",
                 code="workflow_composition_not_waiting",
             )
+        from .runtime_clarification import explicitly_unknown
+        if disposition == "defer" or explicitly_unknown(clarification_input):
+            # Legacy answers are already restricted to the current waiting
+            # draft. Explicit new controls must also match the rendered question.
+            if disposition is None:
+                expected_revision, expected_question = draft.revision, draft.composition.get("clarification_question")
+            return self._defer_clarification(draft, clarification_input, expected_revision, expected_question)
         history = list(draft.composition.get("clarification_history") or [])
         history.append(
             {
                 "question": str(draft.composition.get("clarification_question") or ""),
                 "answer": clarification_input,
+                "resolution": "processing", "source_type": "user_statement_not_evidence", "revision": draft.revision,
             }
         )
         draft.composition["clarification_history"] = history
+        draft.composition.pop("clarification_deferred", None)
         draft.composition["clarification_question"] = ""
         turn = self._next_turn(
             draft,
@@ -542,7 +551,7 @@ class WorkflowDraftService:
         return draft
 
     def provide_feedback_input(
-        self, draft_id: str, *, base_turn: int, value: str
+        self, draft_id: str, *, base_turn: int, value: str, disposition=None, expected_revision=None, expected_question=None
     ) -> WorkflowDraftRecord:
         draft = self.store.get_workflow_draft(draft_id)
         state = self._conversation_state(draft)
@@ -556,6 +565,15 @@ class WorkflowDraftService:
                 "This workflow conversation is not waiting for feedback input.",
                 code="workflow_feedback_not_waiting",
             )
+        from .runtime_clarification import explicitly_unknown
+        if disposition == "defer" or explicitly_unknown(value):
+            if disposition is None:
+                expected_revision, expected_question = draft.revision, draft.composition.get("clarification_question")
+            return self._defer_clarification(draft, value, expected_revision, expected_question)
+        draft.composition.pop("clarification_deferred", None)
+        draft.composition.setdefault("clarification_history", []).append({
+            "question": draft.composition.get("clarification_question"), "answer": value,
+            "resolution": "processing", "source_type": "user_statement_not_evidence", "revision": draft.revision})
         turn = self._next_turn(
             draft,
             kind="clarification",
@@ -578,6 +596,21 @@ class WorkflowDraftService:
         )
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        return draft
+
+    def _defer_clarification(self, draft, answer, revision, question):
+        # Retain the existing waiting lifecycle; no task, candidate or acceptance
+        # is created. Snapshot-bound retries only acknowledge the same question.
+        if revision != draft.revision or not question or question != draft.composition.get("clarification_question"):
+            raise WorkflowDraftError("The question or revision changed.", code="workflow_clarification_stale")
+        record = {"question": question, "answer": answer, "revision": revision,
+                  "resolution": "deferred", "source_type": "user_statement_not_evidence"}
+        if draft.composition.get("clarification_deferred") == record:
+            return draft
+        draft.composition.setdefault("clarification_history", []).append(record)
+        draft.composition["clarification_deferred"] = record
+        draft.updated_at = utc_now()
+        self.store.save_workflow_draft(draft)
         return draft
 
     async def _process_feedback(self, draft_id: str, turn: int) -> None:
@@ -639,6 +672,9 @@ class WorkflowDraftService:
                 state["pending_feedback"] = pending
                 draft.composition["conversation"] = state
                 draft.composition["clarification_question"] = question
+                for answer in draft.composition.get("clarification_history") or []:
+                    if answer.get("resolution") == "processing":
+                        answer["resolution"] = "needs_clarification"
                 draft.status = "waiting_input"
                 self._complete_turn(
                     draft, turn, status="waiting_input", action=action, decision=decision
@@ -1507,6 +1543,9 @@ class WorkflowDraftService:
                         "The Agent Runtime requested clarification without returning a question."
                     )
                 draft.status = "waiting_input"
+                for answer in draft.composition.get("clarification_history") or []:
+                    if answer.get("resolution") == "processing":
+                        answer["resolution"] = "needs_clarification"
                 draft.composition.update(
                     {
                         "catalog_digest": catalog["digest"],
@@ -1620,6 +1659,9 @@ class WorkflowDraftService:
         composition["clarification_history"] = list(
             draft.composition.get("clarification_history") or []
         )
+        for answer in composition["clarification_history"]:
+            if answer.get("resolution") == "processing":
+                answer.update(resolution="confirmed", confirmation_scope="this_workflow_definition_only")
         composition["runtime_provider_id"] = provider_id
         composition["reconciling"] = False
         composition["proposal_snapshot"] = deepcopy_json(proposal)

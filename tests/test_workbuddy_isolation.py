@@ -356,18 +356,23 @@ def test_platform_history_excludes_secrets_sdk_ids_and_acceptance_answers():
     from sap_business_agents_platform.workbuddy_harness import WorkBuddyHarnessController
     class Store:
         def get_run(self, run_id):
-            return SimpleNamespace(query="current" if run_id == "current" else "Password=secret 采购订单")
+            return SimpleNamespace(query="current" if run_id == "current" else "Password=secret 采购订单",
+                                   status="running" if run_id == "current" else "inconclusive")
         def get_free_query_session_by_run(self, run_id):
             return {"session_id": "session", "original_query": "采购订单"}
         def list_free_query_iterations(self, _):
             return [{"run_id": "previous", "iteration": 1, "feedback": "只查询工厂1010", "execution_action": "requery"},
                     {"run_id": "current", "iteration": 2}]
+        def list_free_query_feedback_requests(self, session_id):
+            assert session_id == "session"
+            return []
         def get_harness_state(self, _):
             return {"platform_clarification_question": "哪个采购组织？"}
     controller = WorkBuddyHarnessController(None, Store(), None, None)
     context = controller.conversation_context("current", baseline=False)
     assert context["pending_question"] == "哪个采购组织？"
     assert context["previous_user_requests"][0]["feedback"] == "只查询工厂1010"
+    assert context["clarification_history"] == []
     assert "Password=secret" not in json.dumps(context)
     assert controller.conversation_context("current", baseline=True) == {}
 

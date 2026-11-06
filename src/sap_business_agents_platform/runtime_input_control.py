@@ -6,7 +6,7 @@ import uuid
 
 VERSION = 2
 TOOLS = (
-    {"name": "request_query_clarification", "description": "Pause this query to ask for one missing business condition. No external reads.",
+    {"name": "request_query_clarification", "description": "Pause for a missing business condition, ambiguous intent or material business definition. User answers are not SAP evidence or authorization. No external reads.",
      "inputSchema": {"type": "object", "additionalProperties": False, "required": ["question"],
                      "properties": {"question": {"type": "string", "minLength": 1, "maxLength": 2000}}}},
     {"name": "request_secure_receipt_reference", "description": "Pause to request a bank receipt reference through the protected UI. Never pass its value to this tool.",
@@ -59,6 +59,9 @@ def request(store, run_id, name, arguments):
             if prior["tool"] != name or prior["question"] != question:
                 raise InputControlError("input_request_conflict")
             return {"ok": True, "input_request_id": prior["id"], "control": "waiting_input"}
+        if prior.get("status") == "consumed":
+            prior["resolution"] = "needs_clarification"
+            state.setdefault("clarification_history", []).append(dict(prior))
         item = {"id": "input_" + uuid.uuid4().hex, "tool": name, "question": question,
                 "status": "pending", "created_at": utc_now(), "generation": int(prior.get("generation", 0)) + 1}
         state["input_control"] = item
@@ -99,9 +102,12 @@ def outcome(controller, run_id, context, turn_count, started):
         elapsed_seconds=int(time.monotonic() - started))
 
 
-def resume(store, run_id, *, request_id, value, sensitive, protector):
+def resume(store, run_id, *, request_id, value, sensitive, protector, disposition=None):
     """Consume request, save protected input and enqueue run state atomically."""
     from .models import utc_now
+    from .runtime_clarification import explicitly_unknown
+    if disposition == "defer" or request_id and not sensitive and explicitly_unknown(value or ""):
+        return defer(store, run_id, request_id=request_id, value=value, sensitive=sensitive)
     prepared = None
     if sensitive:
         if set(sensitive) != {"receipt_reference"} or value:
@@ -138,7 +144,8 @@ def resume(store, run_id, *, request_id, value, sensitive, protector):
             text = value.strip()
         from .runtime_query_clock import resume_wait, now
         resume_wait(state, now())
-        item.update(status="consumed", consumed_at=utc_now())
+        item.update(status="consumed", consumed_at=utc_now(), resolution="processing",
+                    answer=text, source_type="user_statement_not_evidence", run_id=run_id)
         state["input_control"] = item
         state["platform_clarification_question"] = None
         query = (run[2] or "") + "\nAdditional user information / 用户补充：" + text
@@ -148,6 +155,78 @@ def resume(store, run_id, *, request_id, value, sensitive, protector):
                    (query, json.dumps(public, ensure_ascii=False), run_id))
     store.append_event(run_id, "input_request_consumed", {"input_request_id": item["id"]})
     return query
+
+
+def defer(store, run_id, *, request_id, value, sensitive):
+    """Stop a cleaned input pause, without resuming a worker or inventing a report."""
+    from .models import utc_now
+    from .runtime_query_clock import checked, now, timestamp
+    if not request_id or sensitive:
+        raise InputControlError("input_request_kind_mismatch")
+    answer = (value or "").strip()
+    with store._lock, store._connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT state_json FROM harness_state WHERE run_id=?", (run_id,)).fetchone()
+        state = json.loads(row[0]) if row else {}
+        item = state.get("input_control") or {}
+        run = db.execute("SELECT status,cancel_requested FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        if item.get("id") != request_id:
+            raise InputControlError("input_request_stale")
+        if item.get("status") == "deferred" and run and run[0] == "inconclusive" and not run[1]:
+            if item.get("answer") != answer:
+                raise InputControlError("input_request_conflict")
+            return None
+        if not run or run[0] != "waiting_input" or run[1] or item.get("status") != "waiting":
+            raise InputControlError("input_request_consumed_or_closed")
+        if state.get("cleanup_incomplete") or state.get("acceptance_spec") is not None:
+            raise InputControlError("input_request_not_authorized")
+        clock = checked(state)
+        if clock is not None:
+            if clock["mode"] != "waiting":
+                raise InputControlError("runtime_execution_clock_not_waiting")
+            clock.update(mode="stopped", waiting_seconds=clock["waiting_seconds"] +
+                         max(0, (now() - timestamp(clock["waiting_started_at"])).total_seconds()),
+                         waiting_started_at=None, generation=clock["generation"] + 1)
+        item.update(status="deferred", resolution="deferred", answer=answer, consumed_at=utc_now(),
+                    source_type="user_statement_not_evidence", run_id=run_id)
+        state["input_control"] = item
+        db.execute("UPDATE harness_state SET state_json=?,updated_at=? WHERE run_id=?",
+                   (json.dumps(state, ensure_ascii=False), utc_now(), run_id))
+        error = {"code": "business_clarification_deferred", "message": item["question"],
+                 "detail": {"input_request_id": request_id, "resolution": "deferred", "cleanup_complete": True}}
+        from .models import RunProgress
+        progress_row = db.execute("SELECT progress_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        progress = RunProgress.model_validate(json.loads(progress_row[0]) if progress_row[0] else {})
+        progress.state, progress.deadline_phase, progress.next_deadline_at = "inconclusive", "completed", None
+        if clock is not None:
+            progress.elapsed_seconds = int(clock["elapsed_seconds"])
+        progress.updated_at = utc_now()
+        db.execute("UPDATE runs SET status='inconclusive',completed_at=?,error_json=?,progress_json=? WHERE run_id=?",
+                   (utc_now(), json.dumps(error, ensure_ascii=False), progress.model_dump_json(), run_id))
+    store.append_event(run_id, "clarification_deferred", {"input_request_id": request_id})
+    return None
+
+
+def finish_answer(store, run_id, *, report_validated):
+    """Record use of an answer only after the existing report checks succeeded.
+
+    This is a task definition, not evidence completeness, classification proof,
+    authorization or acceptance. Failure leaves the answer unconfirmed.
+    """
+    if not report_validated:
+        return
+    from .models import utc_now
+    with store._lock, store._connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT state_json FROM harness_state WHERE run_id=?", (run_id,)).fetchone()
+        state = json.loads(row[0]) if row else {}
+        item = state.get("input_control") or {}
+        run = db.execute("SELECT cancel_requested FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        if not run or run[0] or state.get("cleanup_incomplete") or item.get("status") != "consumed":
+            return
+        item.update(resolution="confirmed", confirmation_scope="this_run_definition_only")
+        db.execute("UPDATE harness_state SET state_json=?,updated_at=? WHERE run_id=?",
+                   (json.dumps(state, ensure_ascii=False), utc_now(), run_id))
 
 
 def recover(store, run_id, *, cleanup_complete):

@@ -18,6 +18,23 @@ from .runtime_contract import RuntimeContractError
 TERMINAL = {"completed", "failed", "cancelled", "interrupted", "withdrawn"}
 
 
+def clarification_scope(workflow: dict) -> str:
+    # Applicability of a user's definition, never execution authorization.
+    # Exclude known display-only fields, not similarly named business inputs.
+    scope = {k: v for k, v in workflow.items() if k not in {"title", "description"}}
+    if isinstance(scope.get("nodes"), list):
+        scope["nodes"] = [
+            {k: v for k, v in node.items() if k != "position"} if isinstance(node, dict) else node
+            for node in scope["nodes"]
+        ]
+    return workflow_digest(scope)
+
+
+def question_applies(question: dict, draft: Any) -> bool:
+    return question["base_revision"] == draft.revision or bool(
+        question.get("clarification_scope") and question["clarification_scope"] == clarification_scope(draft.workflow))
+
+
 def state(draft: Any) -> dict:
     return draft.composition.setdefault("assistant_v2", {"version": 2, "rounds": [], "events": []})
 
@@ -30,7 +47,7 @@ def event(draft: Any, request: str, phase: str, data: dict | None = None) -> Non
 
 def fingerprint(payload: dict) -> str:
     # Preserve fingerprints of pre-scope requests, including model_dump defaults.
-    payload = {k: v for k, v in payload.items() if k != "allowedChangePaths" or v is not None}
+    payload = {k: v for k, v in payload.items() if k not in {"allowedChangePaths", "clarificationDisposition"} or v is not None}
     # New optional reference metadata must not change old request fingerprints.
     if "references" in payload:
         payload["references"] = [{k: v for k, v in ref.items()
@@ -119,6 +136,11 @@ class WorkflowAssistant:
                         item["status"] = "cleanup_pending" if item["status"] == "running" else "needs_review"
                         item["failure_code"] = "workflow_assistant_interrupted"
                         event(current, item["request_id"], item["status"])
+                        for original in state(current)["rounds"]:
+                            if item.get("reply_to") and original.get("clarification_id") == item["reply_to"]:
+                                original["clarification_resolution"] = "pending"
+                                if question_applies(original, current):
+                                    original["status"] = "waiting_input"
             self.store.mutate_workflow_assistant(draft.draft_id, recover_one)
             self.sync_projection(draft.draft_id)
 
@@ -143,6 +165,8 @@ class WorkflowAssistant:
 
     def submit(self, draft_id: str, payload: dict) -> Any:
         request = payload["requestId"]
+        from .runtime_clarification import explicitly_unknown
+        deferred = payload.get("clarificationDisposition") == "defer" or bool(payload.get("replyToClarificationId") and explicitly_unknown(payload["feedback"]))
         digest = fingerprint(payload)
         def add(draft: Any):
             value = state(draft)
@@ -155,19 +179,19 @@ class WorkflowAssistant:
                 raise WorkflowDraftError("Assistant is stopping.", code="workflow_assistant_stopping")
             if draft.revision != payload["baseRevision"]:
                 raise WorkflowDraftError("Workflow revision changed.", code="workflow_revision_conflict")
-            if payload["executionMode"] == "full_access" and not payload.get("trustedLocalConfirmed"):
+            if not deferred and payload["executionMode"] == "full_access" and not payload.get("trustedLocalConfirmed"):
                 raise WorkflowDraftError("Trusted local execution requires explicit confirmation.", code="workflow_trusted_confirmation_required")
             if payload["intent"] == "revise" and draft.status == "published":
                 raise WorkflowDraftError("Create a new version before modifying a published workflow.", code="workflow_draft_published")
             legacy = draft.composition.get("conversation") or {}
             if legacy.get("status") in {"composing", "waiting_input"}:
                 raise WorkflowDraftError("Finish the legacy conversation first.", code="workflow_legacy_turn_active")
-            if not value.get("runtime_snapshot"):
+            if not deferred and not value.get("runtime_snapshot"):
                 bound = legacy.get("runtime_snapshot") or {}
                 method = getattr(self.service.author, "snapshot", None)
                 provider = str(getattr(self.service.author, "current_provider_id", "codex"))
                 value["runtime_snapshot"] = bound or (method(provider) if callable(method) else {"provider_id": provider})
-            if value["runtime_snapshot"].get("provider_id") == "workbuddy" and payload["executionMode"] != "full_access":
+            if not deferred and value["runtime_snapshot"].get("provider_id") == "workbuddy" and payload["executionMode"] != "full_access":
                 raise WorkflowDraftError("WorkBuddy Windows restricted mode is unverified. Select trusted local explicitly.", code="workbuddy_windows_restricted_unverified")
             pending = [r for r in value["rounds"] if r["status"] == "queued"]
             if len(pending) >= 3:
@@ -193,17 +217,31 @@ class WorkflowAssistant:
             reply_id = payload.get("replyToClarificationId")
             if reply_id:
                 original = next((r for r in value["rounds"] if r.get("clarification_id") == reply_id), None)
-                if not original or original["status"] != "waiting_input" or original["base_revision"] != draft.revision or original["intent"] != payload["intent"]:
+                if not original or (original["status"] != "waiting_input" and original.get("clarification_resolution") != "deferred") or not question_applies(original, draft) or original["intent"] != payload["intent"]:
                     raise WorkflowDraftError("Clarification is no longer applicable.", code="workflow_clarification_stale")
                 original["status"] = "completed"
                 original["completed_at"] = utc_now()
+                original["clarification_resolution"] = "deferred" if deferred else "processing"
+            elif deferred:
+                raise WorkflowDraftError("A current question is required.", code="workflow_clarification_stale")
             value["rounds"].append({"request_id": request, "fingerprint": digest, "intent": payload["intent"],
                 "status": "queued", "message": payload["feedback"], "locale": payload["locale"],
                 "execution_mode": payload["executionMode"], "budget_seconds": payload["budgetSeconds"],
-                "runtime_snapshot": value["runtime_snapshot"],
+                "runtime_snapshot": value.get("runtime_snapshot") or {},
                 "base_revision": draft.revision, "base_hash": workflow_digest(draft.workflow),
                 "references": refs, "allowed_change_paths": allowed_paths,
                 "reply_to": reply_id, "created_at": utc_now()})
+            if deferred:
+                if any(r["status"] in {"running", "cleanup_pending", "cancelling"} for r in value["rounds"]):
+                    raise WorkflowDraftError("Wait for the active operation to stop.", code="workflow_assistant_busy")
+                value["rounds"][-1].update(status="completed", action="explain", clarification_disposition="defer",
+                    answer="暂无法确认；保留问题与待办，未修改工作流。 / Unconfirmed; question retained, workflow unchanged.",
+                    completed_at=utc_now(), result_revision=draft.revision)
+                for other in value["rounds"]:
+                    if other["status"] == "queued":
+                        other["status"] = "needs_review"
+                event(draft, request, "clarification_deferred")
+                return
             event(draft, request, "queued")
         result = self.store.mutate_workflow_assistant(draft_id, add)
         self.dispatch(draft_id)
@@ -298,7 +336,9 @@ class WorkflowAssistant:
                         event(current, request, phase, data)
                 self.store.mutate_workflow_assistant(draft_id, append)
             emit("context_ready", {"provider": provider, "context_mode": "platform_history"})
-            history = [{k: r.get(k) for k in ("message", "answer", "question", "base_revision", "intent", "status")}
+            history = [{**{k: r.get(k) for k in ("request_id", "clarification_id", "message", "answer", "question", "base_revision", "intent", "status", "reply_to", "clarification_resolution", "clarification_disposition")},
+                        "source_type": "user_statement_not_evidence", "owner_draft_id": draft_id,
+                        "question_applicable": question_applies(r, draft) if r.get("clarification_id") else None}
                        for r in state(draft)["rounds"] if r["request_id"] != request]
             # Legacy final decisions are supplied as history, not SDK thread IDs.
             history = [{"message": r.get("user_message"), "answer": safe_context(r.get("decision"))}
@@ -313,7 +353,7 @@ class WorkflowAssistant:
                 from .runtime_contract import business_scope, await_business
                 async with business_scope(self.service.author, "workflow_authoring.v2", seconds=item["budget_seconds"]) as deadline:
                     result = await await_business(method(workflow=safe_context(draft.workflow), message=item["message"], intent=item["intent"],
-                        execution_mode=item["execution_mode"], history=safe_context(history),
+                        execution_mode=item["execution_mode"], history=[safe_context(record) for record in history],
                         catalog=compact_agent_catalog(self.service.agents), references=item["references"],
                         allowed_paths=item.get("allowed_change_paths"),
                         emit=emit, cleanup_state=cleanup,
@@ -331,7 +371,7 @@ class WorkflowAssistant:
                     raise WorkflowDraftError("Unsupported assistant action.", code="workflow_assistant_contract_invalid")
                 if item["intent"] == "explain" and action == "revise":
                     raise WorkflowDraftError("An explanation cannot modify the workflow.", code="workflow_explain_cannot_modify")
-                round_.update(answer=str(result.get("answer") or ""), runtime=snapshot,
+                round_.update(action=action, answer=str(result.get("answer") or ""), runtime=snapshot,
                               capabilities=result.get("capabilities", {}), completed_at=utc_now())
                 if result.get("presentation_version"):
                     round_["presentation_version"] = result["presentation_version"]
@@ -339,7 +379,11 @@ class WorkflowAssistant:
                     question = str(result.get("question") or "").strip()
                     if not question:
                         raise WorkflowDraftError("Clarification question is missing.", code="workflow_assistant_contract_invalid")
-                    round_.update(status="waiting_input", question=question, clarification_id=f"{request}:clarification")
+                    round_.update(status="waiting_input", question=question, clarification_id=f"{request}:clarification",
+                                  clarification_scope=clarification_scope(current.workflow))
+                    for original in state(current)["rounds"]:
+                        if item.get("reply_to") and original.get("clarification_id") == item["reply_to"]:
+                            original["clarification_resolution"] = "needs_clarification"
                     event(current, request, "waiting_input")
                     return
                 diff = None
@@ -369,6 +413,9 @@ class WorkflowAssistant:
                     else:
                         diff = None
                 round_.update(status="completed", result_revision=current.revision)
+                for original in state(current)["rounds"]:
+                    if item.get("reply_to") and original.get("clarification_id") == item["reply_to"]:
+                        original["clarification_resolution"] = "confirmed"
                 event(current, request, "completed", {"revision": current.revision})
                 return diff
             self.store.mutate_workflow_assistant(draft_id, commit)
@@ -382,6 +429,11 @@ class WorkflowAssistant:
                 status = "cleanup_pending" if not cleanup.get("complete") else "cancelled" if cancelled else "failed"
                 code = getattr(exc, "code", "workflow_assistant_timeout" if isinstance(exc, TimeoutError) else "workflow_assistant_failed")
                 round_.update(status=status, failure_code=code, completed_at=utc_now())
+                for original in state(current)["rounds"]:
+                    if item.get("reply_to") and original.get("clarification_id") == item["reply_to"]:
+                        original["clarification_resolution"] = "pending"
+                        if question_applies(original, current):
+                            original["status"] = "waiting_input"
                 if code in {"workflow_candidate_contract_invalid", "workflow_change_scope_violation"}:
                     # These paths are generated by the platform, never SDK error text.
                     round_["validation_issues"] = getattr(exc, "detail", {}).get("validation_issues", [])
@@ -408,6 +460,11 @@ class WorkflowAssistant:
                 round_["status"] = "cancelling"
             elif round_["status"] in {"queued", "needs_review", "waiting_input"}:
                 round_.update(status="withdrawn", completed_at=utc_now())
+                for question in state(draft)["rounds"]:
+                    if round_.get("reply_to") and question.get("clarification_id") == round_["reply_to"]:
+                        question["clarification_resolution"] = "pending"
+                        if question_applies(question, draft):
+                            question["status"] = "waiting_input"
             event(draft, request_id, round_["status"])
         result = self.store.mutate_workflow_assistant(draft_id, cancel_one)
         task = self.tasks.get((draft_id, request_id))

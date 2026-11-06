@@ -486,6 +486,7 @@ const labels = locale === "zh" ? {
       </label>
       <p class="run-input-feedback" data-input-feedback aria-live="polite" hidden></p>
       <button type="submit"><Send size={16} aria-hidden="true" /><span data-input-submit>{labels.send}</span></button>
+      <button type="submit" data-input-defer formnovalidate hidden>{locale === "zh" ? "暂无法确认" : "I don't know"}</button>
     </form>
   </details>
 
@@ -873,6 +874,11 @@ const labels = locale === "zh" ? {
   };
 
   const failureGuidance = (run) => {
+    if (run.error?.code === 'business_clarification_deferred') {
+      return locale === 'zh'
+        ? { headline: '业务口径暂无法确认', overview: '依赖该答案的处理已停止，已有事实、问题和待办均保留。', action: '取得明确口径或所需依据后再继续；本次不会自动重跑，也未取得业务验收资格。' }
+        : { headline: 'Business definition remains unconfirmed', overview: 'Dependent processing stopped. Facts, questions and follow-up are retained.', action: 'Continue once the definition or supporting evidence is available. No automatic rerun or business acceptance was granted.' };
+    }
     if (run.error?.code === 'free_query_presentation_revision_failed') {
       const detail=run.error?.detail || {};
       const binding=detail.phase==='runtime_binding';
@@ -1864,7 +1870,13 @@ const labels = locale === "zh" ? {
       step.classList.toggle("is-stopped", failed && index === Math.min(current, 3));
     });
     const detail = panel.querySelector("[data-feedback-progress-detail]");
-    if (request.status === "waiting_input") detail.textContent = request.decision?.clarification_question || labels.freeQuerySession.waiting;
+    const answer = (request.decision?._clarifications || []).at(-1);
+    if (!failed && (answer?.resolution === 'processing' || answer?.resolution === 'deferred')) {
+      detail.textContent = (answer.resolution === 'processing'
+        ? (locale === 'zh' ? '回答处理中，尚未确认：' : 'Answer received, not yet confirmed: ')
+        : (locale === 'zh' ? '暂无法确认，问题已保留：' : 'Unconfirmed; question retained: ')) + answer.question;
+    }
+    else if (request.status === "waiting_input") detail.textContent = request.decision?.clarification_question || labels.freeQuerySession.waiting;
     else if (request.status === "new_session_required") detail.textContent = labels.freeQuerySession.startNew;
     else if (request.status === "cancelled") detail.textContent = labels.freeQuerySession.feedbackCancelled;
     else if (request.status === "failed") detail.textContent = String(request.error?.message || request.error?.code || labels.inputFailed);
@@ -1932,7 +1944,9 @@ const labels = locale === "zh" ? {
     if(unknown) {allowed=false;blocked=locale==='zh'?'上次提交结果待核对，请核对原请求；不会重新派发。':'The previous submission is unconfirmed. Check that request; it will not be redispatched.';}
     const question=root.querySelector('[data-session-feedback-question]');
     question.textContent=form.dataset.mode==='clarification'
-      ? session.pending_feedback?.decision?.clarification_question || labels.freeQuerySession.waiting
+      ? ((session.pending_feedback?.decision?._clarifications || []).at(-1)?.resolution === 'deferred'
+        ? (locale === 'zh' ? '暂无法确认，问题和待办已保留。 ' : 'Unconfirmed; question and follow-up retained. ') : '')
+        + (session.pending_feedback?.decision?.clarification_question || labels.freeQuerySession.waiting)
       : '';
     question.hidden=form.dataset.mode!=='clarification';
     root.querySelector('[data-session-chips]').hidden=form.dataset.mode!=='feedback';
@@ -2251,6 +2265,7 @@ const labels = locale === "zh" ? {
     root.querySelector("[data-input-question]").textContent = waitingForInput ? clarificationQuestion : labels.steerTitle;
     root.querySelector("[data-input-help]").textContent = waitingForInput ? labels.inputHelp : labels.steerHelp;
     root.querySelector("[data-input-submit]").textContent = waitingForInput ? labels.clarificationSend : labels.steerSend;
+    root.querySelector("[data-input-defer]").hidden = !waitingForInput || !run.error?.detail?.input_request_id;
     const ordinaryInput = inputForm.querySelector("textarea");
     const secureInput = inputForm.querySelector('input[name="receipt_reference"]');
     ordinaryInput.hidden = secureReference; ordinaryInput.required = !secureReference;
@@ -2447,21 +2462,25 @@ const labels = locale === "zh" ? {
   });
   root?.querySelector("[data-input-form]")?.addEventListener("submit", async (event) => {
     event.preventDefault(); const form = event.currentTarget; const formData = new FormData(form); const input = String(formData.get("input") || "").trim(); const receiptReference = String(formData.get("receipt_reference") || "").trim();
-    const button = form.querySelector("button[type=submit]"); if (button) button.disabled = true;
+    const deferred = event.submitter?.hasAttribute("data-input-defer");
+    if (form.dataset.submitting === "true") return;
+    form.dataset.submitting = "true";
+    const buttons = form.querySelectorAll("button[type=submit]"); buttons.forEach(button => button.disabled = true);
     const feedback = root.querySelector("[data-input-feedback]"); feedback.hidden = true;
     try {
-      const body = receiptReference ? { sensitiveInputs: { receipt_reference: receiptReference } } : { input };
+      const body = deferred ? { clarificationDisposition: "defer" } : receiptReference ? { sensitiveInputs: { receipt_reference: receiptReference } } : { input };
       if (currentRun?.error?.detail?.input_request_id) body.inputRequestId = currentRun.error.detail.input_request_id;
       const response = await fetch(`${apiBase}/api/runs/${encodeURIComponent(runId)}/input`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       if (!response.ok) throw new Error(await response.text());
       const payload = await response.json();
-      form.reset(); feedback.textContent = payload.mode === "steer" ? labels.steerReceived : labels.clarificationReceived;
+      if (!deferred) form.reset(); feedback.textContent = payload.mode === "deferred" ? (locale === "zh" ? "暂无法确认，已停止依赖此答案的处理；已有证据和待办保留。" : "Unconfirmed. Dependent processing stopped; existing evidence and follow-up retained.") : payload.mode === "steer" ? labels.steerReceived : labels.clarificationReceived;
       feedback.dataset.state = "success"; feedback.hidden = false; await loadRun(); connect();
     } catch (error) {
       feedback.textContent = labels.inputFailed + (error?.message ? " " + error.message : "");
       feedback.dataset.state = "error"; feedback.hidden = false;
     } finally {
-      if (button) button.disabled = false;
+      delete form.dataset.submitting;
+      buttons.forEach(button => button.disabled = false);
     }
   });
   let sourceDraftId = "";
@@ -2663,7 +2682,9 @@ const labels = locale === "zh" ? {
       const endpoint = clarification ? "feedback-input" : "feedback";
       queryLifecycle?.claim();
       const body = clarification
-        ? { baseIteration: currentSession.current_iteration, input: feedback }
+        ? { baseIteration: currentSession.current_iteration, input: feedback,
+            feedbackRequestId: currentSession.pending_feedback?.feedback_request_id,
+            expectedQuestion: currentSession.pending_feedback?.decision?.clarification_question }
         : { baseIteration: currentSession.current_iteration, feedback, locale, feedbackTypeHint: selectedFeedbackType || null };
       if (form.dataset.mode === 'recovery') {
         const selected=JSON.parse(form.dataset.recovery || '{}');

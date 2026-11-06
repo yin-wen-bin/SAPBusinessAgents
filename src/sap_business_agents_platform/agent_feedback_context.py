@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from .runtime_clarification import reply_state
 
 
 def safe_context(value: Any, *, limit: int = 12_000, restricted: bool = False, depth: int = 0) -> Any:
@@ -36,19 +37,22 @@ def safe_context(value: Any, *, limit: int = 12_000, restricted: bool = False, d
     return value if isinstance(value, (int, float, bool)) or value is None else None
 
 
-def pending_questions(turns: list[dict[str, Any]], revision: int) -> list[dict[str, Any]]:
+def pending_questions(turns: list[dict[str, Any]], revision: int, scope_digest: str | None = None) -> list[dict[str, Any]]:
     """Derive explicit state without rewriting legacy history or losing old questions."""
-    answered = {
-        item.get("decision", {}).get("reply_to_clarification_id")
-        for item in turns if item.get("status") in {"completed", "queued", "running", "waiting"}
-    }
+    replies = {item.get("decision", {}).get("reply_to_clarification_id"): item for item in turns
+               if item.get("decision", {}).get("reply_to_clarification_id")}
     result = []
     for item in turns:
         pending = item.get("decision", {}).get("pending_clarification")
-        if item.get("status") != "completed" or not isinstance(pending, dict) or pending.get("id") in answered:
+        if item.get("status") != "completed" or not isinstance(pending, dict):
             continue
-        state = "pending" if int(pending.get("revision") or 0) == revision else "expired"
-        result.append({**pending, "state": state})
+        reply = replies.get(pending.get("id"))
+        state = reply_state(reply) if reply else "pending"
+        if state == "confirmed":
+            continue
+        if int(pending.get("revision") or 0) != revision and not (scope_digest and pending.get("scope_digest") == scope_digest):
+            state = "expired"
+        result.append({**pending, "state": state, "applicable_revision": revision if state != "expired" else None})
     return result
 
 
@@ -86,18 +90,22 @@ def clarification_state(raw: Any, *, question: dict[str, str], revision: int,
             "target": target, "revision": revision, "turn": turn, "state": "pending"}
 
 
-def conversation_context(turns: list[dict[str, Any]], revision: int, before_turn: int) -> list[dict[str, Any]]:
+def conversation_context(turns: list[dict[str, Any]], revision: int, before_turn: int, scope_digest: str | None = None) -> list[dict[str, Any]]:
     previous = [item for item in turns if int(item["turn"]) < before_turn]
     decisions = []
     recent = []
     for item in previous:
         if item.get("kind") != "feedback" or item.get("status") != "completed":
+            for saved in (item.get("decision") or {}).get("clarification_history") or []:
+                decisions.append({**saved, "source_type": "user_statement_not_evidence"})
             continue
         decision = item.get("decision") or {}
         answer = (decision.get("context") or {}).get("clarification")
         if isinstance(answer, dict):
             decisions.append({"turn": item["turn"], "clarification": answer,
-                              "user_answer": item.get("user_message"), "base_revision": item.get("base_revision")})
+                              "user_answer": item.get("user_message"), "base_revision": item.get("base_revision"),
+                              "state": reply_state(item),
+                              "source_type": "user_statement_not_evidence"})
         recent.append({"turn": item["turn"], "user_message": item.get("user_message"),
                        "assistant_message": decision.get("assistant_message") or decision.get("summary"),
                        "action": decision.get("action"), "base_revision": item.get("base_revision"),
@@ -106,7 +114,7 @@ def conversation_context(turns: list[dict[str, Any]], revision: int, before_turn
     # window. Exceeding a provider context budget fails explicitly; never drop
     # an unresolved question or option to make the request fit.
     projection = {"kind": "platform_context", "revision": revision,
-                  "pending_clarifications": pending_questions(previous, revision), "decisions": decisions}
+                  "pending_clarifications": pending_questions(previous, revision, scope_digest), "decisions": decisions}
     projection["pending_clarifications"] = [safe_context(item) for item in projection["pending_clarifications"]]
     projection["decisions"] = [safe_context(item) for item in decisions]
     return [projection, *[safe_context(item) for item in recent[-20:]]]

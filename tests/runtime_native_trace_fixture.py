@@ -3,6 +3,7 @@ import asyncio
 import dataclasses
 import hashlib
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,6 +13,25 @@ from sap_business_agents_platform.models import RunCreate, RunMode
 
 OPERATIONS = ("review_agent_feedback", "workflow_authoring.v2", "sample_discovery",
               "free_query", "acceptance_baseline", "acceptance_free_query")
+HARNESS_OPERATIONS = OPERATIONS[3:]
+
+
+def acceptance_spec(operation):
+    return None if operation == "free_query" else {
+        "record_fields": ["object_id"], "metric_fields": ["object_count"], "required_assessments": []}
+
+
+def inconclusive_terminal(operation):
+    result = {"status": "inconclusive", "intent": "read", "summary": {"zh": "证据不足", "en": "Insufficient evidence"},
+        "source_complete": False, "business_complete": False, "missing_evidence": ["offline_probe"],
+        "evidence_refs": [], "executed_plans": [], "presentation": None}
+    if operation != "free_query":
+        result["acceptance_projection"] = None
+    return result
+
+
+def trace_hash(value):
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
 def normalized(value):
@@ -45,6 +65,21 @@ class Workspace:
 class Client:
     def __init__(self, trace, output):
         self.trace, self.output, self.id = trace, output, "thread-frozen"
+        self.bridge_command = None
+        self.broker_transport = False
+        self._client = SimpleNamespace(_sync=SimpleNamespace(request=self._request, _approval_handler=self._deny))
+
+    def _request(self, method, params):
+        assert method == "thread/start" and set(params) == {"dynamicTools"}
+        self.trace.append(["native_broker", {"tool_schema_sha256": self.tool_fingerprint(params["dynamicTools"])}])
+        return SimpleNamespace(thread=self)
+
+    def tool_fingerprint(self, tools):
+        return trace_hash(tools)
+
+    @staticmethod
+    def _deny(*_):
+        raise AssertionError("Unexpected approval or SDK call in offline trace")
 
     async def __aenter__(self):
         self.trace.append(["open", {}])
@@ -54,7 +89,13 @@ class Client:
         self.trace.append(["close", {}])
 
     async def thread_start(self, **kwargs):
+        if self.bridge_command:
+            assert kwargs["developer_instructions"].count(self.bridge_command) == 2
+            kwargs["developer_instructions"] = kwargs["developer_instructions"].replace(
+                self.bridge_command, "<run-owned-bridge-command>")
         self.trace.append(["thread_start", normalized(kwargs)])
+        if self.broker_transport:
+            assert self._client._sync.request("thread/start", {}).thread is self
         return self
 
     async def thread_resume(self, thread_id, **kwargs):
@@ -83,16 +124,17 @@ class Client:
             model_dump=lambda **_: {"turn": {"status": "completed"}}))
 
 
-async def trace_operation(operation, monkeypatch, tmp_path, module=None):
+async def trace_operation(operation, monkeypatch, tmp_path):
     from sap_business_agents_platform import harness, runtime_execution, workflow_authoring_runtime
     from sap_business_agents_platform import codex_planner, sample_discovery
-    from sap_business_agents_platform import runtime_workflow_authoring, authoring_workspace, runtime_changesets
+    from sap_business_agents_platform import runtime_workflow_authoring, authoring_workspace, runtime_changesets, runtime_tool_bridge
     from tests.test_agent_sample_discovery import manifest
     trace = []
-    output = {"status": "inconclusive", "intent": "read", "clarification_question": "",
-        "input_kind": None, "input_field": None, "summary": {"zh": "证据不足", "en": "Insufficient evidence"},
-        "source_complete": False, "business_complete": False, "missing_evidence": ["offline_probe"],
-        "evidence_refs": [], "executed_plans": [], "presentation": None}
+    output = None
+    if operation in HARNESS_OPERATIONS:
+        from sap_business_agents_platform.runtime_harness_contract import terminal_schema
+        from sap_business_agents_platform.runtime_strict_schema import NativeContract
+        output = NativeContract(terminal_schema(acceptance_spec(operation), version=2)).encode(inconclusive_terminal(operation))
     if operation == "sample_discovery":
         output = {"suggestions": []}
     elif operation == "workflow_authoring.v2":
@@ -102,6 +144,16 @@ async def trace_operation(operation, monkeypatch, tmp_path, module=None):
             "manifest_json": "", "readme": "", "rules_source": "", "files_json": "", "edits_json": "",
             "required_changes": [], "clarification_json": ""}
     client = Client(trace, output)
+    client.broker_transport = operation == "acceptance_baseline"
+    create_bridge = runtime_tool_bridge.create
+    def recorded_bridge(settings, broker, run_id, capability):
+        path, instructions = create_bridge(settings, broker, run_id, capability)
+        binding = json.loads(path.read_bytes())
+        assert binding["run_id"] == run_id and binding["capability"] == capability
+        trace.append(["shell_bridge", {"tool_schema_sha256": client.tool_fingerprint(binding["tools"])}])
+        client.bridge_command = f'"{sys.executable}" -I -B "{Path(runtime_tool_bridge.__file__).resolve()}" "{path.resolve()}"'
+        return path, instructions
+    monkeypatch.setattr(runtime_tool_bridge, "create", recorded_bridge)
     async def probe(*_, **__):
         trace.append(["preflight", {}])
         return {"status": "passed"}
@@ -112,25 +164,16 @@ async def trace_operation(operation, monkeypatch, tmp_path, module=None):
     monkeypatch.setattr(codex_planner, "_tool_authoring_codex", lambda *_, **__: client)
     monkeypatch.setattr(codex_planner, "_agent_authoring_codex", lambda *_, **__: client)
     monkeypatch.setattr(harness, "_safe_codex", lambda *_, **__: client)
-    if module is not None:
-        for name, value in [("_safe_codex", lambda *_, **__: client), ("WorkflowWorkspace", Workspace),
-                            ("_agent_authoring_codex", lambda *_, **__: client)]:
-            if hasattr(module, name):
-                monkeypatch.setattr(module, name, value)
     async def collect(*_, **__):
         return SimpleNamespace(final_response=json.dumps(output))
     monkeypatch.setattr(workflow_authoring_runtime, "collect_turn", collect)
-    if module is not None and hasattr(module, "collect_turn"):
-        monkeypatch.setattr(module, "collect_turn", collect)
     if operation == "review_agent_feedback":
-        cls = module.CodexPlanner if module else codex_planner.CodexPlanner
-        value = await cls(tmp_path, "fixture-model", "max").review_agent_feedback(
+        value = await codex_planner.CodexPlanner(tmp_path, "fixture-model", "max").review_agent_feedback(
             feedback="Explain without changing", locale="en", package={"manifest": {}, "readme": "# Draft", "files": {}},
             intent="explain", history=[{"user": "Original request"}])
     elif operation == "workflow_authoring.v2":
-        adapter = module if module else workflow_authoring_runtime
         planner = codex_planner.CodexPlanner(tmp_path, "fixture-model", "max")
-        value = await adapter.run(planner, workflow={"id": "frozen", "nodes": []}, message="Explain",
+        value = await workflow_authoring_runtime.run(planner, workflow={"id": "frozen", "nodes": []}, message="Explain",
             intent="explain", execution_mode="full_access", history=[], catalog={}, references=[],
             emit=lambda *_: None, cleanup_state={})
     else:
@@ -143,14 +186,14 @@ async def trace_operation(operation, monkeypatch, tmp_path, module=None):
         from tests.test_harness import FakeSapRead, FakeSkills
         broker = harness.HarnessToolBroker(settings, store, FakeSapRead(), FakeSkills())
         if operation == "sample_discovery":
-            cls = module.SampleDiscoveryService if module else sample_discovery.SampleDiscoveryService
-            value = await cls(settings, store, broker).discover("offline", manifest(), {"company_code": "1710"}, revision=2)
+            value = await sample_discovery.SampleDiscoveryService(settings, store, broker).discover(
+                "offline", manifest(), {"company_code": "1710"}, revision=2)
         else:
+            assert client.broker_transport == (operation == "acceptance_baseline")
             if operation != "free_query":
                 store.update_harness_state("offline", {"acceptance_spec": {
                     "record_fields": ["object_id"], "metric_fields": ["object_count"], "required_assessments": []},
                     "acceptance_direct_baseline": operation == "acceptance_baseline"})
-                output["acceptance_projection"] = None
-            cls = module.CodexHarnessController if module else harness.CodexHarnessController
-            value = await cls(settings, store, broker).run("offline", "Inspect supplier", None, "fixture-model", "max")
+            value = await harness.CodexHarnessController(settings, store, broker).run(
+                "offline", "Inspect supplier", None, "fixture-model", "max")
     return {"trace": trace, "result": normalized(value)}

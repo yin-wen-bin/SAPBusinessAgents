@@ -66,6 +66,31 @@ async def monitor_deadline(self, run_id: str, turn: Any) -> None:
 
 
 
+def clarification_context(store, run_id):
+    """Session-owned statements, kept outside the recent-message window."""
+    from .agent_feedback_context import safe_context
+    session = store.get_free_query_session_by_run(run_id)
+    run_ids = [item["run_id"] for item in store.list_free_query_iterations(session["session_id"])] if session else [run_id]
+    result = []
+    if session:
+        for request in store.list_free_query_feedback_requests(session["session_id"]):
+            for item in (request.get("decision") or {}).get("_clarifications") or []:
+                projected = safe_context(item)
+                if request["status"] in {"failed", "cancelled", "cleanup_pending"} and projected.get("resolution") == "processing":
+                    projected["resolution"] = "pending"
+                result.append({**projected, "owner_session_id": session["session_id"], "source_type": "user_statement_not_evidence"})
+    for owned_id in run_ids:
+        state = store.get_harness_state(owned_id)
+        closed = store.get_run(owned_id).status in {"completed", "inconclusive", "failed", "cancelled"}
+        for item in [*(state.get("clarification_history") or []), state.get("input_control") or {}]:
+            if item:
+                projected = safe_context(item)
+                if closed and projected.get("resolution") == "processing":
+                    projected["resolution"] = "pending"  # A failed/unfinished answer is not still executing.
+                result.append({**projected, "run_id": owned_id, "source_type": "user_statement_not_evidence"})
+    return result
+
+
 def conversation_context(store, run_id, *, baseline):
     if baseline:
         return {}  # Never expose candidate/history answers to acceptance phases.
@@ -78,9 +103,13 @@ def conversation_context(store, run_id, *, baseline):
             if item["run_id"] != run_id:
                 history.append({"iteration": item["iteration"], "query": store.get_run(item["run_id"]).query,
                     "feedback": item.get("feedback"), "action": item.get("execution_action")})
-    return safe_context({"original_query": (session or {}).get("original_query", record.query),
+    context = safe_context({"original_query": (session or {}).get("original_query", record.query),
         "previous_user_requests": history,
         "pending_question": store.get_harness_state(run_id).get("platform_clarification_question")})
+    # Each record is already sanitized. Do not silently trim unresolved questions
+    # through safe_context's general-purpose list cap.
+    context["clarification_history"] = clarification_context(store, run_id)
+    return context
 
 
 import asyncio

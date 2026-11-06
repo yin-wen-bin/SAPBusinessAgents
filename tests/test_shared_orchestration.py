@@ -42,6 +42,21 @@ def test_shared_business_trace_matches_original_codex(monkeypatch, tmp_path, pro
     prompts = []
     class ReviewedTraceClient(CurrentTraceClient):
         async def run(self, prompt, *args, **kwargs):
+            from sap_business_agents_platform.runtime_clarification import POLICY
+            # Verify the exact additive policy before comparing all legacy
+            # business text/parameters. WorkBuddy's simulated neutral seam is
+            # before RuntimeRequest; its native path is covered separately.
+            if provider == 'codex':
+                assert isinstance(prompt, str) and prompt.count(POLICY) == 1
+                assert prompt.endswith('\n\n' + POLICY)
+                prompt = prompt[:-len('\n\n' + POLICY)]
+            if operation == 'author_draft':
+                addition = ('\nUse contract_version author-draft/2. If a material definition or user intent remains'
+                    '\nuncertain, return action clarify and a bilingual clarification; leave content empty'
+                    '\nand rule_notes empty. Otherwise return action author with clarification null.'
+                    '\nThe platform preserves a safe skeleton and routes questions to the draft assistant.')
+                assert prompt.count(addition) == 1
+                prompt = prompt.replace(addition, '', 1)
             prompts.append(prompt)
             return await super().run(prompt, *args, **kwargs)
     if provider == 'codex':
@@ -109,6 +124,17 @@ def test_shared_business_trace_matches_original_codex(monkeypatch, tmp_path, pro
         expected_trace = copy.deepcopy(BEFORE[operation]['trace'])
         expected_trace[-2]['prompt_sha256'] = sha(prompts[0])
         assert trace == expected_trace
+    elif operation == 'author_draft':
+        from sap_business_agents_platform.runtime_prompts import AUTHOR_OUTPUT_SCHEMA
+        from tests.runtime_trace_fixture import sha
+        previous = copy.deepcopy(AUTHOR_OUTPUT_SCHEMA)
+        for field in ('contract_version', 'action', 'clarification'):
+            previous['properties'].pop(field)
+            previous['required'].remove(field)
+        assert sha(previous) == BEFORE[operation]['trace'][-2]['schema_sha256']
+        expected_trace = copy.deepcopy(BEFORE[operation]['trace'])
+        expected_trace[-2]['schema_sha256'] = sha(AUTHOR_OUTPUT_SCHEMA)
+        assert trace == expected_trace
     else:
         assert trace == BEFORE[operation]['trace']
     expected = copy.deepcopy(BEFORE[operation]['result'])
@@ -116,6 +142,8 @@ def test_shared_business_trace_matches_original_codex(monkeypatch, tmp_path, pro
         expected['reason'] = 'Offline'  # old fixture violated the declared string Schema
     if operation == 'revise_free_query_presentation':
         expected['presentation']['financial_verification'] = 'not_requested'
+    if operation == 'author_draft':
+        expected.update(contract_version='author-draft/2', action='author', clarification=None)
     assert normalize(result) == expected
 
 

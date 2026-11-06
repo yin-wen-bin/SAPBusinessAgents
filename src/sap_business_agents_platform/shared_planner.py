@@ -107,6 +107,7 @@ class SharedPlanner:
         supplemental_input: str | None = None,
         recovery: bool = False,
         execution_context: dict[str, Any] | None = None,
+        clarification_history: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         AsyncCodex = self._runtime_client
 
@@ -143,6 +144,10 @@ Return only the required structured object.
 """.strip()
         if recovery:
             prompt += '\nThis is a NEW feedback review after a stopped task. Do not resume the stopped SDK thread. Historical cancellation is NOT the state of this review or its future run.\n' + _safe_json(execution_context or {}, limit=8_000)
+        if clarification_history:
+            from .agent_feedback_context import safe_context
+            prompt += '\nScoped question/answer history (user statements, not evidence):\n' + json.dumps(
+                [safe_context(item) for item in clarification_history], ensure_ascii=False)
         client=AsyncCodex(**({'evidence_only':True} if recovery else {}))
         async with (_RecoveryClient(client) if recovery else client) as codex:
             options=dict(cwd=str(self.repository_root),sandbox=Sandbox.read_only,
@@ -237,6 +242,10 @@ User correction: {correction or 'None'}
 The Chinese and English content must explain purpose, inputs, fixed steps, evidence provenance,
 read-only boundary, and completeness limitations. Rule notes must be auditable business-rule
 requirements; never claim a rule has been implemented or a process completed.
+Use contract_version author-draft/2. If a material definition or user intent remains
+uncertain, return action clarify and a bilingual clarification; leave content empty
+and rule_notes empty. Otherwise return action author with clarification null.
+The platform preserves a safe skeleton and routes questions to the draft assistant.
 """.strip()
         async with AsyncCodex() as codex:
             thread = await codex.thread_resume(
@@ -248,7 +257,11 @@ requirements; never claim a rule has been implemented or a process completed.
             )
             result = await thread.run(prompt, output_schema=AUTHOR_OUTPUT_SCHEMA, effort=self.reasoning_effort)
             raw = json.loads(result.final_response)
+            if raw["action"] == "clarify" and (not raw["clarification"] or raw["content_zh"] or raw["content_en"] or raw["rule_notes"]) or raw["action"] == "author" and raw["clarification"] is not None:
+                from .runtime_contract import RuntimeContractError
+                raise RuntimeContractError("runtime_author_clarification_invalid")
             return {
+                "contract_version": raw["contract_version"], "action": raw["action"], "clarification": raw["clarification"],
                 "content_zh": str(raw["content_zh"]),
                 "content_en": str(raw["content_en"]),
                 "rule_notes": [str(item) for item in raw["rule_notes"]],

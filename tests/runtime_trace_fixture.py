@@ -96,7 +96,8 @@ def response(operation, prompt):
     if operation == "summarize":
         return TEXT
     if operation == "author_draft":
-        return dict(content_zh="离线", content_en="Offline", rule_notes=[])
+        return dict(contract_version="author-draft/2", action="author", clarification=None,
+                    content_zh="离线", content_en="Offline", rule_notes=[])
     if operation == "review_free_query_feedback":
         return dict(feedback_type="presentation", action="reinterpret", revised_intent="Offline", revised_query="Offline",
             required_changes=[], preserved_scope=[], candidate_expectations=[], clarification_question="", reason="Offline")

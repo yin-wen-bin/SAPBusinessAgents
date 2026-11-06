@@ -1567,7 +1567,9 @@ def create_app(
     ) -> dict[str, Any]:
         try:
             return await coordinator.provide_free_query_feedback_input(
-                session_id, payload.base_iteration, payload.input
+                session_id, payload.base_iteration, payload.input,
+                **({"feedback_request_id": payload.feedback_request_id, "expected_question": payload.expected_question}
+                   if payload.feedback_request_id else {})
             )
         except KeyError as exc:
             raise HTTPException(404, "Free-query session not found") from exc
@@ -2181,7 +2183,8 @@ def create_app(
     async def provide_input(run_id: str, payload: RunInput) -> dict[str, str]:
         try:
             mode = await coordinator.provide_input(
-                run_id, payload.input, payload.sensitive_inputs, input_request_id=payload.input_request_id
+                run_id, payload.input, payload.sensitive_inputs, input_request_id=payload.input_request_id,
+                **({"clarification_disposition": payload.clarification_disposition} if payload.clarification_disposition else {})
             )
         except KeyError as exc:
             raise HTTPException(404, "Run not found") from exc
@@ -2822,7 +2825,9 @@ def create_app(
     ) -> dict[str, Any]:
         try:
             return workflow_drafts.provide_feedback_input(
-                draft_id, base_turn=payload.base_turn, value=payload.input
+                draft_id, base_turn=payload.base_turn, value=payload.input,
+                **({"disposition": payload.clarificationDisposition, "expected_revision": payload.expectedRevision,
+                    "expected_question": payload.expectedQuestion} if payload.clarificationDisposition else {})
             ).model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(404, "Workflow draft not found") from exc
@@ -2897,7 +2902,9 @@ def create_app(
     ) -> dict[str, Any]:
         try:
             return workflow_drafts.provide_composition_input(
-                draft_id, payload.input
+                draft_id, payload.input,
+                **({"disposition": payload.clarificationDisposition, "expected_revision": payload.expectedRevision,
+                    "expected_question": payload.expectedQuestion} if payload.clarificationDisposition else {})
             ).model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(404, "Workflow draft not found") from exc

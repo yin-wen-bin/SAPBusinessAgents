@@ -28,7 +28,10 @@ def test_codex_pause_is_control_event_and_waiting_requires_owned_cleanup(tmp_pat
     turn=Turn()
     class Thread:
         id='synthetic-thread'
-        async def turn(self,*_,**kw): return turn
+        async def turn(self,prompt,**kw):
+            from sap_business_agents_platform.runtime_clarification import POLICY
+            assert prompt.count(POLICY) == 1
+            return turn
     class Client:
         closed=False
         async def __aenter__(self): return self

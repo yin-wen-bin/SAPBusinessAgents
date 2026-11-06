@@ -888,11 +888,11 @@ class RunCoordinator:
         run_id: str,
         value: str | None,
         sensitive_inputs: dict[str, str] | None = None,
-        *, input_request_id: str | None = None,
+        *, input_request_id: str | None = None, clarification_disposition: str | None = None,
     ) -> str:
         value = self.normalizer.strip_text(value or "")
         sensitive_inputs = dict(sensitive_inputs or {})
-        if not value and not sensitive_inputs:
+        if not value and not sensitive_inputs and clarification_disposition != "defer":
             raise RunExecutionError(
                 "Supplemental input must not be blank.", code="input_blank"
             )
@@ -904,9 +904,12 @@ class RunCoordinator:
         if control or input_request_id is not None or self.store.get_harness_state(run_id).get("terminal_protocol") == 2 and self.store.get_harness_state(run_id).get("input_control"):
             try:
                 query = resume(self.store, run_id, request_id=input_request_id, value=value,
-                               sensitive=sensitive_inputs, protector=self.secret_protector)
+                               sensitive=sensitive_inputs, protector=self.secret_protector, disposition=clarification_disposition)
             except InputControlError as exc:
                 raise RunExecutionError("The input request is invalid, expired or already consumed.", code=exc.code) from exc
+            if query is None:
+                self._sync_free_query_iteration(run_id, status=RunStatus.inconclusive)
+                return "deferred"
             assessment_intent = classify_required_assessments(query)
             self.store.update_harness_state(run_id, {"assessment_intent": assessment_intent,
                 "required_assessments": assessment_intent["required_assessments"], "required_assessments_declared": True,
@@ -916,6 +919,8 @@ class RunCoordinator:
                 self.store.update_free_query_session(session["session_id"], status="running")
             await self._schedule_run(run_id, record.mode)
             return "clarification"
+        if clarification_disposition:
+            raise RunExecutionError("A current bound question is required.", code="input_request_stale")
         if sensitive_inputs:
             if record.mode != RunMode.free_query or set(sensitive_inputs) != {
                 "receipt_reference"
@@ -1438,8 +1443,12 @@ class RunCoordinator:
                     return
                 if not persisted['cancel_requested']:
                     code = str(getattr(exc, 'code', 'free_query_feedback_review_unavailable'))
+                    decision = copy.deepcopy(persisted.get('decision') or {})
+                    for answer in decision.get('_clarifications') or []:
+                        if answer.get('resolution') == 'processing':
+                            answer['resolution'] = 'pending'
                     self.store.update_free_query_feedback_request(feedback_request_id, status='failed', phase='completed',
-                        error={'code': code, 'message': str(exc)}, completed=True,
+                        decision=decision, error={'code': code, 'message': str(exc)}, completed=True,
                         event_type='feedback_review_failed', event_data={'code': code})
                     self.store.update_free_query_session(session_id, status='reviewing', pending_feedback_json=None)
             finally:
@@ -1515,6 +1524,8 @@ class RunCoordinator:
                         feedback=feedback_request["feedback"],
                         feedback_type_hint=feedback_request["feedback_type_hint"],
                         supplemental_input=feedback_request["supplemental_input"],
+                        **({"clarification_history": feedback_request["decision"]["_clarifications"]}
+                           if (feedback_request.get("decision") or {}).get("_clarifications") else {}),
                         **({'recovery':True,'execution_context':self._continuation_execution_context(None,previous,continuation,action='review')} if continuation else {}),
                     )
         except Exception as exc:
@@ -1537,6 +1548,15 @@ class RunCoordinator:
             if decision['action'] == 'reinterpret':
                 decision['_recovery'] = continuation
         action = decision["action"]
+        # User statements remain scoped definitions, not evidence. Preserve all
+        # question/answer pairs independently of the model's latest decision.
+        answers = copy.deepcopy((feedback_request.get("decision") or {}).get("_clarifications") or [])
+        for answer in answers:
+            if answer.get("resolution") == "processing":
+                answer["resolution"] = "needs_clarification" if action == "clarify" else "confirmed"
+                answer["confirmation_scope"] = "this_session_definition_only"
+        if answers:
+            decision["_clarifications"] = answers
         self.store.update_free_query_feedback_request(
             feedback_request_id,
             phase="deciding",
@@ -1668,32 +1688,43 @@ class RunCoordinator:
         return run_id
 
     async def provide_free_query_feedback_input(
-        self, session_id: str, base_iteration: int, value: str
+        self, session_id: str, base_iteration: int, value: str, *,
+        feedback_request_id: str | None = None, expected_question: str | None = None,
     ) -> dict[str, Any]:
-        session = self.store.get_free_query_session(session_id)
-        request = self.store.active_free_query_feedback_request(session_id)
-        if session["status"] != "waiting_input" or request is None:
-            raise RunExecutionError(
-                "This session is not waiting for correction input.",
-                code="free_query_feedback_not_waiting_input",
-            )
-        if int(request["base_iteration"]) != base_iteration:
-            raise RunExecutionError(
-                "The free-query session has a newer iteration.",
-                code="free_query_iteration_conflict",
-            )
+        from .runtime_clarification import explicitly_unknown
         value = self.normalizer.strip_text(value)
         if not value:
             raise RunExecutionError("Supplemental input must not be blank.", code="input_blank")
-        updated = self.store.update_free_query_feedback_request(
-            request["feedback_request_id"],
-            status="queued",
-            phase="received",
-            supplemental_input=value,
-            event_type="feedback_received",
-            event_data={"supplemental": True},
-        )
-        self.store.update_free_query_session(session_id, status="reviewing_feedback")
+        deferred = explicitly_unknown(value)
+        with self.store.atomic_free_query():
+            session = self.store.get_free_query_session(session_id)
+            request = (self.store.get_free_query_feedback_request(feedback_request_id) if feedback_request_id
+                       else self.store.active_free_query_feedback_request(session_id))
+            if not request or request["session_id"] != session_id or request["cancel_requested"]:
+                raise RunExecutionError("The question is no longer applicable.", code="free_query_feedback_not_waiting_input")
+            if int(request["base_iteration"]) != base_iteration or session["current_iteration"] != base_iteration:
+                raise RunExecutionError("The free-query session has a newer iteration.", code="free_query_iteration_conflict")
+            decision = copy.deepcopy(request.get("decision") or {})
+            question = decision.get("clarification_question")
+            answers = decision.setdefault("_clarifications", [])
+            last = answers[-1] if answers else {}
+            if last.get("question") == expected_question and last.get("answer") == value and last.get("resolution") in {"processing", "deferred"}:
+                return {"session_id": session_id, "feedback_request_id": request["feedback_request_id"], "status": request["status"]}
+            if (session["status"] != "waiting_input" or request["status"] != "waiting_input" or not question
+                    or expected_question is not None and expected_question != question):
+                raise RunExecutionError("The question changed or its answer is being reviewed.", code="free_query_feedback_not_waiting_input")
+            if last.get("resolution") == "deferred" and last.get("question") == question and last.get("answer") == value:
+                return {"session_id": session_id, "feedback_request_id": request["feedback_request_id"], "status": request["status"]}
+            answers.append({"question": question, "answer": value, "resolution": "deferred" if deferred else "processing",
+                "feedback_request_id": request["feedback_request_id"], "base_iteration": base_iteration,
+                "source_type": "user_statement_not_evidence", "answered_at": utc_now()})
+            updated = self.store.update_free_query_feedback_request(request["feedback_request_id"],
+                status="waiting_input" if deferred else "queued", phase="deciding" if deferred else "received",
+                decision=decision, supplemental_input=value, event_type="feedback_waiting_input" if deferred else "feedback_received",
+                event_data={"supplemental": True, "resolution": "deferred" if deferred else "processing"})
+            self.store.update_free_query_session(session_id, status="waiting_input" if deferred else "reviewing_feedback")
+        if deferred:
+            return {"session_id": session_id, "feedback_request_id": request["feedback_request_id"], "status": updated["status"]}
         job = await self.scheduler.enqueue(
             WorkloadClass.feedback_review, request["feedback_request_id"], priority=50
         )

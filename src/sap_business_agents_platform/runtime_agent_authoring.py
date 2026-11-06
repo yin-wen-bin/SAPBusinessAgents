@@ -160,7 +160,8 @@ Broker call, whose internal loopback transport is owned by the platform.
 The Broker can reject calls when the request, revision or deadline no longer
 matches. The local full-access shell is not an OS security boundary.
 """
-    return prompt + "\n" + BUSINESS_SUMMARY_INSTRUCTIONS
+    from .runtime_clarification import POLICY
+    return prompt + "\n" + BUSINESS_SUMMARY_INSTRUCTIONS + "\n" + POLICY
 
 def decode_feedback(raw, package, thread_id, *, tool_workspace=None, explain_only=False, file_package=None):
     return {**_decode_feedback(raw, package, thread_id, tool_workspace=tool_workspace,

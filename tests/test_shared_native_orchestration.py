@@ -9,72 +9,62 @@ import pytest
 from tests.runtime_native_trace_fixture import OPERATIONS, trace_operation
 from tests.runtime_native_trace_fixture import normalized
 
+# The old captures remain immutable. This separate versioned reference was
+# recorded using the already-active archive, not the candidate under test.
+ACTIVE = json.loads((Path(__file__).parent / "fixtures/native-orchestration-active-20261106.json").read_text(encoding="utf-8"))
 BEFORE = json.loads((Path(__file__).parent / "fixtures/codex-native-orchestration-before.json").read_text(encoding="utf-8"))
-LEGACY_PRESENTATION = json.loads((Path(__file__).parent / "fixtures/report-presentation-before.json").read_text(encoding="utf-8"))
-
-
-def report_schema_delta(operation, current):
-    """Verify ALL non-report members against the immutable historical capture."""
-    legacy = copy.deepcopy(current)
-    legacy["properties"]["presentation"]["anyOf"][0] = LEGACY_PRESENTATION
-    old_hash = next(event[1]["output_schema"] for event in BEFORE[operation]["trace"] if event[0] == "turn")
-    assert normalized({"output_schema": legacy})["output_schema"] == old_hash
-    from sap_business_agents_platform.runtime_report_contract import presentation_schema
-    assert current["properties"]["presentation"]["anyOf"][0] == presentation_schema(strict=True)
-    return normalized({"output_schema": current})["output_schema"]
 
 
 @pytest.mark.parametrize("operation", OPERATIONS)
-def test_native_codex_behavior_matches_before_source(operation, monkeypatch, tmp_path):
+def test_native_codex_behavior_matches_active_source(operation, monkeypatch, tmp_path):
+    from tests.runtime_native_trace_fixture import Client, trace_hash
+    from sap_business_agents_platform.runtime_clarification import POLICY
+    seen = []
+    def adapt(method):
+        async def checked(self, prompt, **kwargs):
+            if operation == 'sample_discovery':
+                assert seen and POLICY not in prompt  # Already in the developer message.
+                return await method(self, prompt, **kwargs)
+            assert isinstance(prompt, str) and prompt.count(POLICY) == 1
+            seen.append(True)
+            # Harness and Agent feedback append to their own already-built
+            # prompt; only the generic RuntimeRequest path adds two newlines.
+            separator = ('\n\n' if operation == 'workflow_authoring.v2' else '\n') + POLICY
+            assert separator in prompt
+            return await method(self, prompt.replace(separator, '', 1), **kwargs)
+        return checked
+    monkeypatch.setattr(Client, 'run', adapt(Client.run))
+    monkeypatch.setattr(Client, 'turn', adapt(Client.turn))
+    start = Client.thread_start
+    async def start_checked(self, **kwargs):
+        instructions = kwargs.get('developer_instructions', '')
+        if POLICY in instructions:
+            assert instructions.count(POLICY) == 1
+            seen.append(True)
+            kwargs['developer_instructions'] = instructions.replace('\n' + POLICY, '', 1)
+        return await start(self, **kwargs)
+    monkeypatch.setattr(Client, 'thread_start', start_checked)
+    def tools_checked(self, tools):
+        original = copy.deepcopy(tools)
+        entries = original[0]['tools'] if original[0].get('type') == 'namespace' else original
+        matching = [entry for entry in entries if entry['name'] == 'request_query_clarification']
+        assert len(matching) == 1
+        assert matching[0]['description'] == (
+            'Pause for a missing business condition, ambiguous intent or material business definition. '
+            'User answers are not SAP evidence or authorization. No external reads.')
+        # Normalize the reviewed wording change only in the captured trace;
+        # all tool names and input Schemas remain byte-for-byte comparable.
+        matching[0]['description'] = 'Pause this query to ask for one missing business condition. No external reads.'
+        return trace_hash(original)
+    monkeypatch.setattr(Client, 'tool_fingerprint', tools_checked)
     value = asyncio.run(trace_operation(operation, monkeypatch, tmp_path))
-    expected = BEFORE[operation]
-    if operation in {"free_query", "acceptance_baseline", "acceptance_free_query"}:
-        from sap_business_agents_platform.runtime_harness_contract import _HARNESS_OUTPUT_SCHEMA, turn_prompt, _developer_instructions
-        from sap_business_agents_platform.runtime_report_contract import instructions, HANDOFF_DEFINITION
-        from sap_business_agents_platform.acceptance_projection import output_schema
-        from sap_business_agents_platform.config import Settings
-        spec = None if operation == "free_query" else {
-            "record_fields": ["object_id"], "metric_fields": ["object_count"], "required_assessments": []}
-        current_schema = output_schema(_HARNESS_OUTPUT_SCHEMA, spec)
-        expected = copy.deepcopy(expected)
-        settings = Settings(repository_root=tmp_path, data_root=tmp_path / "data")
-        current_instructions = _developer_instructions(full_access=operation != "acceptance_baseline", budget={
-            "hard_limit_seconds": settings.free_query_run_seconds,
-            "finalization_seconds_reserved": settings.free_query_finalization_budget_seconds})
-        starting = next(item for item in expected["trace"] if item[0] == "thread_start")
-        clarification = "\n" + HANDOFF_DEFINITION
-        assert current_instructions.count(clarification) == 1
-        assert normalized(current_instructions.replace(clarification, "", 1)) == starting[1]["developer_instructions"]
-        starting[1]["developer_instructions"] = normalized(current_instructions)
-        event = next(item for item in expected["trace"] if item[0] == "turn")
-        event[1]["output_schema"] = report_schema_delta(operation, current_schema)
-        prompt = turn_prompt("Inspect supplier", continuing=False, acceptance_spec=spec)
-        addition = "\n" + instructions(acceptance=spec is not None)
-        assert prompt.count(addition) == 1
-        assert normalized(prompt.replace(addition, "", 1)) == event[1]["prompt"]
-        event[1]["prompt"] = normalized(prompt)
-    if operation == "workflow_authoring.v2":
-        # The only planned change to this native seam is the shared candidate
-        # boundary instruction. Keep the immutable old capture and verify all
-        # other text/options/events/results against it, not a rewritten fixture.
-        from copy import deepcopy
-        from sap_business_agents_platform.runtime_workflow_authoring import instructions
-        addition = (
-            "Only the workflow object is the definition. Never copy references, history, intent or other "
-            "conversation metadata into workflow_json. Preserve source extensions verbatim; do not add "
-            "unknown root fields or alter platform-managed status, validation, acceptance or publication. "
-            "When allowedChangePaths is present, change only those JSON Pointer subtrees; otherwise ask "
-            "for clarification if related changes outside that scope are necessary. "
-        )
-        current = instructions()
-        assert current.count(addition) == 1
-        old = current.replace(addition, "")
-        expected = deepcopy(expected)
-        event = next(item for item in expected["trace"] if item[0] == "thread_start")
-        assert normalized(old) == event[1]["developer_instructions"]
-        event[1]["developer_instructions"] = normalized(current)
-    assert value == expected
-
+    assert seen
+    # Compare the full normalized SDK requests, native tools, close sequence,
+    # and result with an independent, pre-change trace (not today's Schema).
+    assert trace_hash(value["trace"]) == ACTIVE["operations"][operation]["trace_sha256"]
+    assert trace_hash(value["result"]) == ACTIVE["operations"][operation]["result_sha256"]
+    if operation == "sample_discovery":
+        assert value == BEFORE[operation]
 
 @pytest.mark.parametrize("operation", ["free_query", "acceptance_baseline", "acceptance_free_query"])
 @pytest.mark.parametrize("provider", ["codex", "workbuddy"])
@@ -87,14 +77,13 @@ def test_common_harness_stages_schema_and_result_do_not_depend_on_driver(operati
     from sap_business_agents_platform.models import RunCreate, RunMode
     from sap_business_agents_platform.harness import HarnessToolBroker
     from tests.test_harness import FakeSapRead, FakeSkills
-    from tests.runtime_native_trace_fixture import normalized
+    from tests.runtime_native_trace_fixture import acceptance_spec, inconclusive_terminal, trace_hash
     settings = Settings(repository_root=tmp_path, data_root=tmp_path / "data")
     store = RunStore(settings.database_path)
     store.create_run("offline", RunCreate(mode=RunMode.free_query, query="Inspect supplier"))
     store.update_run("offline", status="planning")
     if operation != "free_query":
-        store.update_harness_state("offline", {"acceptance_spec": {
-            "record_fields": ["object_id"], "metric_fields": ["object_count"], "required_assessments": []},
+        store.update_harness_state("offline", {"acceptance_spec": acceptance_spec(operation),
             "acceptance_direct_baseline": operation == "acceptance_baseline"})
     broker = HarnessToolBroker(settings, store, FakeSapRead(), FakeSkills())
     class Driver:
@@ -105,21 +94,19 @@ def test_common_harness_stages_schema_and_result_do_not_depend_on_driver(operati
             pass
         async def harness_turn(self, request, context):
             assert request.operation == operation and request.context == ({} if operation != "free_query" else {
-                "original_query": "Inspect supplier", "previous_user_requests": [], "pending_question": None})
-            # Compare the complete common business schema to the immutable old
-            # native trace; only native encoding and identity may differ.
-            assert normalized({"output_schema": request.output_schema})["output_schema"] == report_schema_delta(operation, request.output_schema)
-            payload = {"status": "inconclusive", "intent": "read", "clarification_question": "",
-                "input_kind": None, "input_field": None, "summary": {"zh": "证据不足", "en": "Insufficient evidence"},
-                "source_complete": False, "business_complete": False, "missing_evidence": ["offline_probe"],
-                "evidence_refs": [], "executed_plans": [], "presentation": None}
-            if operation != "free_query":
-                payload["acceptance_projection"] = None
+                "original_query": "Inspect supplier", "previous_user_requests": [], "clarification_history": [], "pending_question": None})
+            from sap_business_agents_platform.runtime_clarification import POLICY
+            assert request.prompt.count(POLICY) == 1
+            # Canonical Schema equality is independent of native encoding.
+            assert trace_hash(request.output_schema) == ACTIVE["operations"][operation]["canonical_schema_sha256"]
+            payload = inconclusive_terminal(operation)
             context["thread_id"] = "thread-frozen"
             return RuntimeResult(payload, RuntimeSession(provider, "thread-frozen"), cleanup_complete=True)
     outcome = asyncio.run(run(SimpleNamespace(settings=settings, store=store, broker=broker),
         Driver(), "offline", "Inspect supplier", None, "frozen", "max"))
-    assert normalized(outcome) == BEFORE[operation]["result"]
+    assert trace_hash(normalized(outcome)) == ACTIVE["operations"][operation]["result_sha256"]
+    assert outcome.status == "inconclusive" and not outcome.business_complete
+    assert outcome.presentation is None and "final_report_validation_missing" in outcome.missing_evidence
     assert store.get_harness_state("offline")["turn_count"] == 1
 
 
@@ -140,7 +127,8 @@ def test_workbuddy_driver_reports_worker_identity_and_timeout_without_guessing(t
     owner = SimpleNamespace(store=store, broker=SimpleNamespace(cancel_tools=clean),
         manager=SimpleNamespace(supervisor=SimpleNamespace(run=native, reconcile=lambda: [], cleanup_deadlines={})))
     request = RuntimeRequest("workbuddy", "free_query", "read", {"provider_id": "workbuddy"}, "question",
-        {"type": "object", "properties": {"status": {"const": "completed"}}, "required": ["status"]},
+        {"type": "object", "properties": {"status": {"type": "string", "const": "completed"}},
+         "required": ["status"], "additionalProperties": False},
         cwd=str(tmp_path), permissions={"acceptance_direct_baseline": False}, deadline=__import__('time').monotonic() + 600)
     result = asyncio.run(WorkBuddyHarnessDriver(owner).harness_turn(request, {
         "run_id": "owned", "state": {}, "turn_count": 1, "cleanup_state": {},

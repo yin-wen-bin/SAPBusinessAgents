@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import re
 import uuid
@@ -269,6 +270,7 @@ class AgentDraftService:
             "phase": "authoring",
         })
         author_draft = getattr(self.author, "author_draft", None)
+        safe_skeleton = copy.deepcopy(authored)
         supports = getattr(self.author, "supports", None)
         authoring_supported = not review and (not callable(supports) or bool(supports("author_draft")))
         if not review and callable(author_draft) and authoring_supported and run.thread_id:
@@ -293,6 +295,15 @@ class AgentDraftService:
                     "The selected Agent Runtime could not author the bilingual draft content; "
                     "no draft files were written."
                 ) from exc
+        if authored.get("action") == "clarify":
+            from .agent_feedback_context import clarification_state
+            question = clarification_state({"question": authored.get("clarification"), "answer_mode": "text", "options": []},
+                question=authored.get("clarification"), revision=1, turn=1,
+                identifier="clarify_" + uuid.uuid4().hex[:20], target={})
+            origin["pending_clarification"] = question
+            authored = safe_skeleton
+        from .runtime_harness import clarification_context
+        origin["clarification_history"] = clarification_context(self.store, run_id)
         if review and self._pending_source(run_id) != review:
             raise DraftError("The accepted source changed before creation.", blocker="confirmed_source_required")
         draft_dir.mkdir(parents=True, exist_ok=False)

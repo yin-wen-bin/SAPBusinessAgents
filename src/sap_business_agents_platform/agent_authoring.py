@@ -774,6 +774,7 @@ class AgentAuthoringMixin:
         request_id = getattr(payload, "request_id", None)
         annotations = getattr(payload, "annotations", None) or []
         enqueue_if_busy = bool(getattr(payload, "enqueue_if_busy", False))
+        deferred = getattr(payload, "clarification_disposition", None) == "defer"
         if (annotations or getattr(payload, "selection", None) or getattr(payload, "reply_to_clarification_id", None)
                 or getattr(payload, "clarification_option_id", None)
                 or getattr(payload, "image_ids", None) or enqueue_if_busy) and not request_id:
@@ -787,6 +788,8 @@ class AgentAuthoringMixin:
         # New permission fields are absent from historical Codex fingerprints.
         if fingerprint_data.get("executionMode") is None:
             fingerprint_data.pop("executionMode", None)
+        if fingerprint_data.get("clarificationDisposition") is None:
+            fingerprint_data.pop("clarificationDisposition", None)
         if not fingerprint_data.get("trustedLocalConfirmed"):
             fingerprint_data.pop("trustedLocalConfirmed", None)
         fingerprint = self._feedback_digest(fingerprint_data)
@@ -806,19 +809,26 @@ class AgentAuthoringMixin:
                 raise self._authoring_error("Only a failed or interrupted turn in this draft can be retried.", "agent_feedback_retry_invalid")
         feedback_context = self._feedback_context(draft_id, revision, payload)
         reply_id = getattr(payload, "reply_to_clarification_id", None)
-        questions = [item for item in pending_questions(turns, revision) if item["state"] == "pending"]
+        from .acceptance import agent_execution_digest
+        question_package = self.store.get_agent_authoring_revision(draft_id, revision)["package"]
+        scope_digest = agent_execution_digest(question_package["manifest"], question_package.get("rules"))
+        questions = [item for item in pending_questions(turns, revision, scope_digest) if item["state"] in {"pending", "deferred"}]
         pending = next((item for item in questions if item["id"] == reply_id), None) if reply_id else (questions[0] if len(questions) == 1 else None)
         option_id = getattr(payload, "clarification_option_id", None)
+        from .runtime_clarification import explicitly_unknown
+        unknown_reply = explicitly_unknown(str(payload.feedback))
         short_reply = str(payload.feedback).strip().casefold() in {"可以", "好", "是", "同意", "确认", "yes", "ok", "okay", "no", "不", "不要"}
         if reply_id:
             if pending is None:
                 raise self._authoring_error("The clarification is no longer current.", "agent_feedback_clarification_stale")
-        elif short_reply and pending is not None:
+        elif (short_reply or unknown_reply) and pending is not None:
             reply_id = pending["id"]
-        elif short_reply or option_id:
+        elif short_reply or unknown_reply or option_id:
             raise self._authoring_error("This short reply has no unique current question.", "agent_feedback_clarification_required")
         if reply_id:
             options = pending.get("options") or []
+            from .runtime_clarification import explicitly_unknown
+            deferred = deferred or explicitly_unknown(str(payload.feedback))
             option = next((item for item in options if item["id"] == option_id), None)
             if option_id and option is None:
                 raise self._authoring_error("The clarification option is invalid.", "agent_feedback_clarification_required")
@@ -827,8 +837,10 @@ class AgentAuthoringMixin:
             feedback_context["clarification"] = {"id": reply_id, "question": pending["question"],
                 "options": options, "target": pending.get("target") or {}, "revision": revision,
                 "answer_mode": pending.get("answer_mode", "confirm"), "selected_option": option}
+            feedback_context["clarification"].update(scope_digest=scope_digest, source_type="user_statement_not_evidence")
         try:
-            snapshot = self._feedback_runtime_snapshot(draft)
+            snapshot = (copy.deepcopy((draft.get("metadata") or {}).get("runtime_snapshot") or {})
+                        if deferred else self._feedback_runtime_snapshot(draft))
             binding_error = None
         except Exception as exc:
             snapshot = copy.deepcopy((draft.get("metadata") or {}).get("runtime_snapshot") or {})
@@ -842,13 +854,15 @@ class AgentAuthoringMixin:
                     "intent": intent, "context": feedback_context, "locale": str(payload.locale),
                     "reply_to_clarification_id": reply_id,
                     "execution": {"timeout_seconds": float(self.feedback_timeout_seconds), "elapsed_seconds": 0}}
-        if intent == "revise" and snapshot.get("provider_id") == "codex":
+        if deferred:
+            decision["clarification_disposition"] = "defer"
+        if not deferred and intent == "revise" and snapshot.get("provider_id") == "codex":
             # New submissions only. Existing persisted/offline operations retain
             # their original permissions. The user accepted loopback reachability;
             # do not translate that into a successful network-isolation claim.
             from .runtime_execution import FULL_ACCESS_POLICY
             decision["authoring_policy"] = copy.deepcopy(FULL_ACCESS_POLICY)
-        if snapshot.get("provider_id") == "workbuddy":
+        if snapshot.get("provider_id") == "workbuddy" and not deferred:
             mode = getattr(payload, "execution_mode", None)
             if mode == "restricted":
                 raise self._authoring_error("Windows restricted mode is not validated.", "workbuddy_windows_restricted_unverified")
@@ -922,6 +936,7 @@ class AgentAuthoringMixin:
 
     async def _run_feedback(self, draft_id: str, turn: dict[str, Any], payload: Any, operation_id: str) -> None:
         if (turn["decision"].get("runtime_snapshot", {}).get("provider_id") == "workbuddy"
+                and turn["decision"].get("clarification_disposition") != "defer"
                 and not self.runtime.workbuddy_reserved()):
             try:
                 async with self.runtime.workbuddy_reservation():
@@ -968,6 +983,14 @@ class AgentAuthoringMixin:
         tool_session = None
         try:
             self._assert_operation(draft_id, operation_id, int(turn["base_revision"]))
+            if turn["decision"].get("clarification_disposition") == "defer":
+                message = {"zh": "暂无法确认。已保留问题和待办，未修改草稿，也未启动模型或读取 SAP。",
+                           "en": "Unconfirmed. The question and follow-up remain open; no draft changes, model call or SAP read occurred."}
+                turn.update(status="completed", result_revision=int(turn["base_revision"]), diff=[],
+                    decision={**turn["decision"], "action": "reply", "changed": False,
+                              "summary": message, "assistant_message": message})
+                status = "completed"
+                return
             turn["status"] = "running"
             self.store.save_agent_conversation_turn(turn)
             progress("preparing_context", 0)
@@ -995,7 +1018,9 @@ class AgentAuthoringMixin:
             context = pin(snapshot["provider_id"], snapshot["model"], **pin_options) if callable(pin) else nullcontext()
             if snapshot.get("provider_id") == "workbuddy" or "authentication_binding_revision" in snapshot:
                 context = self.runtime.pin_snapshot(snapshot)
-            history = conversation_context(self.store.list_agent_conversation_turns(draft_id), int(turn["base_revision"]), int(turn["turn"]))
+            from .acceptance import agent_execution_digest
+            history = conversation_context(self.store.list_agent_conversation_turns(draft_id), int(turn["base_revision"]), int(turn["turn"]),
+                                           agent_execution_digest(current["manifest"], current.get("rules")))
             with context:
                 supports = getattr(self.runtime, "supports", None)
                 if callable(supports) and not supports("review_agent_feedback"):
@@ -1087,6 +1112,7 @@ class AgentAuthoringMixin:
                 completed_decision["pending_clarification"] = clarification_state(
                     decision.get("clarification"), question=decision["summary"], revision=int(refreshed["revision"]),
                     turn=int(turn["turn"]), identifier=f"clarify_{uuid.uuid4().hex[:20]}", target=verified_target)
+                completed_decision["pending_clarification"]["scope_digest"] = agent_execution_digest(current["manifest"], current.get("rules"))
             turn.update(status="completed", result_revision=int(refreshed["revision"]),
                         decision=completed_decision, diff=result["diff"] if changed else [])
             status = "completed"
@@ -1136,7 +1162,9 @@ class AgentAuthoringMixin:
                 draft_id, "turn_finished", {"status": status, "error_code": code,
                                            "result_revision": turn.get("result_revision"),
                                            "diff_ready": bool(turn.get("diff"))}, turn["turn"])
-            if status == "completed" and not turn["decision"].get("changed") and turn["decision"].get("action") != "clarify":
+            if (status == "completed" and not turn["decision"].get("changed")
+                    and turn["decision"].get("action") != "clarify"
+                    and turn["decision"].get("clarification_disposition") != "defer"):
                 self._dispatch_waiting_feedback(draft_id)
             else:
                 self.store.pause_agent_feedback_queue(draft_id)

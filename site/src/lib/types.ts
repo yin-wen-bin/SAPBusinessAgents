@@ -403,6 +403,7 @@ export interface WorkflowComposition {
   validation_defaults?: Record<string, unknown>;
   clarification_question?: string;
   clarification_history?: Array<{ question: string; answer: string }>;
+  clarification_deferred?: { question: string; answer: string; revision: number; resolution: "deferred" };
   reconciling?: boolean;
   proposal_snapshot?: Record<string, unknown>;
   conversation?: {

@@ -24,11 +24,17 @@ summarization call. Use the existing summary/answer output field and requested l
 AUTHOR_OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
+        "contract_version": {"type": "string", "enum": ["author-draft/2"]},
+        "action": {"type": "string", "enum": ["author", "clarify"]},
+        "clarification": {"anyOf": [{"type": "null"}, {
+            "type": "object", "additionalProperties": False,
+            "properties": {"zh": {"type": "string", "minLength": 1, "maxLength": 4000}, "en": {"type": "string", "minLength": 1, "maxLength": 4000}},
+            "required": ["zh", "en"]}]},
         "content_zh": {"type": "string"},
         "content_en": {"type": "string"},
         "rule_notes": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["content_zh", "content_en", "rule_notes"],
+    "required": ["contract_version", "action", "clarification", "content_zh", "content_en", "rule_notes"],
     "additionalProperties": False,
 }
 

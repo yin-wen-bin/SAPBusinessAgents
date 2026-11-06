@@ -449,6 +449,7 @@ async function component(name, dependencies = {}) {
   if (name === "AcceptanceOverview") dependencies["./AcceptanceReadiness"] = await component("AcceptanceReadiness");
   if (name === "AgentDraftWorkspace") dependencies["./AcceptanceOverview"] = await component("AcceptanceOverview");
   dependencies["../lib/assistantPresentation"] = await import("../src/lib/assistantPresentation.ts");
+  dependencies["../lib/assistantClarification"] = await import("../src/lib/assistantClarification.ts");
   if (["AgentDraftConversation", "WorkflowAssistant"].includes(name)) dependencies["./AssistantHistory"] = await component("AssistantHistory");
   if (["AgentDraftWorkspace", "WorkflowAssistant"].includes(name)) dependencies["./AssistantResize"] = await component("AssistantResize");
   if (name === "AgentDraftConversation") dependencies["./AssistantRound"] = await component("AssistantRound");

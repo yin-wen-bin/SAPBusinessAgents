@@ -272,3 +272,24 @@ def test_engine_pause_display_and_atomic_input_requeue_use_the_same_clock(case, 
     assert scheduled == [(c.run, RunMode.free_query)]
     assert c.broker._elapsed_seconds(c.run) == 48
     assert c.store.get_harness_state(c.run)["execution_clock"]["mode"] == "queued"
+
+
+def test_real_coordinator_defers_without_dispatch_or_budget_reset(case):
+    from sap_business_agents_platform.engine import RunCoordinator
+    c = case
+    c.advance(48)
+    rid = pause(c)
+    c.advance(2083)
+    owner = SimpleNamespace(store=c.store, secret_protector=None,
+        normalizer=SimpleNamespace(strip_text=lambda text: text.strip()),
+        _require_harness_history=lambda _: None,
+        _schedule_run=lambda *_: pytest.fail("Deferred answers cannot dispatch"))
+    owner._sync_free_query_iteration = RunCoordinator._sync_free_query_iteration.__get__(owner, RunCoordinator)
+    for _ in range(2):
+        assert asyncio.run(RunCoordinator.provide_input(owner, c.run, None,
+            input_request_id=rid, clarification_disposition="defer")) == "deferred"
+    current = c.store.get_run(c.run)
+    assert current.status == "inconclusive" and current.result is None
+    assert current.progress.state == "inconclusive" and current.progress.elapsed_seconds == 48
+    assert c.clock.elapsed(c.run) == 48
+    assert c.store.get_harness_state(c.run)["execution_clock"]["mode"] == "stopped"

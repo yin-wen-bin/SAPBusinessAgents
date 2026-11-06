@@ -256,6 +256,9 @@ def test_real_candidate_auth_audit_activation_and_rollback_with_synthetic_sdk(tm
         return result
     monkeypatch.setattr('sap_business_agents_platform.workbuddy_supervisor.WorkBuddySupervisor.run',model)
     def clearance(self):
+        if self is not None:
+            assert self._launcher['control']._mcp_owner.get() == json.loads(
+                (tmp_path / '.local-data/startup/mcp/maintenance.json').read_bytes())
         return {'all_writers_checked':True,'old_writers':[],'active_jobs':[],'cleanup_pending':[],
             'state_digest':digest(wm.environment.state()),'process_inventory_digest':'synthetic-inventory','checked_at':time.time()}
     monkeypatch.setattr(UpdateBackend,'clearance',clearance)
@@ -272,7 +275,8 @@ def test_real_candidate_auth_audit_activation_and_rollback_with_synthetic_sdk(tm
         from sap_business_agents_platform.workbuddy_job_index import rebuild
         rebuild(wm.environment,clearance=lambda:clearance(None))
         before=copy.deepcopy(wm.environment.state())
-        record={'operation_id':'update_'+'f'*32,'source_binding':__import__('sap_business_agents_platform.workbuddy_sdk_update',fromlist=['source_binding']).source_binding(before)}
+        record={'operation_id':'update_'+'f'*32,'source_binding':__import__('sap_business_agents_platform.workbuddy_sdk_update',fromlist=['source_binding']).source_binding(before),
+                'deadline_at':time.time()+600}
         backend=UpdateBackend(m,record)
         # The core check runner is real and only executes owned synthetic processes.
         receipt={'environment_digest':new['environment_digest'],'sdk_version':'1.1.0','cli_version':'2.1.0','source_binding':record['source_binding']}
@@ -302,7 +306,8 @@ def test_real_candidate_auth_audit_activation_and_rollback_with_synthetic_sdk(tm
             audit=await backend.verify(receipt,lambda **_:None,lambda:claims.append('model'))
             assert claims==['model']
         assert wm.environment.state()['environment_digest']==old['environment_digest']
-        backend.activate(receipt,audit)
+        barrier = await asyncio.to_thread(backend.enter_switch)
+        await asyncio.to_thread(backend.activate, receipt, audit)
         assert wm.environment.state()['environment_digest']==new['environment_digest']
         current=wm.integration(wm.environment.state(),new)
         assert 'trusted_local' in current['operations']['review_agent_feedback']
@@ -310,8 +315,10 @@ def test_real_candidate_auth_audit_activation_and_rollback_with_synthetic_sdk(tm
             await backend.rollback(lambda **_:None)
             assert wm.environment.state()['environment_digest']==old['environment_digest']
         else:
-            backend.health(receipt,audit)
+            await asyncio.to_thread(backend.health, receipt, audit)
             assert auth.view('workbuddy')['authenticated'] is True
+        await asyncio.to_thread(backend.leave_switch, barrier)
+        assert not (tmp_path / '.local-data/startup/mcp/maintenance.json').exists()
         assert wm.environment.state()['default_model_id']==before['default_model_id']
         assert wm.environment.state().get('qualification_records')==before.get('qualification_records')
         await backend.close();await auth.close()

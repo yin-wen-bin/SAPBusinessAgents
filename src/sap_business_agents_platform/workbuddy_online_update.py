@@ -5,10 +5,14 @@ import copy
 import json
 import os
 import re
+import runpy
 import time
 import uuid
 import threading
+from contextlib import ExitStack
+from contextvars import Context
 from datetime import datetime, timezone
+from functools import cached_property
 from pathlib import Path
 
 from .sdk_update import failure
@@ -17,6 +21,14 @@ from .workbuddy_sdk_update import source_binding, activate_candidate, rollback_c
 
 BUSY = {'running', 'needs_review', 'cleanup_pending'}
 TERMINAL = {'completed', 'failed', 'rolled_back'}
+SWITCH_BLOCKERS = {
+    'startup_activity_schema_unknown', 'startup_coordination_busy',
+    'startup_mcp_active_binding_unknown', 'startup_mcp_barrier_changed',
+    'startup_mcp_coordination_link_rejected', 'startup_mcp_drain_timeout',
+    'startup_mcp_owner_alive', 'startup_mcp_owner_unknown',
+    'startup_mcp_process_identity_unknown', 'startup_process_ancestry_unknown',
+    'startup_other_writers_active', 'startup_switch_recovery_required',
+}
 
 
 class OnlineUpdate:
@@ -269,6 +281,9 @@ class CandidateSession:
 class UpdateBackend:
     def __init__(self,registry,record,*,anchor=None):
         self.registry=registry;self.record=record;self.session=None;self.rollback_session=None;self.switch_safe=True
+        # Each to_thread call copies its context. Keep one context for the
+        # serialized switch actions so MCP ownership survives across them.
+        self._switch_context = Context()
         if anchor is not None:
             for name,value in anchor['backend'].items():
                 if name not in {'old_account','old_state','old_snapshot','old_certificates','old_operations','old_certificate','old_check'}:
@@ -332,17 +347,28 @@ class UpdateBackend:
         await self.registry._await_update(asyncio.to_thread(copy_evidence,self.session.environment,self.registry.workbuddy.environment,cert,check))
         return audit
 
+    @cached_property
+    def _launcher(self):
+        return runpy.run_path(str(Path(__file__).parents[2] / 'scripts/service-startup.py'))
+
+    def _switch_action(self, action, *args):
+        try:
+            return self._switch_context.run(action, *args)
+        except self._launcher['control'].StartupBlocked as exc:
+            code = str(exc)
+            if code.startswith('startup_other_writers_active:'):
+                code = 'startup_other_writers_active'
+            if code not in SWITCH_BLOCKERS:
+                code = 'sdk_update_failed'
+            raise failure(code, self.record.get('phase', 'switching')) from None
+
     def clearance(self):
         from .workbuddy_environment import digest
-        from .startup_control import activity
-        from .config import Settings
         import subprocess
         data=self.registry.selection_path.parent.parent
         self.preflight()
-        if activity(data):raise failure('runtime_authentication_busy','switching')
-        # The existing launcher owns cross-process writer detection.
-        import runpy
-        boot=runpy.run_path(str(Path(__file__).parents[2]/'scripts/service-startup.py'))
+        boot = self._launcher
+        if boot['control'].activity(data):raise failure('runtime_authentication_busy','switching')
         pids=[os.getpid()]
         pointer=self.registry.repository_root/'.local-data/site-builds/current.json'
         if pointer.exists():pids.append(json.loads(pointer.read_bytes())['pid'])
@@ -353,27 +379,42 @@ class UpdateBackend:
             'state_digest':digest(self.registry.workbuddy.environment.state()),'process_inventory_digest':digest(rows),'checked_at':time.time()}
 
     def enter_switch(self):
-        from contextlib import ExitStack
-        from .config import Settings
-        data=self.registry.selection_path.parent.parent
-        stack=ExitStack()
-        try:
-            stack.enter_context(file_lock(data/'deployment.lock',wait=0))
-            stack.enter_context(file_lock(data/'startup-admission.lock',wait=0))
+        return self._switch_action(self._enter_switch)
+
+    def _enter_switch(self):
+        data = self.registry.selection_path.parent.parent
+        root = self.registry.repository_root
+        marker = data / 'startup-maintenance.json'
+        pending = root / '.local-data/startup/pending-switch.json'
+        control = self._launcher['control']
+        if marker.exists() or pending.exists():
+            raise failure('startup_switch_recovery_required', 'switching')
+        remaining = self.record['deadline_at'] - time.time()
+        if remaining <= 0:
+            raise failure('sdk_update_deadline_exceeded', 'switching')
+        with ExitStack() as stack:
+            stack.enter_context(control.mcp_maintenance(root, activity_root=data, timeout=min(90, remaining)))
+            stack.enter_context(control.file_lock(data / 'deployment.lock'))
+            stack.enter_context(control.file_lock(data / 'startup-admission.lock'))
+            if marker.exists() or pending.exists():
+                raise failure('startup_switch_recovery_required', 'switching')
             self.clearance()
-            marker=data/'startup-maintenance.json'
-            if marker.exists():raise failure('sdk_update_busy','switching')
-            atomic(marker,{'pid':os.getpid(),'operation':self.record['operation_id'],'kind':'workbuddy_online_update'})
-            self.switch_safe=False
-            return stack,marker
-        except BaseException:
-            stack.close();raise
+            if time.time() >= self.record['deadline_at']:
+                raise failure('sdk_update_deadline_exceeded', 'switching')
+            owner = {'pid': os.getpid(), 'operation': self.record['operation_id'], 'kind': 'workbuddy_online_update'}
+            atomic(marker, owner)
+            self.switch_safe = False
+            return stack.pop_all(), marker, owner
 
     def leave_switch(self,barrier):
-        stack,marker=barrier
-        try:
-            if json.loads(marker.read_bytes()).get('operation')==self.record['operation_id']:marker.unlink()
-        finally:stack.close()
+        self._switch_action(self._leave_switch, barrier)
+
+    def _leave_switch(self, barrier):
+        stack, marker, owner = barrier
+        if json.loads(marker.read_bytes()) != owner:
+            raise failure('runtime_cleanup_incomplete', 'cleanup')
+        marker.unlink()
+        stack.close()
 
     def sync_account(self,session):
         auth=self.registry.authentication_service
@@ -382,6 +423,9 @@ class UpdateBackend:
             auth._save()
 
     def activate(self,receipt,audit):
+        self._switch_action(self._activate, receipt, audit)
+
+    def _activate(self, receipt, audit):
         from .workbuddy_update_switch import checkpoint
         checkpoint(self,'environment_commit','intent')
         activate_candidate(self.registry.workbuddy.environment,receipt,verify_target=audit,clearance=self.clearance)
@@ -394,6 +438,9 @@ class UpdateBackend:
         return self.registry.workbuddy.environment.state()['environment_digest']==receipt['environment_digest']
 
     def health(self,receipt,audit):
+        self._switch_action(self._health, receipt, audit)
+
+    def _health(self, receipt, audit):
         registry=self.registry;env=registry.workbuddy.environment
         if not self.is_target(receipt):raise failure('sdk_update_not_applied','health_check')
         release=env.release()
@@ -418,11 +465,14 @@ class UpdateBackend:
         copy_job(self.registry.workbuddy.environment,self.rollback_session.environment,self.old_check)
         self.rollback_session.environment.mutate(lambda s:s.setdefault('models',{}).__setitem__(s['default_model_id'],self.old_check))
         await self.rollback_session.authenticate()
-        env=self.registry.workbuddy.environment
         audit=TargetAdmissionAudit(self.rollback_session.authentication,self.old_certificate,self.old_check,self.old_snapshot)
+        await self.registry._await_update(asyncio.to_thread(self._switch_action, self._restore_source, audit))
+
+    def _restore_source(self, audit):
+        env = self.registry.workbuddy.environment
         from .workbuddy_update_switch import checkpoint
         checkpoint(self,'rollback','intent')
-        await self.registry._await_update(asyncio.to_thread(rollback_candidate,env,self.old_state['environment_digest'],verify_target=audit,clearance=self.clearance))
+        rollback_candidate(env,self.old_state['environment_digest'],verify_target=audit,clearance=self.clearance)
         self.sync_account(self.rollback_session)
         checkpoint(self,'rollback','completed')
         env.assert_verification_binding(self.old_snapshot)

@@ -139,6 +139,7 @@ export type FeedbackRequest = {
     runId?: string; acceptanceCampaignId?: string; retryOfTurn?: number; requestId: string;
     annotations?: { kind: "manifest_field" | "readme" | "rules" | "static_issue" | "trial_issue" | "acceptance_issue"; path: string; comment: string; revision: number; sourceId?: string; sourceDigest?: string }[];
     replyToClarificationId?: string; clarificationOptionId?: string; enqueueIfBusy?: boolean;
+    clarificationDisposition?: "defer";
     imageIds?: string[];
     executionMode?: "trusted_local" | "restricted"; trustedLocalConfirmed?: boolean;
     selection?: { kind: "manifest_field" | "rules" | "readme" | "trial_report" | "acceptance_report"; path: string; excerpt: string; revision: number; sourceId?: string; sourceDigest?: string };
@@ -152,6 +153,7 @@ export function prepareFeedbackRequest(previous: FeedbackRequest | null, next: O
       && previous.retryOfTurn === next.retryOfTurn
       && previous.replyToClarificationId === next.replyToClarificationId
       && previous.clarificationOptionId === next.clarificationOptionId
+      && previous.clarificationDisposition === next.clarificationDisposition
       && previous.enqueueIfBusy === next.enqueueIfBusy
       && previous.executionMode === next.executionMode
       && previous.trustedLocalConfirmed === next.trustedLocalConfirmed

@@ -26,7 +26,7 @@ CASE_VERSION = "sapba.workbuddy.live-cases/1"
 # sliced by AST/name or ignored because a change is described as cosmetic.
 # Common transport/security changes intentionally invalidate all consumers.
 COMPONENTS = {
-    "platform": ((), ("runtime_contract.py", "runtime_policy.py", "runtime_execution.py",
+    "platform": ((), ("runtime_clarification.py", "agent_feedback_context.py", "database.py", "runtime_contract.py", "runtime_policy.py", "runtime_execution.py",
         "runtime_stage.py", "runtime_prompts.py", "shared_planner.py", "runtime.py", "engine.py", "factory.py",
         "assistant_tools.py", "tool_gateway.py", "models.py")),
     "workbuddy_host": ((), ("workbuddy_driver.py", "workbuddy_planner.py", "workbuddy_supervisor.py",

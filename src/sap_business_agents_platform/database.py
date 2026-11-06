@@ -1257,6 +1257,15 @@ class RunStore:
             ).fetchone()
         return _free_query_feedback_request_from_row(row) if row is not None else None
 
+    def list_free_query_feedback_requests(self, session_id: str) -> list[dict[str, Any]]:
+        """Session-owned clarification history, including failed reviews with no new run."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM free_query_feedback_requests WHERE session_id = ? ORDER BY created_at, feedback_request_id",
+                (session_id,),
+            ).fetchall()
+        return [_free_query_feedback_request_from_row(row) for row in rows]
+
     def list_recoverable_free_query_feedback_requests(self) -> list[dict[str, Any]]:
         with self._connect() as connection:
             rows = connection.execute(

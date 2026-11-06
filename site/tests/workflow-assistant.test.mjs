@@ -9,6 +9,7 @@ import ts from "typescript";
 const require = createRequire(import.meta.url);
 async function component(name, dependencies = {}) {
   dependencies["../lib/assistantPresentation"] = await import("../src/lib/assistantPresentation.ts");
+  dependencies["../lib/assistantClarification"] = await import("../src/lib/assistantClarification.ts");
   if (["AgentDraftConversation", "WorkflowAssistant"].includes(name)) dependencies["./AssistantHistory"] = await component("AssistantHistory");
   if (["AgentDraftWorkspace", "WorkflowAssistant"].includes(name)) dependencies["./AssistantResize"] = await component("AssistantResize");
   if (name === "WorkflowAssistant") {

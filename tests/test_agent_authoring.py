@@ -112,7 +112,7 @@ def test_feedback_binds_authoring_broker_to_request_and_closes_it(tmp_path):
     service.runtime = Runtime("reply")
 
     class Broker:
-        settings = SimpleNamespace(internal_api_url="http://127.0.0.1:8765")
+        settings = SimpleNamespace(internal_api_url="http://127.0.0.1:8765", repository_root=tmp_path)
 
         def __init__(self):
             self.opened = None
