@@ -3,6 +3,7 @@ import asyncio
 import json
 import sys
 from types import SimpleNamespace
+from tests.workbuddy_sdk_fakes import install_fake_sdk
 
 import pytest
 
@@ -35,7 +36,7 @@ def test_valid_tool_argument_does_not_replace_missing_terminal(monkeypatch, term
             yield Assistant()
             yield SimpleNamespace(content=[ToolResult()])
             yield Result()
-    monkeypatch.setitem(sys.modules, "codebuddy_agent_sdk", SimpleNamespace(
+    install_fake_sdk(monkeypatch, SimpleNamespace(
         CodeBuddyAgentOptions=lambda **kwargs: SimpleNamespace(**kwargs), CodeBuddySDKClient=Client,
         AssistantMessage=Assistant, ResultMessage=Result, TextBlock=type("Text", (), {}),
         ToolUseBlock=ToolUse, ToolResultBlock=ToolResult, PermissionResultAllow=SimpleNamespace,
@@ -99,7 +100,7 @@ def test_schema_reply_requires_matching_binding(monkeypatch, field):
         async def __aexit__(self, *_): pass
         async def query(self, _): pass
         async def receive_messages(self): yield Result()
-    monkeypatch.setitem(sys.modules, "codebuddy_agent_sdk", SimpleNamespace(
+    install_fake_sdk(monkeypatch, SimpleNamespace(
         CodeBuddyAgentOptions=lambda **kwargs: SimpleNamespace(**kwargs), CodeBuddySDKClient=Client,
         AssistantMessage=type("Assistant", (), {}), ResultMessage=Result, TextBlock=type("Text", (), {}),
         ToolUseBlock=type("ToolUse", (), {}), ToolResultBlock=type("ToolResult", (), {}),

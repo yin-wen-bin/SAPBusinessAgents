@@ -4,6 +4,7 @@ import copy
 import json
 import sys
 from types import SimpleNamespace
+from tests.workbuddy_sdk_fakes import install_fake_sdk
 
 import pytest
 
@@ -28,7 +29,7 @@ def exercise(monkeypatch, candidates, *, terminal=True, bypass_hook=False, wire_
         is_error, session_id, result = False, "local-session", "not a constrained terminal"
         def __init__(self): self.structured_output = copy.deepcopy(captured[-1]) if captured and terminal else None
     class Client:
-        def __init__(self, *, options): self.options = options; observed.append(options)
+        def __init__(self, *, options, transport=None): self.options = options; observed.append(options)
         async def __aenter__(self): return self
         async def __aexit__(self, *_): pass
         async def query(self, _): pass
@@ -45,7 +46,7 @@ def exercise(monkeypatch, candidates, *, terminal=True, bypass_hook=False, wire_
                 captured.append(copy.deepcopy(value))
                 yield Assistant([ToolUse(value)])
             yield Result()
-    monkeypatch.setitem(sys.modules, "codebuddy_agent_sdk", SimpleNamespace(
+    install_fake_sdk(monkeypatch, SimpleNamespace(
         CodeBuddyAgentOptions=lambda **kwargs: SimpleNamespace(**kwargs), CodeBuddySDKClient=Client,
         ResultMessage=Result, AssistantMessage=Assistant, ToolUseBlock=ToolUse,
         TextBlock=type("Text", (), {}), ToolResultBlock=type("ToolResult", (), {}),

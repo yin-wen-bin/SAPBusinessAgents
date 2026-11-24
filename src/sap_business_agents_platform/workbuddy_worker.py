@@ -14,6 +14,9 @@ import contextlib
 import re
 import time
 import hashlib
+import builtins
+import copy
+import subprocess
 from pathlib import Path
 
 PROTOCOL = "sapba.workbuddy.worker/1"
@@ -39,7 +42,50 @@ FAILURE_CODES = frozenset({
     "workbuddy_result_missing", "workbuddy_structured_output_missing", "workbuddy_structured_output_invalid",
     "workbuddy_schema_check_response_invalid", "workbuddy_tool_response_invalid",
     "workbuddy_terminal_correction_stalled", "workbuddy_terminal_protocol_invalid",
+    "workbuddy_cli_command_too_long", "workbuddy_cli_transport_unsupported",
 })
+
+WINDOWS_COMMAND_LINE_LIMIT = 32767  # UTF-16 code units, including terminating NUL.
+
+
+def windows_command_line_units(arguments):
+    """Use the same quoting as Python's Windows subprocess launch, not len(argv)."""
+    return len(subprocess.list2cmdline(arguments).encode("utf-16-le", errors="surrogatepass")) // 2 + 1
+
+
+def create_sdk_client(options):
+    """Keep task policy on initialize's stdin channel, never duplicate it in argv.
+
+    This is a platform transport adapter, not a patch to the installed SDK. The
+    original client options are essential: query() awaits initialize before it
+    sends the user message. Only the transport's independent options lose the
+    duplicate prompt; Schema, tools, permissions, site and budgets are unchanged.
+    """
+    from codebuddy_agent_sdk import CodeBuddySDKClient
+    from codebuddy_agent_sdk.transport import SubprocessTransport
+
+    if not all(callable(getattr(SubprocessTransport, method, None))
+               for method in ("_build_args", "_get_cli_path", "connect")):
+        raise NativeTerminalFailure("workbuddy_cli_transport_unsupported", "cli_preflight")
+
+    class TaskTransport(SubprocessTransport):
+        def _build_args(self):
+            arguments = super()._build_args()
+            # The worker always supplies the frozen executable path. Validate
+            # the SDK's final argv (including executable, flags and quoting),
+            # in its actual connect path, before any child can be launched.
+            self.command_line_utf16_units = windows_command_line_units(
+                [self._get_cli_path(), *arguments])
+            if os.name == "nt" and self.command_line_utf16_units > WINDOWS_COMMAND_LINE_LIMIT:
+                error = NativeTerminalFailure("workbuddy_cli_command_too_long", "cli_preflight")
+                error.command_line_utf16_units = self.command_line_utf16_units
+                raise error
+            return arguments
+
+    transport_options = copy.copy(options)
+    transport_options.system_prompt = None
+    transport = TaskTransport(options=transport_options)
+    return CodeBuddySDKClient(options=options, transport=transport)
 
 
 class NativeTerminalFailure(ValueError):
@@ -60,8 +106,10 @@ def native_failure_code(error):
 
 class FailureBoundary:
     """Notify the owner before SDK disconnect, which itself can hang."""
-    def __init__(self, client, send, counts):
-        self.client, self.send, self.counts = client, send, counts
+    def __init__(self, client_factory, send, counts):
+        self.client_factory, self.send, self.counts = client_factory, send, counts
+        self.client = None
+        self.stage = "sdk_client_create"
         self.started = time.monotonic()
 
     def failed(self, error):
@@ -69,14 +117,34 @@ class FailureBoundary:
             return
         code = getattr(error, "code", None) or native_failure_code(error)
         source = getattr(error, "source", "sdk_exception")
+        # Never export arbitrary exception names, messages, paths or argv.
+        error_class = next((name for name in (
+            "OSError", "FileNotFoundError", "PermissionError", "BrokenPipeError",
+            "ConnectionResetError", "TimeoutError", "RuntimeError", "ValueError",
+            "TypeError", "AttributeError", "ImportError", "ModuleNotFoundError")
+            if type(error) is getattr(builtins, name)), "unknown")
+        diagnostics = {"error_class": error_class, "failure_stage": self.stage}
+        for name, value in (("windows_error_code", getattr(error, "winerror", None)),
+                            ("errno", getattr(error, "errno", None))):
+            if type(value) is int and 0 <= value <= 65535:
+                diagnostics[name] = value
+        transport = getattr(self.client, "_custom_transport", None)
+        units = getattr(error, "command_line_utf16_units", None)
+        if units is None:
+            units = getattr(transport, "command_line_utf16_units", None)
+        if type(units) is int and 0 <= units <= 2**53:
+            diagnostics.update(command_line_utf16_units=units,
+                               command_line_limit_utf16_units=WINDOWS_COMMAND_LINE_LIMIT)
         self.send("error", code=code, diagnostic={
             "failure_code": code, "failure_source": source,
             "elapsed_ms": max(0, int((time.monotonic() - self.started) * 1000)),
-            **self.counts,
+            **self.counts, **diagnostics,
         })
 
     async def __aenter__(self):
         try:
+            self.client = self.client_factory()
+            self.stage = "sdk_connecting"
             return await self.client.__aenter__()
         except Exception as error:
             self.failed(error)
@@ -86,7 +154,13 @@ class FailureBoundary:
         if error is not None:
             self.failed(error)
             self.send("event", event="agent_runtime_sdk_closing", data={"provider_id": "workbuddy"})
-        result = await self.client.__aexit__(kind, error, traceback)
+        try:
+            result = await self.client.__aexit__(kind, error, traceback)
+        except Exception as close_error:
+            if error is None:
+                self.stage = "sdk_closing"
+                self.failed(close_error)
+            raise
         if error is not None:
             self.send("event", event="agent_runtime_sdk_closed", data={"provider_id": "workbuddy"})
         return result
@@ -224,7 +298,7 @@ async def execute(request, send):
         raise ValueError("workbuddy_service_site_invalid")
     sdk_env = {"CODEBUDDY_CODE_PATH": request["cli_path"], **config["cli_env"]}
     import codebuddy_agent_sdk as sdk
-    from codebuddy_agent_sdk import CodeBuddyAgentOptions, CodeBuddySDKClient, ResultMessage, AssistantMessage, TextBlock
+    from codebuddy_agent_sdk import CodeBuddyAgentOptions, ResultMessage, AssistantMessage, TextBlock
     from codebuddy_agent_sdk import PermissionResultAllow, PermissionResultDeny
     operation = request["operation"]
     payload = request["payload"]
@@ -456,12 +530,15 @@ async def execute(request, send):
     progress("workbuddy_native_budget", requested_timeout_ms=requested_timeout_ms,
              budget_strategy="supervisor_deadline", native_timeout_propagation="unverified")
     set_wait("sdk_connecting")
-    async with FailureBoundary(CodeBuddySDKClient(options=options), send, counts) as client:
+    boundary = FailureBoundary(lambda: create_sdk_client(options), send, counts)
+    async with boundary as client:
         send("event", event="agent_runtime_connected", data={"provider_id": "workbuddy", "elapsed_ms": max(0, int((time.monotonic() - run_started) * 1000)), **counts})
         set_wait("query_submitting")
+        boundary.stage = "query_submitting"
         await client.query(payload["prompt"])
         send("event", event="agent_runtime_query_submitted", data={"provider_id": "workbuddy", "elapsed_ms": max(0, int((time.monotonic() - run_started) * 1000)), **counts})
         set_wait("waiting_sdk_message")
+        boundary.stage = "waiting_sdk_message"
         async for message in client.receive_messages():
             counts["message_count"] += 1
             if first_response_ms is None:
@@ -564,6 +641,7 @@ async def execute(request, send):
             "provider_id": "workbuddy", "terminal_result_received": result is not None,
             "pending_tool_count": len(pending_tools)})
         set_wait("sdk_closing")
+        boundary.stage = "sdk_closing"
     send("event", event="agent_runtime_sdk_closed", data={"provider_id": "workbuddy"})
     set_wait("sdk_closed")
     if not result or not result["text"]:

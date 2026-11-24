@@ -127,6 +127,11 @@ def timer_replay(worker, request):
         content = [ToolResult()]
     class Result:
         is_error, session_id, result, structured_output = False, "synthetic-session", "", value
+    class Transport:
+        def __init__(self, options): self.options = options
+        def _get_cli_path(self): return self.options.codebuddy_code_path
+        def _build_args(self): return []
+        async def connect(self): raise AssertionError("offline_fake_sdk_transport_must_not_connect")
     class Client:
         def __init__(self, **_): pass
         async def __aenter__(self): return self
@@ -142,6 +147,7 @@ def timer_replay(worker, request):
         ToolResultBlock=ToolResult, PermissionResultAllow=SimpleNamespace, PermissionResultDeny=SimpleNamespace,
         HookMatcher=SimpleNamespace)
     real_sdk = sys.modules.get("codebuddy_agent_sdk")
+    real_transport = sys.modules.get("codebuddy_agent_sdk.transport")
     original_time, original_read = worker.time, worker.read_frame
     worker.time = SimpleNamespace(monotonic=lambda: clock.now)
     worker.read_frame = lambda: frames.pop(0)
@@ -156,6 +162,7 @@ def timer_replay(worker, request):
         "service_site_digest": "35ab077b99cc8ffcdf2516eecc24280987b5e8e3767d02a2f82c21bbcc803729"}
     try:
         sys.modules["codebuddy_agent_sdk"] = fake_sdk
+        sys.modules["codebuddy_agent_sdk.transport"] = SimpleNamespace(SubprocessTransport=Transport)
         asyncio.run(worker.execute({"operation": "model_check", "mode": "bounded", "task_id": "offline-timer",
             "attempt_id": "offline-attempt", "cli_path": "not-executed", "snapshot": {"model": "hy4-preview", **site},
             "service_site_config": {**site, "sdk_environment": "internal", "cli_env": {"CODEBUDDY_INTERNET_ENVIRONMENT": "internal"}},
@@ -165,6 +172,8 @@ def timer_replay(worker, request):
         worker.time, worker.read_frame = original_time, original_read
         if real_sdk is None: sys.modules.pop("codebuddy_agent_sdk", None)
         else: sys.modules["codebuddy_agent_sdk"] = real_sdk
+        if real_transport is None: sys.modules.pop("codebuddy_agent_sdk.transport", None)
+        else: sys.modules["codebuddy_agent_sdk.transport"] = real_transport
     assert emitted[-1] == {"observed_elapsed_ms": 40000, "expected_run_elapsed_ms": 45000}
     return {"reproduced": True, "samples": emitted, "cause": "ToolResult tuple assignment overwrites the run-start variable",
         "changes_supervisor_deadline": False, "synthetic_fake_sdk_only": True}

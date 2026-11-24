@@ -50,6 +50,14 @@ elif scenario == "error_close_hang":
         "message_count": 4, "terminal_result_received": False,
         "raw_error": "password=private-value"})
     time.sleep(300)
+elif scenario == "cli_command_too_long":
+    emit("error", code="workbuddy_cli_command_too_long", diagnostic={
+        "failure_code": "workbuddy_cli_command_too_long", "failure_source": "cli_preflight",
+        "failure_stage": "sdk_connecting", "error_class": "unknown",
+        "command_line_utf16_units": 34000, "command_line_limit_utf16_units": 32767,
+        "terminal_result_received": False, "message_count": 0,
+        "raw_error": "secret-prompt-must-not-save", "argv": ["private-path"]})
+    time.sleep(300)  # Owner must still reap its worker after a preflight error.
 elif scenario == "large_frame":
     print("x" * (1024 * 1024 + 1), flush=True)
 elif scenario == "large_output":

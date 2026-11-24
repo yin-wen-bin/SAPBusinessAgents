@@ -180,6 +180,7 @@ _STAGE_CODES = frozenset({
     "runtime_result_not_complete", "runtime_cancelled", "workbuddy_structured_output_invalid",
     "workbuddy_structured_output_missing", "workbuddy_worker_exited", "workbuddy_execution_failed",
     "workbuddy_terminal_correction_stalled", "workbuddy_terminal_protocol_invalid",
+    "workbuddy_cli_command_too_long", "workbuddy_cli_transport_unsupported",
     "workbuddy_protocol_invalid", "workbuddy_message_limit", "workbuddy_output_limit",
     "workbuddy_cancelled", "role_matching_consolidation_failed",
     "workbuddy_upstream_empty_stream", "workbuddy_upstream_error", "workbuddy_result_missing",
@@ -263,7 +264,13 @@ def safe_stage_diagnostic(value, *, schema, operation=None, phase=None, contract
     # Additive WorkBuddy host diagnostics only. Do not reinterpret Codex/native
     # errors or expose arbitrary exception names, paths or callback content.
     if isinstance(code, str) and code.startswith("workbuddy_"):
-        from .workbuddy_diagnostics import HOST_PHASES, HOST_ERROR_CLASSES
+        from .workbuddy_diagnostics import HOST_PHASES, HOST_ERROR_CLASSES, safe_native_failure
+        if raw.get("failure_source") in ("sdk_exception", "cli_preflight"):
+            transport = safe_native_failure(raw)
+            for name in ("failure_source", "failure_stage", "error_class", "windows_error_code",
+                         "errno", "command_line_utf16_units", "command_line_limit_utf16_units"):
+                if name in transport:
+                    result[name] = transport[name]
         if raw.get("failure_source") == "supervisor_host":
             result["failure_source"] = "supervisor_host"
         for name, allowed in (("protocol_phase", HOST_PHASES),

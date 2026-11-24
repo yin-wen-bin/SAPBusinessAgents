@@ -4,6 +4,7 @@ import json
 import sys
 import time
 from types import SimpleNamespace
+from tests.workbuddy_sdk_fakes import install_fake_sdk
 
 import pytest
 
@@ -44,7 +45,7 @@ def test_worker_signals_before_sdk_close(monkeypatch, scenario, code, source):
             elif scenario == "result_error": yield Result()
         async def __aexit__(self, *args):
             await asyncio.Event().wait()
-    monkeypatch.setitem(sys.modules, "codebuddy_agent_sdk", SimpleNamespace(
+    install_fake_sdk(monkeypatch, SimpleNamespace(
         CodeBuddyAgentOptions=lambda **kwargs: SimpleNamespace(**kwargs), CodeBuddySDKClient=Client,
         ErrorMessage=Error, ResultMessage=Result, AssistantMessage=type("Assistant", (), {}),
         TextBlock=type("Text", (), {}), ToolUseBlock=type("ToolUse", (), {}),
@@ -171,7 +172,7 @@ def test_worker_activity_is_bounded_but_terminal_immediate(monkeypatch):
             yield Result()
     now = [100.0]
     monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: now[0]))
-    monkeypatch.setitem(sys.modules, "codebuddy_agent_sdk", SimpleNamespace(
+    install_fake_sdk(monkeypatch, SimpleNamespace(
         CodeBuddyAgentOptions=lambda **kwargs: SimpleNamespace(**kwargs), CodeBuddySDKClient=Client,
         StreamEvent=Stream, ResultMessage=Result, AssistantMessage=type("Assistant", (), {}),
         TextBlock=type("Text", (), {}), ToolUseBlock=type("ToolUse", (), {}),

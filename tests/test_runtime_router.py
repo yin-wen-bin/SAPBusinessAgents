@@ -6,6 +6,7 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from tests.workbuddy_sdk_fakes import install_fake_sdk
 from typing import Any
 
 from sap_business_agents_platform.runtime import RuntimeRouter, WorkBuddyRuntimeProbe
@@ -137,6 +138,7 @@ def test_workbuddy_adapter_denies_builtin_tools_and_resumes_session(
     class CodeBuddyAgentOptions:
         def __init__(self, **kwargs: Any) -> None:
             captured.update(kwargs)
+            self.__dict__.update(kwargs)
 
     class TextBlock:
         def __init__(self, text: str) -> None:
@@ -159,7 +161,7 @@ def test_workbuddy_adapter_denies_builtin_tools_and_resumes_session(
             self.kwargs = kwargs
 
     class CodeBuddySDKClient:
-        def __init__(self, *, options: Any) -> None:
+        def __init__(self, *, options: Any, transport: Any = None) -> None:
             self.options = options
 
         async def __aenter__(self) -> "CodeBuddySDKClient":
@@ -189,7 +191,7 @@ def test_workbuddy_adapter_denies_builtin_tools_and_resumes_session(
         ToolUseBlock=type("ToolUse", (), {}),
         ToolResultBlock=type("ToolResult", (), {}),
     )
-    monkeypatch.setitem(sys.modules, "codebuddy_agent_sdk", fake_module)
+    install_fake_sdk(monkeypatch, fake_module)
     from tests.workbuddy_fakes import inline_worker
     inline_worker(monkeypatch)
 

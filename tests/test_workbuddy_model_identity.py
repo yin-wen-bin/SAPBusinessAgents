@@ -2,6 +2,7 @@
 import asyncio
 import sys
 from types import SimpleNamespace
+from tests.workbuddy_sdk_fakes import install_fake_sdk
 
 import pytest
 
@@ -230,7 +231,7 @@ def test_worker_uses_assistant_identity_not_requested_route_or_system_metadata(m
         async def receive_messages(self):
             for message in messages:
                 yield message
-    monkeypatch.setitem(sys.modules, "codebuddy_agent_sdk", SimpleNamespace(
+    install_fake_sdk(monkeypatch, SimpleNamespace(
         CodeBuddyAgentOptions=lambda **kwargs: SimpleNamespace(**kwargs), CodeBuddySDKClient=Client,
         AssistantMessage=Assistant, ResultMessage=Result, TextBlock=type("Text", (), {}),
         PermissionResultAllow=SimpleNamespace, PermissionResultDeny=SimpleNamespace,

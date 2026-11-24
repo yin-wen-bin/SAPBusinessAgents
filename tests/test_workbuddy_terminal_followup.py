@@ -4,6 +4,7 @@ import copy
 import json
 import sys
 from types import SimpleNamespace
+from tests.workbuddy_sdk_fakes import install_fake_sdk
 
 import pytest
 
@@ -36,7 +37,7 @@ def replay(monkeypatch, *, feedback="matched", terminal=True, callback_error=Fal
         is_error, session_id, result = False, "private-session-id", json.dumps(envelope())
         structured_output = envelope() if terminal else None
     class Client:
-        def __init__(self, *, options): self.options = options; options_seen.append(options)
+        def __init__(self, *, options, transport=None): self.options = options; options_seen.append(options)
         async def __aenter__(self): return self
         async def __aexit__(self, *_): pass
         async def query(self, _): pass
@@ -63,7 +64,7 @@ def replay(monkeypatch, *, feedback="matched", terminal=True, callback_error=Fal
             clock.now = 170; yield User([ToolResult("capture acknowledgment")])
             clock.now = 180; yield Result()
             pytest.fail("Worker must stop consuming after its native terminal")
-    monkeypatch.setitem(sys.modules, "codebuddy_agent_sdk", SimpleNamespace(
+    install_fake_sdk(monkeypatch, SimpleNamespace(
         CodeBuddyAgentOptions=lambda **kwargs: SimpleNamespace(**kwargs), CodeBuddySDKClient=Client,
         AssistantMessage=Assistant, ResultMessage=Result, TextBlock=type("Text", (), {}),
         ToolUseBlock=ToolUse, ToolResultBlock=ToolResult, PermissionResultAllow=SimpleNamespace,

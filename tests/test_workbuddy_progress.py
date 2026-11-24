@@ -3,6 +3,7 @@ import asyncio
 import json
 import sys
 from types import SimpleNamespace
+from tests.workbuddy_sdk_fakes import install_fake_sdk
 
 import pytest
 
@@ -41,7 +42,7 @@ def test_native_progress_separates_tool_result_and_sdk_close(monkeypatch, scenar
         is_error, structured_output, result, session_id = False, None, '{"status":"ok"}', "private-session"
     events = []
     class Client:
-        def __init__(self, *, options):
+        def __init__(self, *, options, transport=None):
             assert options.tools is None and options.setting_sources == []
             assert options.env["CODEBUDDY_INTERNET_ENVIRONMENT"] == "internal"
         async def __aenter__(self):
@@ -58,15 +59,21 @@ def test_native_progress_separates_tool_result_and_sdk_close(monkeypatch, scenar
             yield SimpleNamespace(content=[ToolResult()])
             if scenario != "missing_terminal":
                 yield Result()
-    monkeypatch.setitem(sys.modules, "codebuddy_agent_sdk", SimpleNamespace(
+    install_fake_sdk(monkeypatch, SimpleNamespace(
         CodeBuddyAgentOptions=lambda **kwargs: SimpleNamespace(**kwargs), CodeBuddySDKClient=Client,
         AssistantMessage=Assistant, ResultMessage=Result, TextBlock=type("Text", (), {}),
         ToolUseBlock=ToolUse, ToolResultBlock=ToolResult,
         PermissionResultAllow=SimpleNamespace, PermissionResultDeny=SimpleNamespace))
     def send(kind, **kwargs):
         if kind == "error":
-            assert scenario == "missing_terminal"
-            assert kwargs["code"] == "workbuddy_result_missing"
+            if scenario == "closing_timeout":
+                assert kwargs["code"] == "workbuddy_execution_failed"
+                assert kwargs["diagnostic"]["failure_stage"] == "sdk_closing"
+                assert kwargs["diagnostic"]["error_class"] == "TimeoutError"
+                assert "private-error-text" not in json.dumps(kwargs)
+            else:
+                assert scenario == "missing_terminal"
+                assert kwargs["code"] == "workbuddy_result_missing"
             events.append(("workbuddy_native_failure", kwargs["diagnostic"]))
         else:
             assert kind == "event"

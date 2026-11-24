@@ -11,6 +11,7 @@ NATIVE_FAILURE_CODES = frozenset({
     "workbuddy_result_missing", "workbuddy_structured_output_missing", "workbuddy_structured_output_invalid",
     "workbuddy_schema_check_response_invalid", "workbuddy_tool_response_invalid",
     "workbuddy_terminal_correction_stalled", "workbuddy_terminal_protocol_invalid",
+    "workbuddy_cli_command_too_long", "workbuddy_cli_transport_unsupported",
 })
 
 # Host-side failures are not SDK/upstream errors. Keep their vocabulary and
@@ -84,7 +85,22 @@ def safe_native_failure(value):
     result.update(project_upstream_diagnostic(raw))
     source = raw.get("failure_source")
     result["failure_source"] = source if isinstance(source, str) and source in {
-        "error_message", "error_result", "message_stream_end", "sdk_exception", "formatter_hook", "owned_cli_trace", "owned_worker_stderr"} else "unknown"
+        "error_message", "error_result", "message_stream_end", "sdk_exception", "formatter_hook", "owned_cli_trace", "owned_worker_stderr", "cli_preflight"} else "unknown"
+    if isinstance(raw.get("failure_stage"), str) and raw["failure_stage"] in {"sdk_client_create", "sdk_connecting", "query_submitting",
+                                   "waiting_sdk_message", "sdk_closing"}:
+        result["failure_stage"] = raw["failure_stage"]
+    if isinstance(raw.get("error_class"), str) and raw["error_class"] in {"OSError", "FileNotFoundError", "PermissionError", "BrokenPipeError",
+                                  "ConnectionResetError", "TimeoutError", "RuntimeError", "ValueError",
+                                  "TypeError", "AttributeError", "ImportError", "ModuleNotFoundError", "unknown"}:
+        result["error_class"] = raw["error_class"]
+    for name in ("windows_error_code", "errno"):
+        value = raw.get(name)
+        if type(value) is int and 0 <= value <= 65535:
+            result[name] = value
+    for name in ("command_line_utf16_units", "command_line_limit_utf16_units"):
+        value = raw.get(name)
+        if type(value) is int and 0 <= value <= 2**53:
+            result[name] = value
     if result['failure_code'] == 'workbuddy_authentication_required' and raw.get('http_status') == 401:
         result['http_status'] = 401
     if result['failure_code'] == 'workbuddy_authentication_required' and raw.get('authentication_reason') == 'login_required':

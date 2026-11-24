@@ -3,6 +3,7 @@ import asyncio
 import json
 import sys
 from types import SimpleNamespace
+from tests.workbuddy_sdk_fakes import install_fake_sdk
 
 import pytest
 
@@ -31,7 +32,7 @@ def sdk_fixture(monkeypatch, responses, *, delayed=False):
         def __init__(self, **kwargs):
             self.__dict__.update(kwargs)
     class Client:
-        def __init__(self, *, options):
+        def __init__(self, *, options, transport=None):
             self.options, self.prompt, self.closed, self.interrupted = options, "", False, False
             captured.append(self)
         async def __aenter__(self):
@@ -49,7 +50,7 @@ def sdk_fixture(monkeypatch, responses, *, delayed=False):
             yield message
         async def interrupt(self):
             self.interrupted = True
-    monkeypatch.setitem(sys.modules, "codebuddy_agent_sdk", SimpleNamespace(
+    install_fake_sdk(monkeypatch, SimpleNamespace(
         CodeBuddyAgentOptions=Options, CodeBuddySDKClient=Client, TextBlock=TextBlock,
         AssistantMessage=AssistantMessage, ResultMessage=ResultMessage, PermissionResultDeny=Denied,
         PermissionResultAllow=Denied, ToolUseBlock=type("ToolUse", (), {}), ToolResultBlock=type("ToolResult", (), {})))

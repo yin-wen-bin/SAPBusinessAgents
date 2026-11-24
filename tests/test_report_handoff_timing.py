@@ -7,6 +7,7 @@ import queue
 import sys
 import time
 from types import SimpleNamespace
+from tests.workbuddy_sdk_fakes import install_fake_sdk
 
 import pytest
 
@@ -110,7 +111,7 @@ def test_real_worker_mcp_report_to_native_terminal_without_second_report(tmp_pat
         def wrapped(handler): return SimpleNamespace(name=name,handler=handler)
         return wrapped
     class Client:
-        def __init__(self,*,options): self.options=options; options_seen.append(options)
+        def __init__(self,*,options,transport=None): self.options=options; options_seen.append(options)
         async def __aenter__(self): return self
         async def __aexit__(self,*_): pass
         async def query(self,_): pass
@@ -130,7 +131,7 @@ def test_real_worker_mcp_report_to_native_terminal_without_second_report(tmp_pat
                 assert await guard({'tool_name':'StructuredOutput','tool_input':value},'synthetic-native',{}) == {}
                 yield Assistant([Use(value)])
             yield Result(value)
-    monkeypatch.setitem(sys.modules,'codebuddy_agent_sdk', SimpleNamespace(
+    install_fake_sdk(monkeypatch, SimpleNamespace(
         CodeBuddyAgentOptions=lambda **kw:SimpleNamespace(**kw), CodeBuddySDKClient=Client,
         AssistantMessage=Assistant, ResultMessage=Result, TextBlock=type('Text',(),{}),
         ToolUseBlock=Use, ToolResultBlock=type('ToolResult',(),{}), PermissionResultAllow=SimpleNamespace,

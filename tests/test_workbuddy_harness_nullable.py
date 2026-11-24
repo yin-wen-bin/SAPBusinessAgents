@@ -5,6 +5,7 @@ import json
 import sys
 import time
 from types import SimpleNamespace
+from tests.workbuddy_sdk_fakes import install_fake_sdk
 
 import pytest
 
@@ -91,14 +92,14 @@ def test_full_nullable_envelope_crosses_pinned_worker_codec_but_needs_real_termi
         is_error, session_id, result = False, "fixture-session", json.dumps(raw)
         structured_output = raw if terminal else None
     class Client:
-        def __init__(self, *, options): observed.append(options)
+        def __init__(self, *, options, transport=None): observed.append(options)
         async def __aenter__(self): return self
         async def __aexit__(self, *_): pass
         async def query(self, _): pass
         async def receive_messages(self):
             yield Assistant()
             yield Result()
-    monkeypatch.setitem(sys.modules, "codebuddy_agent_sdk", SimpleNamespace(
+    install_fake_sdk(monkeypatch, SimpleNamespace(
         CodeBuddyAgentOptions=lambda **kwargs: SimpleNamespace(**kwargs), CodeBuddySDKClient=Client,
         AssistantMessage=Assistant, ResultMessage=Result, TextBlock=type("Text", (), {}),
         ToolUseBlock=ToolUse, ToolResultBlock=type("ToolResult", (), {}),
