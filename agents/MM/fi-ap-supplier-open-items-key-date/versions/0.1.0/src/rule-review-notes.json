@@ -1,0 +1,26 @@
+[
+  {
+    "zh": "修订范围：用户已明确本次发票认定规则为“用户指定的凭证类型算作发票”。仅据本轮SAP返回类型匹配执行该任务分析定义，移除额外逐项审核定义证明依赖及对应固定缺口；不批准企业规则或改写历史验收。",
+    "en": "Revision scope: the user explicitly defines invoices for this task as the specified document type. Apply that analysis definition using actual returned SAP types and remove the additional item-level reviewed-definition proof dependency and its fixed gap. Approve no enterprise policy and rewrite no historical acceptance."
+  },
+  {
+    "zh": "保留现有必填供应商与对象凭证类型、公司可选筛选、默认运行当天、同范围两次GET和稳定四字段键；不增加当前清账、账簿或年度限制。",
+    "en": "Keep required supplier/type, optional company filtering, omitted-cutoff server default, two same-scope GETs and four-part keys without current-clearing, ledger or year restrictions."
+  },
+  {
+    "zh": "采购发票校验来源仍独立需要SAP返回RMRP及非空原始来源凭证，已过账属性、历史未清状态和读取完整性仍按证据核实。类型匹配不替代这些事实，字段可用性和返回值仍须当前Provider试运行核实。",
+    "en": "Procurement origin still independently requires returned RMRP and a nonblank original reference document. Posting eligibility, historical open state and read completeness remain evidence-based. A type match replaces none of these facts; a current Provider trial must verify field availability and returned values."
+  },
+  {
+    "zh": "规范依据保留候选及排除/待核实判断，清单严格取已证明未清采购发票子集；技术成功数不参加业务验收。来源类别只供比较和发票已过账追溯，无独立类别核查。",
+    "en": "Keep candidates and excluded/unknown decisions in canonical reconciliation; derive the invoice list as its exact proved subset. Technical successes are not acceptance metrics. Source categories support comparison/posting traceability only."
+  },
+  {
+    "zh": "保留截断、缺引用、漏关联、缺键、范围异常、冲突、冲销及清账重置缺口；未知完整数量为null。有有效输入和完整可追溯同范围空读取，或全部候选已排除时，可得0，不再依赖额外发票定义审核证明。",
+    "en": "Retain gaps for truncation, references/linkage, keys, scope, conflicts, reversals and resets; unknown complete counts remain null. Valid inputs and complete traceable same-scope empty reads or an all-excluded population may yield zero without extra reviewed-definition proof."
+  },
+  {
+    "zh": "逐项分列原始带符号金额及对应币种，不作净额、合计或小计。身份、版本、来源历史、验证证书及历史保留夹具不变；本候选须当前修订试运行及验收评审。",
+    "en": "List original signed amounts with their paired currencies per item, without nets, totals or subtotals. Preserve identity, version, provenance, validation and the historical baseline. The current revision requires trial and acceptance review."
+  }
+]

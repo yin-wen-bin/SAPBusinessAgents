@@ -1,0 +1,2765 @@
+{
+  "schemaVersion": 2,
+  "slug": "fi-ap-supplier-open-items-key-date",
+  "module": "MM",
+  "title": {
+    "zh": "供应商截止日采购未清发票查询",
+    "en": "Supplier Procurement Open Invoices as of Key Date"
+  },
+  "summary": {
+    "en": "Read-only procurement open-invoice query by supplier, one or more object document types, optional company and cutoff. Object document types default to [\"RE\"] only when omitted; an explicit array determines the query scope. A returned type belonging to the selected array qualifies as an invoice under this task definition. Procurement origin, posting eligibility and historical open state still require current evidence. An omitted cutoff defaults to the server run date.",
+    "zh": "按供应商、一个或多个对象凭证类型、选填公司代码及过账截止日期，只读查询采购发票校验生成且截止日未清的发票。对象凭证类型默认RE，省略参数时使用[\"RE\"]；显式提供的类型列表决定查询范围。SAP返回类型属于所选列表即按本次口径认定为发票；采购来源、已过账属性和历史未清状态仍须本轮证据支持。省略截止日期时取服务端运行当天。"
+  },
+  "status": "Runtime trial review passed",
+  "version": "0.1.0",
+  "owner": "财务会计 / 应付账款 / Financial Accounting / Accounts Payable",
+  "tags": [
+    "Generated draft",
+    "Read-only"
+  ],
+  "sapModules": [
+    "FI-AP"
+  ],
+  "transactions": [],
+  "tables": [],
+  "systems": [
+    "SAP S/4HANA"
+  ],
+  "inputs": {
+    "zh": [
+      "供应商",
+      "对象凭证类型",
+      "公司代码",
+      "过账截止日期"
+    ],
+    "en": [
+      "Supplier",
+      "Object Document Type",
+      "Company Code",
+      "Posting Cutoff Date"
+    ]
+  },
+  "outputs": {
+    "zh": [
+      "采购未清发票查询核对依据（含排除及待核实项）",
+      "范围异常、键缺失、冲突或补充未关联的原始证据",
+      "同范围候选证据项目数",
+      "业务核查结论",
+      "查询源完整",
+      "业务证据完整",
+      "业务核查完整",
+      "业务证据缺口",
+      "本轮来源证据引用",
+      "执行状态",
+      "成功读取步骤数（仅诊断）",
+      "采购未清发票查询报告",
+      "发票口径判断完整",
+      "截止日采购未清发票项目数",
+      "截止日采购未清发票（按本次口径）"
+    ],
+    "en": [
+      "Procurement open-invoice reconciliation (including excluded and uncertain candidates)",
+      "Original evidence with scope exceptions, missing keys, conflicts or unlinked supplements",
+      "Candidate evidence items in scope",
+      "Business review conclusion",
+      "Source complete",
+      "Evidence complete",
+      "Business review complete",
+      "Business evidence gap codes",
+      "Current-run source evidence references",
+      "Execution status",
+      "Successful read steps (diagnostic only)",
+      "Procurement open-invoice query report",
+      "Task invoice assessment complete",
+      "Procurement open-invoice items at cutoff",
+      "Procurement open invoices at cutoff (task definition)"
+    ]
+  },
+  "guardrails": {
+    "zh": [
+      "严格只读；发布前必须由业务与SAP负责人复核。"
+    ],
+    "en": [
+      "Strictly read-only; requires business and SAP review before publication."
+    ]
+  },
+  "workflow": [
+    {
+      "id": "read-original-scope",
+      "title": {
+        "zh": "读取采购发票查询候选",
+        "en": "Read procurement-invoice query candidates"
+      },
+      "description": {
+        "zh": "按供应商、必填对象凭证类型、选填公司及过账截止日期读取候选账户项目，按用户所选类型认定发票，并核查采购来源和历史未清状态。",
+        "en": "Read candidate account items by supplier, required object document type, optional company and posting cutoff; apply the selected-type invoice definition and verify procurement origin and historical open state."
+      },
+      "operations": {
+        "zh": [
+          "通过sap_read_execute_plan读取API_OPLACCTGDOCITEMCUBE_SRV的A_OperationalAcctgDocItemCube，保持OData 2.0 GET。按Supplier、FinancialAccountType=K、所填AccountingDocumentType及PostingDate<=截止日期筛选；公司代码非空时精确匹配，留空移除整个公司筛选。 同时按ReferenceDocumentType=RMRP限定采购发票校验来源，并读取OriginalReferenceDocument及ReferenceDocumentLogicalSystem供逐项追溯。",
+          "日期省略时仅由平台补入运行当天；不新增账簿、年度或当前清账状态筛选。保留完整项目键、来源维度、清账/冲销信息及两组金额币种，用于同范围证据核对；不据类型、名称或金额符号推定采购来源。",
+          "空源、失败、分页未尽、限量或截断均交本地规则独立判断。用户已指定类型时，无需额外发票定义审核证明；只有两个来源完整可追溯、范围和关联一致且无未决项目，才能得出零未清发票结论。"
+        ],
+        "en": [
+          "Use sap_read_execute_plan for OData 2.0 GET on API_OPLACCTGDOCITEMCUBE_SRV / A_OperationalAcctgDocItemCube. Filter Supplier, FinancialAccountType K, the entered AccountingDocumentType and PostingDate through the inclusive cutoff. Match a nonblank company exactly; otherwise omit the whole company filter. Also filter ReferenceDocumentType RMRP for invoice-verification origin and retain OriginalReferenceDocument/ReferenceDocumentLogicalSystem for traceability.",
+          "Only the platform defaults an omitted cutoff to its run date. Add no ledger, year or current-clearing restriction. Retain full item keys, source dimensions, clearing/reversal facts and both amount/currency pairs for reconciliation. Neither type, name nor amount sign proves procurement origin.",
+          "Pass empty reads, failures, remaining pages, limits and truncation to the local rule. The selected document type defines invoices without extra reviewed-definition proof. A zero open-invoice conclusion still requires both complete traceable reads, matching scope/linkage and no unresolved items."
+        ]
+      },
+      "executionStepIds": [
+        "sap_query_1"
+      ],
+      "tools": [
+        {
+          "name": "sap_read_execute_plan",
+          "kind": "SAP Read Provider",
+          "purpose": {
+            "zh": "执行原始范围只读GET计划。",
+            "en": "Execute the original-scope read-only GET plan."
+          }
+        }
+      ]
+    },
+    {
+      "id": "read-invoice-supplement",
+      "title": {
+        "zh": "复核同范围发票候选",
+        "en": "Reconcile invoice candidates in the same scope"
+      },
+      "description": {
+        "zh": "第二次GET使用相同范围，核对原始项目集合和业务事实，不增加发票数量。",
+        "en": "The second GET uses the identical scope to reconcile original keys and facts without adding invoice counts."
+      },
+      "operations": {
+        "zh": [
+          "通过同一服务和实体执行相同Supplier、账户类型K、对象凭证类型、过账截止日期和选填公司筛选；不附加固定凭证类型集合。 原始来源类型RMRP筛选及来源字段与第一次读取完全一致。",
+          "按公司代码、会计年度、会计凭证和凭证项目完整组合键关联。补充未关联、事实冲突或集合不一致保留原行与缺口；重复行不叠加数量。相同查询再次成功不能单独证明采购来源。"
+        ],
+        "en": [
+          "Use the same service/entity and identical supplier, account type K, object document type, posting cutoff and optional company filters, without a fixed document-type set. Retain the identical RMRP origin filter and reference fields from the first read.",
+          "Link by the full company/year/accounting-document/item key. Preserve original rows and gaps for unlinked supplements, conflicting facts or different populations. Do not add duplicates to counts. A repeated successful read is not independent procurement-origin proof."
+        ]
+      },
+      "executionStepIds": [
+        "sap_query_2"
+      ],
+      "tools": [
+        {
+          "name": "sap_read_execute_plan",
+          "kind": "SAP Read Provider",
+          "purpose": {
+            "zh": "执行同一对象类型范围的补充只读GET计划。",
+            "en": "Execute the supplemental read-only GET plan for the same object-type scope."
+          }
+        }
+      ]
+    },
+    {
+      "id": "review-and-report",
+      "title": {
+        "zh": "确认未清采购发票并生成报告",
+        "en": "Determine procurement open invoices and report"
+      },
+      "description": {
+        "zh": "仅处理传入的结构化证据，生成未清采购发票清单、数量及同范围核对依据。",
+        "en": "Process supplied structured evidence only to produce the procurement open-invoice list, count and same-scope reconciliation detail."
+      },
+      "operations": {
+        "zh": [
+          "逐项核对供应商、所选对象类型、账户类型K、截止日期及选填公司。类型异常及缺键原行单列留证；同键冲突保留全部版本并暂停该项目结论，输入不补写SAP键或事实。",
+          "按本次任务选定的发票口径，以SAP实际返回的AccountingDocumentType与用户指定的对象凭证类型精确匹配认定发票，不再消费额外逐项发票定义审核证明或要求该证明。类型缺失、不匹配或同键冲突保留原行及缺口，不用输入补写SAP事实。此任务分析定义不等于已审核企业规则。采购发票校验来源仍独立核对本轮SAP返回的ReferenceDocumentType=RMRP及非空OriginalReferenceDocument；类型匹配不证明来源，字段可用性仍由Provider实时核实。",
+          "按过账日期、清账日期与完整清账凭证/年度重建截止日状态；截止日当天清账属已清，晚于截止日清账仍可属当日未清。冲销、重置、矛盾、缺字段或已过账证据不足时保持未知，不用当前IsCleared代替历史。",
+          "规范明细保留候选项目及纳入、排除或待核实判断，作为查询核对依据。未清采购发票清单仅取按所选类型认定为发票，且采购来源、已过账属性及截止日未清均有证据的规范项目；已清、非未清管理和待核实项不混入清单。补充不扩增结果。",
+          "按同一规范集合生成报告和两个标量指标：候选证据项目数、按本次口径的未清采购发票项目数。来源不完整、范围或关联未核实、类型判断或必要状态未知时，完整未清数量为null；有效输入下完整且无符合项目时为0，包括完整空读取或全部候选已清的情况。缺证下的空清单不能解释为无发票。",
+          "两组金额分别保留SAP原始符号和对应币种，仅列示逐项金额，不作净额、分组小计或跨币种合计。来源类别只供追溯和已过账属性核对，不开展独立特别总账、备注项目或余额结转核查。技术状态和读取次数不参与业务验收。"
+        ],
+        "en": [
+          "Verify supplier, selected type, account type K, cutoff and optional company per row. Preserve type exceptions and keyless rows separately; retain every conflicting version and withhold conclusions without filling SAP keys or facts from input.",
+          "Under the invoice definition selected for this task, recognize invoices by exactly matching the actual returned AccountingDocumentType to the entered object document type, without consuming or requiring additional item-level reviewed-definition proof. Retain rows and gaps for missing/mismatched types or same-key conflicts; never fill SAP facts from input. This analysis definition is not an approved enterprise policy. Separately establish invoice-verification origin from returned ReferenceDocumentType RMRP and nonblank OriginalReferenceDocument; matching types do not prove origin, and Provider live metadata still verifies field availability.",
+          "Reconstruct key-date state from posting date, clearing date and full clearing document/year tuples. Same-day clearing is closed; clearing after cutoff can still be open then. Keep reversals, resets, conflicts, missing fields and insufficient posting proof unknown; current IsCleared does not replace history.",
+          "Canonical detail retains candidate inclusion, exclusion and uncertainty as reconciliation evidence. Derive the procurement open-invoice list only from selected-type invoices with proven procurement origin, posting eligibility and open-at-cutoff state. Withhold cleared, non-open-managed and uncertain items; supplements never add result rows.",
+          "Build the report and two scalar metrics from the same canonical population: candidate evidence count and procurement open-invoice item count under this task definition. The complete count is null with incomplete sources, unresolved scope/linkage, type assessment or required state. Valid inputs and a complete assessed population with no qualifying items give zero, including complete empty reads or all-cleared candidates. An empty list with missing evidence does not establish absence.",
+          "Retain SAP signs and corresponding currencies for both per-item amount bases, without nets, subtotals or cross-currency totals. Source categories support traceability/posting eligibility only, with no independent special G/L, noted-item or carryforward review. Exclude technical status and read counts from business acceptance."
+        ]
+      },
+      "executionStepIds": [
+        "review_supplier_items"
+      ],
+      "tools": [
+        {
+          "name": "managed_agent_rule",
+          "kind": "Local deterministic rule",
+          "purpose": {
+            "zh": "只处理传入证据并生成可追溯业务输出；不访问SAP。",
+            "en": "Process supplied evidence into traceable business output without SAP access."
+          }
+        }
+      ]
+    }
+  ],
+  "execution": {
+    "mode": "deterministic",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "supplier": {
+          "type": "string",
+          "minLength": 1,
+          "title": {
+            "zh": "供应商",
+            "en": "Supplier"
+          },
+          "description": {
+            "zh": "必填。输入要核查的SAP供应商编号，保留前导零；两次只读查询使用同一供应商。",
+            "en": "Required. Enter the SAP supplier ID to review, preserving leading zeros. Both read-only queries use the same supplier."
+          }
+        },
+        "object_document_type": {
+          "default": [
+            "RE"
+          ],
+          "description": {
+            "en": "Enter one or more financial document types as a string array, for example [\"RE\",\"Y1\"]. The default is [\"RE\"]. Each code must be nonempty and contain no whitespace; the array must be nonempty and contain no duplicates. The server supplies the default only when the parameter is omitted, preserving explicit invalid values for validation. Both reads use the same array. An actual returned AccountingDocumentType belonging to the selected array qualifies as an invoice under this task definition. Results cover only the selected types; procurement origin, posting eligibility and historical open state still require current SAP evidence.",
+            "zh": "可输入一个或多个财务凭证类型，默认值为RE。以字符串列表传入，例如[\"RE\",\"Y1\"]；每个代码必须非空且不含空白，列表不得为空或重复。省略参数时由服务端补入[\"RE\"]；显式无效值不使用默认值替换。两次查询使用同一列表，SAP实际返回的AccountingDocumentType属于所选列表即按本次口径认定为发票。仅覆盖所选类型；采购来源、已过账属性及历史未清状态仍须本轮SAP证据支持。"
+          },
+          "items": {
+            "minLength": 1,
+            "pattern": "^\\S+(?![\\s\\S])",
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": {
+            "en": "Object Document Type",
+            "zh": "对象凭证类型"
+          },
+          "type": "array",
+          "uniqueItems": true,
+          "x-sapba-server-default": true
+        },
+        "company_code": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "title": {
+            "zh": "公司代码",
+            "en": "Company Code"
+          },
+          "description": {
+            "zh": "选填。填写后，两次查询均限定该SAP公司代码，并逐项核对返回范围；未提供、null、空字符串或仅空白时保留该供应商的跨公司范围，不设置默认公司代码。",
+            "en": "Optional. When supplied, restrict both queries to this SAP company code and verify the returned scope per item. Omitted, null, empty or whitespace-only values retain the supplier scope across company codes. No company code is defaulted."
+          }
+        },
+        "posting_date_to": {
+          "type": "string",
+          "minLength": 1,
+          "title": {
+            "zh": "过账截止日期",
+            "en": "Posting Cutoff Date"
+          },
+          "description": {
+            "zh": "按PostingDate不晚于此日（含当天）读取项目，并重建截止日未清状态。格式为YYYY-MM-DD；未提供时由服务端填入运行当天，可改为历史日期。显式无效值不会被默认值替换。",
+            "en": "Read items with PostingDate on or before this date, inclusive, and reconstruct their key-date open state. Use YYYY-MM-DD. When omitted, the server supplies its current date at run time; a historical date may be entered. Explicit invalid values are not replaced."
+          },
+          "format": "date",
+          "x-sapba-server-default": "business_date"
+        }
+      },
+      "required": [
+        "supplier",
+        "object_document_type",
+        "posting_date_to"
+      ],
+      "additionalProperties": false
+    },
+    "steps": [
+      {
+        "id": "sap_query_1",
+        "executor": "sap_read",
+        "operation": "execute_plan",
+        "readOnly": true,
+        "request": {
+          "plan": {
+            "schema_version": "1.0",
+            "service_name": "API_OPLACCTGDOCITEMCUBE_SRV",
+            "odata_version": "2.0",
+            "entity_set": "A_OperationalAcctgDocItemCube",
+            "http_method": "GET",
+            "filters": [
+              {
+                "field": "Supplier",
+                "operator": "eq",
+                "value": "{{input.supplier}}"
+              },
+              {
+                "field": "FinancialAccountType",
+                "operator": "eq",
+                "value": "K"
+              },
+              {
+                "field": "PostingDate",
+                "operator": "le",
+                "value": "{{input.posting_date_to}}",
+                "value_type": "datetime"
+              },
+              {
+                "field": "CompanyCode",
+                "operator": "eq",
+                "value": "{{input.company_code}}",
+                "omitIfEmpty": "{{input.company_code?}}"
+              },
+              {
+                "field": "AccountingDocumentType",
+                "operator": "in",
+                "value": "{{input.object_document_type}}"
+              },
+              {
+                "field": "ReferenceDocumentType",
+                "operator": "eq",
+                "value": "RMRP"
+              }
+            ],
+            "select_fields": [
+              "CompanyCode",
+              "FiscalYear",
+              "AccountingDocument",
+              "AccountingDocumentItem",
+              "Supplier",
+              "FinancialAccountType",
+              "PostingDate",
+              "DocumentDate",
+              "AccountingDocumentType",
+              "AccountingDocumentTypeName",
+              "AccountingDocumentCategory",
+              "DebitCreditCode",
+              "SpecialGLCode",
+              "SpecialGLTransactionType",
+              "IsOpenItemManaged",
+              "IsCleared",
+              "ClearingDate",
+              "ClearingAccountingDocument",
+              "ClearingDocFiscalYear",
+              "AmountInTransactionCurrency",
+              "TransactionCurrency",
+              "AmountInCompanyCodeCurrency",
+              "CompanyCodeCurrency",
+              "InvoiceReference",
+              "InvoiceReferenceFiscalYear",
+              "ReverseDocument",
+              "ReverseDocumentFiscalYear",
+              "IsReversal",
+              "IsReversed",
+              "ClearingIsReversed",
+              "ReferenceDocumentType",
+              "OriginalReferenceDocument",
+              "ReferenceDocumentLogicalSystem"
+            ],
+            "order_by": [
+              "CompanyCode",
+              "FiscalYear",
+              "AccountingDocument",
+              "AccountingDocumentItem"
+            ],
+            "response_summary_fields": [
+              "CompanyCode",
+              "FiscalYear",
+              "AccountingDocument",
+              "AccountingDocumentItem",
+              "Supplier",
+              "FinancialAccountType",
+              "PostingDate",
+              "DocumentDate",
+              "AccountingDocumentType",
+              "AccountingDocumentTypeName",
+              "AccountingDocumentCategory",
+              "DebitCreditCode",
+              "SpecialGLCode",
+              "SpecialGLTransactionType",
+              "IsOpenItemManaged",
+              "IsCleared",
+              "ClearingDate",
+              "ClearingAccountingDocument",
+              "ClearingDocFiscalYear",
+              "AmountInTransactionCurrency",
+              "TransactionCurrency",
+              "AmountInCompanyCodeCurrency",
+              "CompanyCodeCurrency",
+              "InvoiceReference",
+              "InvoiceReferenceFiscalYear",
+              "ReverseDocument",
+              "ReverseDocumentFiscalYear",
+              "IsReversal",
+              "IsReversed",
+              "ClearingIsReversed",
+              "ReferenceDocumentType",
+              "OriginalReferenceDocument",
+              "ReferenceDocumentLogicalSystem"
+            ],
+            "rationale": "Read candidates for the procurement open-invoice query using the entered document type, supplier, account type K, inclusive posting cutoff and optional company scope. Retain the Provider-required item grain, original keys, posting/clearing/reversal facts and paired signed amounts. Do not filter by current IsCleared, because items cleared later can be open at the historical cutoff. Reconcile both reads by full keys without adding records. The managed rule derives the open-invoice list from the user-selected document-type invoice definition and separately proven procurement origin, posting eligibility and key-date state. No independent category review, carryforward reconciliation or net calculation is performed. Procurement invoice-verification scope additionally requires ReferenceDocumentType eq RMRP, checked again on returned rows with a nonblank OriginalReferenceDocument. This documented source-origin criterion is separate from the user-selected document-type invoice definition, which requires no additional reviewed-definition proof; public documentation is not live evidence."
+          }
+        },
+        "failurePolicy": "record_gap"
+      },
+      {
+        "id": "sap_query_2",
+        "executor": "sap_read",
+        "operation": "execute_plan",
+        "readOnly": true,
+        "request": {
+          "plan": {
+            "schema_version": "1.0",
+            "service_name": "API_OPLACCTGDOCITEMCUBE_SRV",
+            "odata_version": "2.0",
+            "entity_set": "A_OperationalAcctgDocItemCube",
+            "http_method": "GET",
+            "filters": [
+              {
+                "field": "Supplier",
+                "operator": "eq",
+                "value": "{{input.supplier}}"
+              },
+              {
+                "field": "FinancialAccountType",
+                "operator": "eq",
+                "value": "K"
+              },
+              {
+                "field": "PostingDate",
+                "operator": "le",
+                "value": "{{input.posting_date_to}}",
+                "value_type": "datetime"
+              },
+              {
+                "field": "CompanyCode",
+                "operator": "eq",
+                "value": "{{input.company_code}}",
+                "omitIfEmpty": "{{input.company_code?}}"
+              },
+              {
+                "field": "AccountingDocumentType",
+                "operator": "in",
+                "value": "{{input.object_document_type}}"
+              },
+              {
+                "field": "ReferenceDocumentType",
+                "operator": "eq",
+                "value": "RMRP"
+              }
+            ],
+            "select_fields": [
+              "CompanyCode",
+              "FiscalYear",
+              "AccountingDocument",
+              "AccountingDocumentItem",
+              "Supplier",
+              "FinancialAccountType",
+              "PostingDate",
+              "DocumentDate",
+              "AccountingDocumentType",
+              "AccountingDocumentTypeName",
+              "AccountingDocumentCategory",
+              "DebitCreditCode",
+              "SpecialGLCode",
+              "SpecialGLTransactionType",
+              "IsOpenItemManaged",
+              "IsCleared",
+              "ClearingDate",
+              "ClearingAccountingDocument",
+              "ClearingDocFiscalYear",
+              "AmountInTransactionCurrency",
+              "TransactionCurrency",
+              "AmountInCompanyCodeCurrency",
+              "CompanyCodeCurrency",
+              "InvoiceReference",
+              "InvoiceReferenceFiscalYear",
+              "ReverseDocument",
+              "ReverseDocumentFiscalYear",
+              "IsReversal",
+              "IsReversed",
+              "ClearingIsReversed",
+              "ReferenceDocumentType",
+              "OriginalReferenceDocument",
+              "ReferenceDocumentLogicalSystem"
+            ],
+            "order_by": [
+              "CompanyCode",
+              "FiscalYear",
+              "AccountingDocument",
+              "AccountingDocumentItem"
+            ],
+            "response_summary_fields": [
+              "CompanyCode",
+              "FiscalYear",
+              "AccountingDocument",
+              "AccountingDocumentItem",
+              "Supplier",
+              "FinancialAccountType",
+              "PostingDate",
+              "DocumentDate",
+              "AccountingDocumentType",
+              "AccountingDocumentTypeName",
+              "AccountingDocumentCategory",
+              "DebitCreditCode",
+              "SpecialGLCode",
+              "SpecialGLTransactionType",
+              "IsOpenItemManaged",
+              "IsCleared",
+              "ClearingDate",
+              "ClearingAccountingDocument",
+              "ClearingDocFiscalYear",
+              "AmountInTransactionCurrency",
+              "TransactionCurrency",
+              "AmountInCompanyCodeCurrency",
+              "CompanyCodeCurrency",
+              "InvoiceReference",
+              "InvoiceReferenceFiscalYear",
+              "ReverseDocument",
+              "ReverseDocumentFiscalYear",
+              "IsReversal",
+              "IsReversed",
+              "ClearingIsReversed",
+              "ReferenceDocumentType",
+              "OriginalReferenceDocument",
+              "ReferenceDocumentLogicalSystem"
+            ],
+            "rationale": "Read candidates for the procurement open-invoice query using the entered document type, supplier, account type K, inclusive posting cutoff and optional company scope. Retain the Provider-required item grain, original keys, posting/clearing/reversal facts and paired signed amounts. Do not filter by current IsCleared, because items cleared later can be open at the historical cutoff. Reconcile both reads by full keys without adding records. The managed rule derives the open-invoice list from the user-selected document-type invoice definition and separately proven procurement origin, posting eligibility and key-date state. No independent category review, carryforward reconciliation or net calculation is performed. Procurement invoice-verification scope additionally requires ReferenceDocumentType eq RMRP, checked again on returned rows with a nonblank OriginalReferenceDocument. This documented source-origin criterion is separate from the user-selected document-type invoice definition, which requires no additional reviewed-definition proof; public documentation is not live evidence."
+          }
+        },
+        "failurePolicy": "record_gap"
+      },
+      {
+        "id": "review_supplier_items",
+        "executor": "rule",
+        "operation": "managed_agent_rule",
+        "inputMapping": {
+          "run_input": "{{input}}",
+          "sap_query_1": "{{steps.sap_query_1.output}}",
+          "sap_query_2": "{{steps.sap_query_2.output}}"
+        }
+      }
+    ],
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "records": {
+          "type": "array",
+          "title": {
+            "zh": "采购未清发票查询核对依据（含排除及待核实项）",
+            "en": "Procurement open-invoice reconciliation (including excluded and uncertain candidates)"
+          },
+          "items": {
+            "type": "object",
+            "title": {
+              "zh": "发票查询候选证据项目",
+              "en": "Invoice-query candidate evidence item"
+            },
+            "properties": {
+              "company_code": {
+                "type": "string",
+                "title": {
+                  "zh": "公司代码",
+                  "en": "Company code"
+                },
+                "minLength": 1
+              },
+              "fiscal_year": {
+                "type": "string",
+                "title": {
+                  "zh": "会计年度",
+                  "en": "Fiscal year"
+                },
+                "minLength": 1
+              },
+              "accounting_document": {
+                "type": "string",
+                "title": {
+                  "zh": "会计凭证",
+                  "en": "Accounting document"
+                },
+                "minLength": 1
+              },
+              "accounting_document_item": {
+                "type": "string",
+                "title": {
+                  "zh": "凭证项目",
+                  "en": "Accounting document item"
+                },
+                "minLength": 1
+              },
+              "supplier": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "供应商",
+                  "en": "Supplier"
+                }
+              },
+              "posting_date": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "过账日期",
+                  "en": "Posting date"
+                },
+                "format": "date"
+              },
+              "document_date": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "凭证日期",
+                  "en": "Document date"
+                },
+                "format": "date"
+              },
+              "document_type": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "凭证类型",
+                  "en": "Document type"
+                }
+              },
+              "document_type_name": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "凭证类型名称",
+                  "en": "Document type name"
+                }
+              },
+              "debit_credit_code": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "借贷标识",
+                  "en": "Debit/credit indicator"
+                }
+              },
+              "clearing_date": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "清账日期",
+                  "en": "Clearing date"
+                },
+                "format": "date"
+              },
+              "clearing_accounting_document": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "清账凭证",
+                  "en": "Clearing document"
+                }
+              },
+              "clearing_fiscal_year": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "清账凭证会计年度",
+                  "en": "Clearing fiscal year"
+                }
+              },
+              "transaction_amount": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "带符号交易币金额",
+                  "en": "Signed transaction amount"
+                },
+                "pattern": "^-?\\d{1,40}(?:\\.\\d{1,18})?$"
+              },
+              "transaction_currency": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "交易币种",
+                  "en": "Transaction currency"
+                }
+              },
+              "company_code_amount": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "带符号公司代码币金额",
+                  "en": "Signed company-code amount"
+                },
+                "pattern": "^-?\\d{1,40}(?:\\.\\d{1,18})?$"
+              },
+              "company_code_currency": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "公司代码币种",
+                  "en": "Company-code currency"
+                }
+              },
+              "is_open_item_managed": {
+                "type": [
+                  "boolean",
+                  "null"
+                ],
+                "title": {
+                  "zh": "未清项目管理标识",
+                  "en": "Open-item management indicator"
+                }
+              },
+              "record_kind": {
+                "type": "string",
+                "title": {
+                  "zh": "来源项目类别（仅追溯）",
+                  "en": "Source item category (trace only)"
+                },
+                "enum": [
+                  "posted_normal",
+                  "posted_special",
+                  "noted_item",
+                  "balance_carryforward",
+                  "unknown"
+                ],
+                "x-sapba-display": {
+                  "format": "enum",
+                  "labels": {
+                    "posted_normal": {
+                      "zh": "普通已过账项目",
+                      "en": "Posted normal item"
+                    },
+                    "posted_special": {
+                      "zh": "已过账特别总账项目",
+                      "en": "Posted special G/L item"
+                    },
+                    "noted_item": {
+                      "zh": "备注项目",
+                      "en": "Noted item"
+                    },
+                    "balance_carryforward": {
+                      "zh": "余额结转项目",
+                      "en": "Balance carryforward"
+                    },
+                    "unknown": {
+                      "zh": "分类未知",
+                      "en": "Unknown classification"
+                    }
+                  },
+                  "visible": false
+                },
+                "description": {
+                  "zh": "保留Provider来源类别用于源证据比较及发票已过账属性核对，不另行开展类别统计或专项核查。缺少有效本轮语义时不推断分类。",
+                  "en": "Retain Provider source categories for evidence comparison and invoice posting eligibility, without separate category metrics or assessments. Do not infer a category without valid current-run semantics."
+                }
+              },
+              "historical_status": {
+                "type": "string",
+                "title": {
+                  "zh": "截止日状态",
+                  "en": "Key-date state"
+                },
+                "enum": [
+                  "open_at_cutoff",
+                  "cleared_at_cutoff",
+                  "not_applicable",
+                  "unknown"
+                ],
+                "x-sapba-display": {
+                  "format": "enum",
+                  "labels": {
+                    "open_at_cutoff": {
+                      "zh": "截止日未清",
+                      "en": "Open at cutoff"
+                    },
+                    "cleared_at_cutoff": {
+                      "zh": "截止日已清",
+                      "en": "Cleared at cutoff"
+                    },
+                    "not_applicable": {
+                      "zh": "不适用",
+                      "en": "Not applicable"
+                    },
+                    "unknown": {
+                      "zh": "历史状态未知",
+                      "en": "Unknown historical state"
+                    }
+                  }
+                }
+              },
+              "scope_assessment": {
+                "type": "string",
+                "title": {
+                  "zh": "项目范围判断",
+                  "en": "Item scope assessment"
+                },
+                "enum": [
+                  "in_scope",
+                  "unknown"
+                ],
+                "x-sapba-display": {
+                  "format": "enum",
+                  "labels": {
+                    "in_scope": {
+                      "zh": "范围匹配",
+                      "en": "Scope matches"
+                    },
+                    "unknown": {
+                      "zh": "范围待核实",
+                      "en": "Scope unproven"
+                    }
+                  }
+                }
+              },
+              "has_conflict": {
+                "type": "boolean",
+                "title": {
+                  "zh": "同键证据冲突",
+                  "en": "Conflicting evidence for the key"
+                }
+              },
+              "evidence_refs": {
+                "type": "array",
+                "title": {
+                  "zh": "源证据引用",
+                  "en": "Source evidence references"
+                },
+                "items": {
+                  "type": "string"
+                }
+              },
+              "evidence_gap_codes": {
+                "type": "array",
+                "title": {
+                  "zh": "项目证据缺口",
+                  "en": "Item evidence gap codes"
+                },
+                "items": {
+                  "type": "string"
+                }
+              },
+              "source_records": {
+                "type": "array",
+                "title": {
+                  "zh": "保留的原始项目版本",
+                  "en": "Retained original item variants"
+                },
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              },
+              "invoice_scope_status": {
+                "type": "string",
+                "enum": [
+                  "invoice",
+                  "not_invoice",
+                  "unknown"
+                ],
+                "title": {
+                  "zh": "发票认定（按所选类型）",
+                  "en": "Invoice assessment (selected type)"
+                },
+                "x-sapba-display": {
+                  "format": "enum",
+                  "labels": {
+                    "invoice": {
+                      "zh": "按所选类型认定为发票",
+                      "en": "Invoice under the selected type"
+                    },
+                    "not_invoice": {
+                      "zh": "不符合所选类型口径",
+                      "en": "Outside the selected type definition"
+                    },
+                    "unknown": {
+                      "zh": "类型缺失或冲突，认定未知",
+                      "en": "Missing/conflicting type; assessment unknown"
+                    }
+                  }
+                },
+                "description": {
+                  "zh": "按本次任务选定定义，SAP返回凭证类型与用户所填类型一致为invoice；明确不同为not_invoice，缺失或同键冲突为unknown。类型异常原行另列未决证据，不进入规范表。该判断不证明采购来源、已过账属性或历史未清状态。",
+                  "en": "Under the definition selected for this task, a matching returned SAP type is invoice, a known different type is not_invoice, and missing/conflicting types are unknown. Type-exception rows are retained separately outside canonical records. This assessment establishes no procurement origin, posting eligibility or historical open state."
+                }
+              },
+              "invoice_definition_evidence_refs": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "title": {
+                  "zh": "发票类型判断的来源依据",
+                  "en": "Source evidence for invoice type assessment"
+                },
+                "description": {
+                  "zh": "仅引用本轮原始读取中实际返回凭证类型的来源证据，不生成审核证明，也不使用用户输入充当证据。",
+                  "en": "References only the original current-read evidence for returned document types; creates no review receipt and uses no input as evidence."
+                }
+              },
+              "invoice_query_status": {
+                "type": "string",
+                "title": {
+                  "zh": "未清发票查询判断",
+                  "en": "Open-invoice query decision"
+                },
+                "enum": [
+                  "included",
+                  "excluded",
+                  "unknown"
+                ],
+                "x-sapba-display": {
+                  "format": "enum",
+                  "labels": {
+                    "included": {
+                      "zh": "纳入未清采购发票清单",
+                      "en": "Included in procurement open invoices"
+                    },
+                    "excluded": {
+                      "zh": "已证实不符合未清查询条件",
+                      "en": "Proved not to meet the open-invoice criteria"
+                    },
+                    "unknown": {
+                      "zh": "证据不足，暂不纳入",
+                      "en": "Unproved; withheld from the invoice list"
+                    }
+                  }
+                }
+              },
+              "reference_document_type": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "原始来源凭证类型",
+                  "en": "Reference document type"
+                }
+              },
+              "original_reference_document": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "原始来源凭证",
+                  "en": "Original reference document"
+                }
+              },
+              "reference_logical_system": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "来源逻辑系统",
+                  "en": "Reference logical system"
+                }
+              },
+              "procurement_origin_status": {
+                "type": "string",
+                "enum": [
+                  "invoice_verification",
+                  "unknown"
+                ],
+                "title": {
+                  "zh": "采购发票校验来源",
+                  "en": "Procurement invoice-verification origin"
+                },
+                "x-sapba-display": {
+                  "format": "enum",
+                  "labels": {
+                    "invoice_verification": {
+                      "zh": "返回RMRP来源及原始凭证",
+                      "en": "Returned RMRP origin and original document"
+                    },
+                    "unknown": {
+                      "zh": "来源未证明",
+                      "en": "Origin unproved"
+                    }
+                  }
+                }
+              }
+            },
+            "required": [
+              "company_code",
+              "fiscal_year",
+              "accounting_document",
+              "accounting_document_item",
+              "supplier",
+              "posting_date",
+              "document_date",
+              "document_type",
+              "document_type_name",
+              "debit_credit_code",
+              "clearing_date",
+              "clearing_accounting_document",
+              "clearing_fiscal_year",
+              "transaction_amount",
+              "transaction_currency",
+              "company_code_amount",
+              "company_code_currency",
+              "is_open_item_managed",
+              "record_kind",
+              "historical_status",
+              "scope_assessment",
+              "has_conflict",
+              "evidence_refs",
+              "evidence_gap_codes",
+              "source_records",
+              "invoice_scope_status",
+              "invoice_definition_evidence_refs",
+              "invoice_query_status",
+              "reference_document_type",
+              "original_reference_document",
+              "reference_logical_system",
+              "procurement_origin_status"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "unresolved_rows": {
+          "type": "array",
+          "title": {
+            "zh": "范围异常、键缺失、冲突或补充未关联的原始证据",
+            "en": "Original evidence with scope exceptions, missing keys, conflicts or unlinked supplements"
+          },
+          "items": {
+            "type": "object",
+            "title": {
+              "zh": "未决证据行",
+              "en": "Unresolved evidence row"
+            },
+            "properties": {
+              "source_step": {
+                "type": "string",
+                "title": {
+                  "zh": "来源读取步骤",
+                  "en": "Source read step"
+                }
+              },
+              "row_index": {
+                "type": "integer",
+                "title": {
+                  "zh": "来源行序号",
+                  "en": "Source row index"
+                },
+                "minimum": 0
+              },
+              "reason": {
+                "type": "string",
+                "title": {
+                  "zh": "未决原因",
+                  "en": "Unresolved reason"
+                },
+                "enum": [
+                  "business_key_missing",
+                  "business_key_conflict",
+                  "invoice_supplement_not_linked",
+                  "object_document_type_scope_unproven"
+                ],
+                "x-sapba-display": {
+                  "format": "enum",
+                  "labels": {
+                    "business_key_missing": {
+                      "zh": "缺少稳定键",
+                      "en": "Stable key missing"
+                    },
+                    "business_key_conflict": {
+                      "zh": "同键事实冲突",
+                      "en": "Conflicting same-key facts"
+                    },
+                    "invoice_supplement_not_linked": {
+                      "zh": "发票补充未关联原始范围",
+                      "en": "Invoice supplement not linked to the original scope"
+                    },
+                    "object_document_type_scope_unproven": {
+                      "zh": "对象凭证类型缺失或不匹配",
+                      "en": "Object document type missing or mismatched"
+                    }
+                  }
+                }
+              },
+              "source_record": {
+                "type": "object",
+                "title": {
+                  "zh": "原始证据行",
+                  "en": "Original evidence row"
+                },
+                "additionalProperties": true
+              }
+            },
+            "required": [
+              "source_step",
+              "row_index",
+              "reason",
+              "source_record"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "record_count": {
+          "type": "integer",
+          "title": {
+            "zh": "同范围候选证据项目数",
+            "en": "Candidate evidence items in scope"
+          },
+          "minimum": 0
+        },
+        "business_status": {
+          "type": "string",
+          "title": {
+            "zh": "业务核查结论",
+            "en": "Business review conclusion"
+          },
+          "enum": [
+            "no_items",
+            "needs_evidence",
+            "reviewed"
+          ],
+          "x-sapba-display": {
+            "format": "enum",
+            "labels": {
+              "no_items": {
+                "zh": "证据完整且无符合条件的未清采购发票",
+                "en": "Complete evidence with no qualifying procurement open invoices"
+              },
+              "needs_evidence": {
+                "zh": "核查未完成，仍需业务证据",
+                "en": "Review incomplete; business evidence required"
+              },
+              "reviewed": {
+                "zh": "未清采购发票已核实（非正式验收）",
+                "en": "Procurement open invoices established (not formal acceptance)"
+              }
+            }
+          }
+        },
+        "source_complete": {
+          "type": "boolean",
+          "title": {
+            "zh": "查询源完整",
+            "en": "Source complete"
+          }
+        },
+        "evidence_complete": {
+          "type": "boolean",
+          "title": {
+            "zh": "业务证据完整",
+            "en": "Evidence complete"
+          }
+        },
+        "business_complete": {
+          "type": "boolean",
+          "title": {
+            "zh": "业务核查完整",
+            "en": "Business review complete"
+          }
+        },
+        "evidence_gap_codes": {
+          "type": "array",
+          "title": {
+            "zh": "业务证据缺口",
+            "en": "Business evidence gap codes"
+          },
+          "items": {
+            "type": "string"
+          }
+        },
+        "evidence_refs": {
+          "type": "array",
+          "title": {
+            "zh": "本轮来源证据引用",
+            "en": "Current-run source evidence references"
+          },
+          "items": {
+            "type": "string"
+          }
+        },
+        "status": {
+          "type": "string",
+          "title": {
+            "zh": "执行状态",
+            "en": "Execution status"
+          },
+          "enum": [
+            "complete",
+            "inconclusive"
+          ],
+          "x-sapba-display": {
+            "format": "enum",
+            "labels": {
+              "complete": {
+                "zh": "处理完成",
+                "en": "Processing complete"
+              },
+              "inconclusive": {
+                "zh": "处理结果不确定",
+                "en": "Inconclusive processing"
+              }
+            }
+          }
+        },
+        "successful_source_count": {
+          "type": "integer",
+          "title": {
+            "zh": "成功读取步骤数（仅诊断）",
+            "en": "Successful read steps (diagnostic only)"
+          },
+          "minimum": 0,
+          "maximum": 2
+        },
+        "business_report": {
+          "type": "object",
+          "title": {
+            "zh": "采购未清发票查询报告",
+            "en": "Procurement open-invoice query report"
+          },
+          "properties": {
+            "headline": {
+              "type": "object",
+              "title": {
+                "zh": "双语文字",
+                "en": "Bilingual text"
+              },
+              "properties": {
+                "zh": {
+                  "type": "string"
+                },
+                "en": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "zh",
+                "en"
+              ],
+              "additionalProperties": false
+            },
+            "overview": {
+              "type": "object",
+              "title": {
+                "zh": "双语文字",
+                "en": "Bilingual text"
+              },
+              "properties": {
+                "zh": {
+                  "type": "string"
+                },
+                "en": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "zh",
+                "en"
+              ],
+              "additionalProperties": false
+            },
+            "records": {
+              "type": "array",
+              "title": {
+                "zh": "采购未清发票查询核对依据（含排除及待核实项）",
+                "en": "Procurement open-invoice reconciliation (including excluded and uncertain candidates)"
+              },
+              "items": {
+                "type": "object",
+                "title": {
+                  "zh": "发票查询候选证据项目",
+                  "en": "Invoice-query candidate evidence item"
+                },
+                "properties": {
+                  "company_code": {
+                    "type": "string",
+                    "title": {
+                      "zh": "公司代码",
+                      "en": "Company code"
+                    },
+                    "minLength": 1
+                  },
+                  "fiscal_year": {
+                    "type": "string",
+                    "title": {
+                      "zh": "会计年度",
+                      "en": "Fiscal year"
+                    },
+                    "minLength": 1
+                  },
+                  "accounting_document": {
+                    "type": "string",
+                    "title": {
+                      "zh": "会计凭证",
+                      "en": "Accounting document"
+                    },
+                    "minLength": 1
+                  },
+                  "accounting_document_item": {
+                    "type": "string",
+                    "title": {
+                      "zh": "凭证项目",
+                      "en": "Accounting document item"
+                    },
+                    "minLength": 1
+                  },
+                  "supplier": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "title": {
+                      "zh": "供应商",
+                      "en": "Supplier"
+                    }
+                  },
+                  "posting_date": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "title": {
+                      "zh": "过账日期",
+                      "en": "Posting date"
+                    },
+                    "format": "date"
+                  },
+                  "document_date": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "title": {
+                      "zh": "凭证日期",
+                      "en": "Document date"
+                    },
+                    "format": "date"
+                  },
+                  "document_type": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "title": {
+                      "zh": "凭证类型",
+                      "en": "Document type"
+                    }
+                  },
+                  "document_type_name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "title": {
+                      "zh": "凭证类型名称",
+                      "en": "Document type name"
+                    }
+                  },
+                  "debit_credit_code": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "title": {
+                      "zh": "借贷标识",
+                      "en": "Debit/credit indicator"
+                    }
+                  },
+                  "clearing_date": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "title": {
+                      "zh": "清账日期",
+                      "en": "Clearing date"
+                    },
+                    "format": "date"
+                  },
+                  "clearing_accounting_document": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "title": {
+                      "zh": "清账凭证",
+                      "en": "Clearing document"
+                    }
+                  },
+                  "clearing_fiscal_year": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "title": {
+                      "zh": "清账凭证会计年度",
+                      "en": "Clearing fiscal year"
+                    }
+                  },
+                  "transaction_amount": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "title": {
+                      "zh": "带符号交易币金额",
+                      "en": "Signed transaction amount"
+                    },
+                    "pattern": "^-?\\d{1,40}(?:\\.\\d{1,18})?$"
+                  },
+                  "transaction_currency": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "title": {
+                      "zh": "交易币种",
+                      "en": "Transaction currency"
+                    }
+                  },
+                  "company_code_amount": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "title": {
+                      "zh": "带符号公司代码币金额",
+                      "en": "Signed company-code amount"
+                    },
+                    "pattern": "^-?\\d{1,40}(?:\\.\\d{1,18})?$"
+                  },
+                  "company_code_currency": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "title": {
+                      "zh": "公司代码币种",
+                      "en": "Company-code currency"
+                    }
+                  },
+                  "is_open_item_managed": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
+                    "title": {
+                      "zh": "未清项目管理标识",
+                      "en": "Open-item management indicator"
+                    }
+                  },
+                  "record_kind": {
+                    "type": "string",
+                    "title": {
+                      "zh": "来源项目类别（仅追溯）",
+                      "en": "Source item category (trace only)"
+                    },
+                    "enum": [
+                      "posted_normal",
+                      "posted_special",
+                      "noted_item",
+                      "balance_carryforward",
+                      "unknown"
+                    ],
+                    "x-sapba-display": {
+                      "format": "enum",
+                      "labels": {
+                        "posted_normal": {
+                          "zh": "普通已过账项目",
+                          "en": "Posted normal item"
+                        },
+                        "posted_special": {
+                          "zh": "已过账特别总账项目",
+                          "en": "Posted special G/L item"
+                        },
+                        "noted_item": {
+                          "zh": "备注项目",
+                          "en": "Noted item"
+                        },
+                        "balance_carryforward": {
+                          "zh": "余额结转项目",
+                          "en": "Balance carryforward"
+                        },
+                        "unknown": {
+                          "zh": "分类未知",
+                          "en": "Unknown classification"
+                        }
+                      },
+                      "visible": false
+                    },
+                    "description": {
+                      "zh": "保留Provider来源类别用于源证据比较及发票已过账属性核对，不另行开展类别统计或专项核查。缺少有效本轮语义时不推断分类。",
+                      "en": "Retain Provider source categories for evidence comparison and invoice posting eligibility, without separate category metrics or assessments. Do not infer a category without valid current-run semantics."
+                    }
+                  },
+                  "historical_status": {
+                    "type": "string",
+                    "title": {
+                      "zh": "截止日状态",
+                      "en": "Key-date state"
+                    },
+                    "enum": [
+                      "open_at_cutoff",
+                      "cleared_at_cutoff",
+                      "not_applicable",
+                      "unknown"
+                    ],
+                    "x-sapba-display": {
+                      "format": "enum",
+                      "labels": {
+                        "open_at_cutoff": {
+                          "zh": "截止日未清",
+                          "en": "Open at cutoff"
+                        },
+                        "cleared_at_cutoff": {
+                          "zh": "截止日已清",
+                          "en": "Cleared at cutoff"
+                        },
+                        "not_applicable": {
+                          "zh": "不适用",
+                          "en": "Not applicable"
+                        },
+                        "unknown": {
+                          "zh": "历史状态未知",
+                          "en": "Unknown historical state"
+                        }
+                      }
+                    }
+                  },
+                  "scope_assessment": {
+                    "type": "string",
+                    "title": {
+                      "zh": "项目范围判断",
+                      "en": "Item scope assessment"
+                    },
+                    "enum": [
+                      "in_scope",
+                      "unknown"
+                    ],
+                    "x-sapba-display": {
+                      "format": "enum",
+                      "labels": {
+                        "in_scope": {
+                          "zh": "范围匹配",
+                          "en": "Scope matches"
+                        },
+                        "unknown": {
+                          "zh": "范围待核实",
+                          "en": "Scope unproven"
+                        }
+                      }
+                    }
+                  },
+                  "has_conflict": {
+                    "type": "boolean",
+                    "title": {
+                      "zh": "同键证据冲突",
+                      "en": "Conflicting evidence for the key"
+                    }
+                  },
+                  "evidence_refs": {
+                    "type": "array",
+                    "title": {
+                      "zh": "源证据引用",
+                      "en": "Source evidence references"
+                    },
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "evidence_gap_codes": {
+                    "type": "array",
+                    "title": {
+                      "zh": "项目证据缺口",
+                      "en": "Item evidence gap codes"
+                    },
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "source_records": {
+                    "type": "array",
+                    "title": {
+                      "zh": "保留的原始项目版本",
+                      "en": "Retained original item variants"
+                    },
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": true
+                    }
+                  },
+                  "invoice_scope_status": {
+                    "type": "string",
+                    "enum": [
+                      "invoice",
+                      "not_invoice",
+                      "unknown"
+                    ],
+                    "title": {
+                      "zh": "发票认定（按所选类型）",
+                      "en": "Invoice assessment (selected type)"
+                    },
+                    "x-sapba-display": {
+                      "format": "enum",
+                      "labels": {
+                        "invoice": {
+                          "zh": "按所选类型认定为发票",
+                          "en": "Invoice under the selected type"
+                        },
+                        "not_invoice": {
+                          "zh": "不符合所选类型口径",
+                          "en": "Outside the selected type definition"
+                        },
+                        "unknown": {
+                          "zh": "类型缺失或冲突，认定未知",
+                          "en": "Missing/conflicting type; assessment unknown"
+                        }
+                      }
+                    },
+                    "description": {
+                      "zh": "按本次任务选定定义，SAP返回凭证类型与用户所填类型一致为invoice；明确不同为not_invoice，缺失或同键冲突为unknown。类型异常原行另列未决证据，不进入规范表。该判断不证明采购来源、已过账属性或历史未清状态。",
+                      "en": "Under the definition selected for this task, a matching returned SAP type is invoice, a known different type is not_invoice, and missing/conflicting types are unknown. Type-exception rows are retained separately outside canonical records. This assessment establishes no procurement origin, posting eligibility or historical open state."
+                    }
+                  },
+                  "invoice_definition_evidence_refs": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "zh": "发票类型判断的来源依据",
+                      "en": "Source evidence for invoice type assessment"
+                    },
+                    "description": {
+                      "zh": "仅引用本轮原始读取中实际返回凭证类型的来源证据，不生成审核证明，也不使用用户输入充当证据。",
+                      "en": "References only the original current-read evidence for returned document types; creates no review receipt and uses no input as evidence."
+                    }
+                  },
+                  "invoice_query_status": {
+                    "type": "string",
+                    "title": {
+                      "zh": "未清发票查询判断",
+                      "en": "Open-invoice query decision"
+                    },
+                    "enum": [
+                      "included",
+                      "excluded",
+                      "unknown"
+                    ],
+                    "x-sapba-display": {
+                      "format": "enum",
+                      "labels": {
+                        "included": {
+                          "zh": "纳入未清采购发票清单",
+                          "en": "Included in procurement open invoices"
+                        },
+                        "excluded": {
+                          "zh": "已证实不符合未清查询条件",
+                          "en": "Proved not to meet the open-invoice criteria"
+                        },
+                        "unknown": {
+                          "zh": "证据不足，暂不纳入",
+                          "en": "Unproved; withheld from the invoice list"
+                        }
+                      }
+                    }
+                  },
+                  "reference_document_type": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "title": {
+                      "zh": "原始来源凭证类型",
+                      "en": "Reference document type"
+                    }
+                  },
+                  "original_reference_document": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "title": {
+                      "zh": "原始来源凭证",
+                      "en": "Original reference document"
+                    }
+                  },
+                  "reference_logical_system": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "title": {
+                      "zh": "来源逻辑系统",
+                      "en": "Reference logical system"
+                    }
+                  },
+                  "procurement_origin_status": {
+                    "type": "string",
+                    "enum": [
+                      "invoice_verification",
+                      "unknown"
+                    ],
+                    "title": {
+                      "zh": "采购发票校验来源",
+                      "en": "Procurement invoice-verification origin"
+                    },
+                    "x-sapba-display": {
+                      "format": "enum",
+                      "labels": {
+                        "invoice_verification": {
+                          "zh": "返回RMRP来源及原始凭证",
+                          "en": "Returned RMRP origin and original document"
+                        },
+                        "unknown": {
+                          "zh": "来源未证明",
+                          "en": "Origin unproved"
+                        }
+                      }
+                    }
+                  }
+                },
+                "required": [
+                  "company_code",
+                  "fiscal_year",
+                  "accounting_document",
+                  "accounting_document_item",
+                  "supplier",
+                  "posting_date",
+                  "document_date",
+                  "document_type",
+                  "document_type_name",
+                  "debit_credit_code",
+                  "clearing_date",
+                  "clearing_accounting_document",
+                  "clearing_fiscal_year",
+                  "transaction_amount",
+                  "transaction_currency",
+                  "company_code_amount",
+                  "company_code_currency",
+                  "is_open_item_managed",
+                  "record_kind",
+                  "historical_status",
+                  "scope_assessment",
+                  "has_conflict",
+                  "evidence_refs",
+                  "evidence_gap_codes",
+                  "source_records",
+                  "invoice_scope_status",
+                  "invoice_definition_evidence_refs",
+                  "invoice_query_status",
+                  "reference_document_type",
+                  "original_reference_document",
+                  "reference_logical_system",
+                  "procurement_origin_status"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "metrics": {
+              "type": "array",
+              "title": {
+                "zh": "规范指标",
+                "en": "Canonical metrics"
+              },
+              "items": {
+                "type": "object",
+                "title": {
+                  "zh": "规范业务指标",
+                  "en": "Canonical business metric"
+                },
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "value": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "id",
+                  "value"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "columns": {
+              "type": "array",
+              "title": {
+                "zh": "主表列说明",
+                "en": "Main-table columns"
+              },
+              "items": {
+                "type": "object"
+              }
+            },
+            "findings": {
+              "type": "array",
+              "title": {
+                "zh": "业务限制",
+                "en": "Business limitations"
+              },
+              "items": {
+                "type": "object",
+                "title": {
+                  "zh": "限制说明",
+                  "en": "Limitation finding"
+                },
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "object",
+                    "title": {
+                      "zh": "双语文字",
+                      "en": "Bilingual text"
+                    },
+                    "properties": {
+                      "zh": {
+                        "type": "string"
+                      },
+                      "en": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "zh",
+                      "en"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "code",
+                  "text"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "limitations": {
+              "type": "array",
+              "title": {
+                "zh": "限制编码",
+                "en": "Limitation codes"
+              },
+              "items": {
+                "type": "string"
+              }
+            },
+            "missing_evidence": {
+              "type": "array",
+              "title": {
+                "zh": "证据缺口说明",
+                "en": "Missing-evidence explanations"
+              },
+              "items": {
+                "type": "object",
+                "title": {
+                  "zh": "双语文字",
+                  "en": "Bilingual text"
+                },
+                "properties": {
+                  "zh": {
+                    "type": "string"
+                  },
+                  "en": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "zh",
+                  "en"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "evidence_tables": {
+              "type": "array",
+              "title": {
+                "zh": "按本次口径的采购未清发票清单",
+                "en": "Procurement open-invoice list under the task definition"
+              },
+              "items": {
+                "type": "object"
+              }
+            },
+            "next_actions": {
+              "type": "array",
+              "title": {
+                "zh": "下一步",
+                "en": "Next steps"
+              },
+              "items": {
+                "type": "object",
+                "title": {
+                  "zh": "双语文字",
+                  "en": "Bilingual text"
+                },
+                "properties": {
+                  "zh": {
+                    "type": "string"
+                  },
+                  "en": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "zh",
+                  "en"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "headline",
+            "overview",
+            "records",
+            "metrics",
+            "columns",
+            "findings",
+            "limitations",
+            "missing_evidence",
+            "evidence_tables",
+            "next_actions"
+          ],
+          "additionalProperties": false
+        },
+        "invoice_definition_complete": {
+          "type": "boolean",
+          "title": {
+            "zh": "发票口径判断完整",
+            "en": "Task invoice assessment complete"
+          },
+          "description": {
+            "zh": "本次有效输入和已返回项目的类型判断均明确、且无未决原行时为true；不代表企业规则已审核、来源读取完整或业务核查完整。",
+            "en": "True when inputs are valid, type assessments for returned items are known and no unresolved rows remain. It establishes neither approved enterprise policy, complete source coverage nor business completion."
+          }
+        },
+        "open_invoice_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "title": {
+            "zh": "截止日采购未清发票项目数",
+            "en": "Procurement open-invoice items at cutoff"
+          },
+          "description": {
+            "zh": "按用户选定类型认定发票，再核实采购来源、已过账属性和截止日未清；按四字段键计数。来源、范围、关联、类型或必要状态未明确时为null；有效输入下完整且无符合项目时为0，无需额外发票定义审核证明。",
+            "en": "Recognize invoices by the user-selected type, then verify procurement origin, posting eligibility and open-at-cutoff state; count by four-part keys. Incomplete sources, scope, linkage, type assessment or required state give null. Valid inputs and a complete assessed result with no qualifying items give zero, without extra reviewed-definition proof."
+          }
+        },
+        "open_invoice_records": {
+          "type": "array",
+          "title": {
+            "zh": "截止日采购未清发票（按本次口径）",
+            "en": "Procurement open invoices at cutoff (task definition)"
+          },
+          "items": {
+            "type": "object",
+            "title": {
+              "zh": "发票查询候选证据项目",
+              "en": "Invoice-query candidate evidence item"
+            },
+            "properties": {
+              "company_code": {
+                "type": "string",
+                "title": {
+                  "zh": "公司代码",
+                  "en": "Company code"
+                },
+                "minLength": 1
+              },
+              "fiscal_year": {
+                "type": "string",
+                "title": {
+                  "zh": "会计年度",
+                  "en": "Fiscal year"
+                },
+                "minLength": 1
+              },
+              "accounting_document": {
+                "type": "string",
+                "title": {
+                  "zh": "会计凭证",
+                  "en": "Accounting document"
+                },
+                "minLength": 1
+              },
+              "accounting_document_item": {
+                "type": "string",
+                "title": {
+                  "zh": "凭证项目",
+                  "en": "Accounting document item"
+                },
+                "minLength": 1
+              },
+              "supplier": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "供应商",
+                  "en": "Supplier"
+                }
+              },
+              "posting_date": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "过账日期",
+                  "en": "Posting date"
+                },
+                "format": "date"
+              },
+              "document_date": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "凭证日期",
+                  "en": "Document date"
+                },
+                "format": "date"
+              },
+              "document_type": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "凭证类型",
+                  "en": "Document type"
+                }
+              },
+              "document_type_name": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "凭证类型名称",
+                  "en": "Document type name"
+                }
+              },
+              "debit_credit_code": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "借贷标识",
+                  "en": "Debit/credit indicator"
+                }
+              },
+              "clearing_date": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "清账日期",
+                  "en": "Clearing date"
+                },
+                "format": "date"
+              },
+              "clearing_accounting_document": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "清账凭证",
+                  "en": "Clearing document"
+                }
+              },
+              "clearing_fiscal_year": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "清账凭证会计年度",
+                  "en": "Clearing fiscal year"
+                }
+              },
+              "transaction_amount": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "带符号交易币金额",
+                  "en": "Signed transaction amount"
+                },
+                "pattern": "^-?\\d{1,40}(?:\\.\\d{1,18})?$"
+              },
+              "transaction_currency": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "交易币种",
+                  "en": "Transaction currency"
+                }
+              },
+              "company_code_amount": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "带符号公司代码币金额",
+                  "en": "Signed company-code amount"
+                },
+                "pattern": "^-?\\d{1,40}(?:\\.\\d{1,18})?$"
+              },
+              "company_code_currency": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "公司代码币种",
+                  "en": "Company-code currency"
+                }
+              },
+              "is_open_item_managed": {
+                "type": [
+                  "boolean",
+                  "null"
+                ],
+                "title": {
+                  "zh": "未清项目管理标识",
+                  "en": "Open-item management indicator"
+                }
+              },
+              "record_kind": {
+                "type": "string",
+                "title": {
+                  "zh": "来源项目类别（仅追溯）",
+                  "en": "Source item category (trace only)"
+                },
+                "enum": [
+                  "posted_normal",
+                  "posted_special",
+                  "noted_item",
+                  "balance_carryforward",
+                  "unknown"
+                ],
+                "x-sapba-display": {
+                  "format": "enum",
+                  "labels": {
+                    "posted_normal": {
+                      "zh": "普通已过账项目",
+                      "en": "Posted normal item"
+                    },
+                    "posted_special": {
+                      "zh": "已过账特别总账项目",
+                      "en": "Posted special G/L item"
+                    },
+                    "noted_item": {
+                      "zh": "备注项目",
+                      "en": "Noted item"
+                    },
+                    "balance_carryforward": {
+                      "zh": "余额结转项目",
+                      "en": "Balance carryforward"
+                    },
+                    "unknown": {
+                      "zh": "分类未知",
+                      "en": "Unknown classification"
+                    }
+                  },
+                  "visible": false
+                },
+                "description": {
+                  "zh": "保留Provider来源类别用于源证据比较及发票已过账属性核对，不另行开展类别统计或专项核查。缺少有效本轮语义时不推断分类。",
+                  "en": "Retain Provider source categories for evidence comparison and invoice posting eligibility, without separate category metrics or assessments. Do not infer a category without valid current-run semantics."
+                }
+              },
+              "historical_status": {
+                "type": "string",
+                "title": {
+                  "zh": "截止日状态",
+                  "en": "Key-date state"
+                },
+                "enum": [
+                  "open_at_cutoff",
+                  "cleared_at_cutoff",
+                  "not_applicable",
+                  "unknown"
+                ],
+                "x-sapba-display": {
+                  "format": "enum",
+                  "labels": {
+                    "open_at_cutoff": {
+                      "zh": "截止日未清",
+                      "en": "Open at cutoff"
+                    },
+                    "cleared_at_cutoff": {
+                      "zh": "截止日已清",
+                      "en": "Cleared at cutoff"
+                    },
+                    "not_applicable": {
+                      "zh": "不适用",
+                      "en": "Not applicable"
+                    },
+                    "unknown": {
+                      "zh": "历史状态未知",
+                      "en": "Unknown historical state"
+                    }
+                  }
+                }
+              },
+              "scope_assessment": {
+                "type": "string",
+                "title": {
+                  "zh": "项目范围判断",
+                  "en": "Item scope assessment"
+                },
+                "enum": [
+                  "in_scope",
+                  "unknown"
+                ],
+                "x-sapba-display": {
+                  "format": "enum",
+                  "labels": {
+                    "in_scope": {
+                      "zh": "范围匹配",
+                      "en": "Scope matches"
+                    },
+                    "unknown": {
+                      "zh": "范围待核实",
+                      "en": "Scope unproven"
+                    }
+                  }
+                }
+              },
+              "has_conflict": {
+                "type": "boolean",
+                "title": {
+                  "zh": "同键证据冲突",
+                  "en": "Conflicting evidence for the key"
+                }
+              },
+              "evidence_refs": {
+                "type": "array",
+                "title": {
+                  "zh": "源证据引用",
+                  "en": "Source evidence references"
+                },
+                "items": {
+                  "type": "string"
+                }
+              },
+              "evidence_gap_codes": {
+                "type": "array",
+                "title": {
+                  "zh": "项目证据缺口",
+                  "en": "Item evidence gap codes"
+                },
+                "items": {
+                  "type": "string"
+                }
+              },
+              "source_records": {
+                "type": "array",
+                "title": {
+                  "zh": "保留的原始项目版本",
+                  "en": "Retained original item variants"
+                },
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              },
+              "invoice_scope_status": {
+                "type": "string",
+                "enum": [
+                  "invoice",
+                  "not_invoice",
+                  "unknown"
+                ],
+                "title": {
+                  "zh": "发票认定（按所选类型）",
+                  "en": "Invoice assessment (selected type)"
+                },
+                "x-sapba-display": {
+                  "format": "enum",
+                  "labels": {
+                    "invoice": {
+                      "zh": "按所选类型认定为发票",
+                      "en": "Invoice under the selected type"
+                    },
+                    "not_invoice": {
+                      "zh": "不符合所选类型口径",
+                      "en": "Outside the selected type definition"
+                    },
+                    "unknown": {
+                      "zh": "类型缺失或冲突，认定未知",
+                      "en": "Missing/conflicting type; assessment unknown"
+                    }
+                  }
+                },
+                "description": {
+                  "zh": "按本次任务选定定义，SAP返回凭证类型与用户所填类型一致为invoice；明确不同为not_invoice，缺失或同键冲突为unknown。类型异常原行另列未决证据，不进入规范表。该判断不证明采购来源、已过账属性或历史未清状态。",
+                  "en": "Under the definition selected for this task, a matching returned SAP type is invoice, a known different type is not_invoice, and missing/conflicting types are unknown. Type-exception rows are retained separately outside canonical records. This assessment establishes no procurement origin, posting eligibility or historical open state."
+                }
+              },
+              "invoice_definition_evidence_refs": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "title": {
+                  "zh": "发票类型判断的来源依据",
+                  "en": "Source evidence for invoice type assessment"
+                },
+                "description": {
+                  "zh": "仅引用本轮原始读取中实际返回凭证类型的来源证据，不生成审核证明，也不使用用户输入充当证据。",
+                  "en": "References only the original current-read evidence for returned document types; creates no review receipt and uses no input as evidence."
+                }
+              },
+              "invoice_query_status": {
+                "type": "string",
+                "title": {
+                  "zh": "未清发票查询判断",
+                  "en": "Open-invoice query decision"
+                },
+                "enum": [
+                  "included",
+                  "excluded",
+                  "unknown"
+                ],
+                "x-sapba-display": {
+                  "format": "enum",
+                  "labels": {
+                    "included": {
+                      "zh": "纳入未清采购发票清单",
+                      "en": "Included in procurement open invoices"
+                    },
+                    "excluded": {
+                      "zh": "已证实不符合未清查询条件",
+                      "en": "Proved not to meet the open-invoice criteria"
+                    },
+                    "unknown": {
+                      "zh": "证据不足，暂不纳入",
+                      "en": "Unproved; withheld from the invoice list"
+                    }
+                  }
+                }
+              },
+              "reference_document_type": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "原始来源凭证类型",
+                  "en": "Reference document type"
+                }
+              },
+              "original_reference_document": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "原始来源凭证",
+                  "en": "Original reference document"
+                }
+              },
+              "reference_logical_system": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "title": {
+                  "zh": "来源逻辑系统",
+                  "en": "Reference logical system"
+                }
+              },
+              "procurement_origin_status": {
+                "type": "string",
+                "enum": [
+                  "invoice_verification",
+                  "unknown"
+                ],
+                "title": {
+                  "zh": "采购发票校验来源",
+                  "en": "Procurement invoice-verification origin"
+                },
+                "x-sapba-display": {
+                  "format": "enum",
+                  "labels": {
+                    "invoice_verification": {
+                      "zh": "返回RMRP来源及原始凭证",
+                      "en": "Returned RMRP origin and original document"
+                    },
+                    "unknown": {
+                      "zh": "来源未证明",
+                      "en": "Origin unproved"
+                    }
+                  }
+                }
+              }
+            },
+            "required": [
+              "company_code",
+              "fiscal_year",
+              "accounting_document",
+              "accounting_document_item",
+              "supplier",
+              "posting_date",
+              "document_date",
+              "document_type",
+              "document_type_name",
+              "debit_credit_code",
+              "clearing_date",
+              "clearing_accounting_document",
+              "clearing_fiscal_year",
+              "transaction_amount",
+              "transaction_currency",
+              "company_code_amount",
+              "company_code_currency",
+              "is_open_item_managed",
+              "record_kind",
+              "historical_status",
+              "scope_assessment",
+              "has_conflict",
+              "evidence_refs",
+              "evidence_gap_codes",
+              "source_records",
+              "invoice_scope_status",
+              "invoice_definition_evidence_refs",
+              "invoice_query_status",
+              "reference_document_type",
+              "original_reference_document",
+              "reference_logical_system",
+              "procurement_origin_status"
+            ],
+            "additionalProperties": false
+          },
+          "description": {
+            "zh": "规范核对依据中invoice_query_status=included的严格子集；空数组在数量为null时不代表零未清发票。",
+            "en": "The exact canonical subset with invoice_query_status included. An empty array does not mean zero open invoices when the complete count is null."
+          }
+        }
+      },
+      "required": [
+        "records",
+        "unresolved_rows",
+        "record_count",
+        "business_status",
+        "source_complete",
+        "evidence_complete",
+        "business_complete",
+        "evidence_gap_codes",
+        "evidence_refs",
+        "status",
+        "successful_source_count",
+        "business_report",
+        "invoice_definition_complete",
+        "open_invoice_count",
+        "open_invoice_records"
+      ],
+      "additionalProperties": false
+    },
+    "outputMapping": {
+      "records": "{{steps.review_supplier_items.output.workflow_output.records}}",
+      "unresolved_rows": "{{steps.review_supplier_items.output.workflow_output.unresolved_rows}}",
+      "record_count": "{{steps.review_supplier_items.output.workflow_output.record_count}}",
+      "business_status": "{{steps.review_supplier_items.output.workflow_output.business_status}}",
+      "source_complete": "{{steps.review_supplier_items.output.workflow_output.source_complete}}",
+      "evidence_complete": "{{steps.review_supplier_items.output.workflow_output.evidence_complete}}",
+      "business_complete": "{{steps.review_supplier_items.output.workflow_output.business_complete}}",
+      "evidence_gap_codes": "{{steps.review_supplier_items.output.workflow_output.evidence_gap_codes}}",
+      "evidence_refs": "{{steps.review_supplier_items.output.workflow_output.evidence_refs}}",
+      "status": "{{steps.review_supplier_items.output.workflow_output.status}}",
+      "successful_source_count": "{{steps.review_supplier_items.output.workflow_output.successful_source_count}}",
+      "business_report": "{{steps.review_supplier_items.output.workflow_output.business_report}}",
+      "invoice_definition_complete": "{{steps.review_supplier_items.output.workflow_output.invoice_definition_complete}}",
+      "open_invoice_count": "{{steps.review_supplier_items.output.workflow_output.open_invoice_count}}",
+      "open_invoice_records": "{{steps.review_supplier_items.output.workflow_output.open_invoice_records}}"
+    },
+    "acceptance": {
+      "contractVersion": "1.0",
+      "schemaVersion": "2.0",
+      "requiredAssessments": [],
+      "comparisonMode": "business_semantic",
+      "recordScope": "records",
+      "recordDefinition": "一条规范记录代表所填对象凭证类型范围内、可识别完整稳定键的发票查询候选项目，粒度为公司代码+会计年度+会计凭证+凭证项目。保留排除及待核实项目供查询依据复核；只有invoice_query_status=included的严格子集构成未清采购发票清单。 / One canonical record is an identifiable invoice-query candidate in the entered document-type scope at CompanyCode + FiscalYear + AccountingDocument + AccountingDocumentItem grain. Retain excluded and uncertain candidates as reconciliation evidence; only the exact subset with invoice_query_status included forms the procurement open-invoice list.",
+      "scopeDefinition": "按本次任务选定的发票口径，SAP实际返回的AccountingDocumentType属于用户指定的对象凭证类型列表即认定为发票，不要求额外逐项发票认定及审核证明，也不把此任务分析定义当作已审核企业规则或SAP历史配置事实。对象凭证类型支持一个或多个非空且不含空白的代码；省略参数时默认[\"RE\"]，显式无效值不补默认值。两次只读GET使用同一类型列表，通过AccountingDocumentType in列表筛选，并保留供应商、账户类型K、过账截止日期（含当天）、ReferenceDocumentType=RMRP及选填公司代码条件。公司留空移除整个公司筛选，保留跨公司范围。RE是可替换的默认值，不是固定类型白名单；不扩大到所选列表之外，不增加账簿、年度或当前清账限制。四字段键和凭证类型必须来自SAP；类型缺失或不属于列表、缺键、同键冲突、其他范围异常及补充关联不一致保留原行和缺口，不用输入补写事实，补充不扩增数量。同一业务键即使对应两个均已选中的类型，也仍按事实冲突处理，不拆成两个项目。按返回类型认定发票，与采购来源、已过账属性及历史未清判断分别处理；来源仍须本轮返回RMRP和非空原始来源凭证，不要求采购订单引用或新增关联。按过账日期、完整清账日期/凭证/年度及冲销重置线索重建截止日状态；当天清账为已清，之后清账可属截止日未清，当前IsCleared不能替代历史。未清清单严格取规范明细中类型认定为发票、来源与已过账属性有据且截止日未清的included项目；已清或非未清管理项目排除，所需证据缺失或冲突则unknown并保留。已排除的已清或非未清管理项目不需额外未清或金额调查。完整未清数量须有效输入、完整可追溯来源、范围与补充一致、无未决原行且所有潜在符合项目判断明确，缺证为null。完整且无符合项目时才为0，包括同范围完整空读取或全部已排除；不因缺少额外发票定义证明而阻断这些情况。金额逐项分列交易币与公司代码币，保留SAP符号，无合计或净额。仅查询采购未清发票，不包含独立特别总账/备注项目核查、余额结转覆盖、类别统计或平台净额凭据；来源类别仅供已过账属性追溯。所有SAP操作GET-only，不执行付款、清账、过账或银行结算判断。 / Under the invoice definition selected for this task, an actual returned AccountingDocumentType belonging to the selected object-document-type array qualifies as an invoice, without additional item-level reviewed-definition proof or any claim of approved enterprise policy or historical SAP configuration. Accept one or more nonempty codes without whitespace. Default to [\"RE\"] only when the parameter is omitted; explicit invalid values are not defaulted. Both read-only GETs use the same array through an AccountingDocumentType in filter, retaining supplier, account type K, inclusive posting cutoff, ReferenceDocumentType RMRP and optional company filters. Omit the whole company filter when blank, retaining cross-company scope. RE is a replaceable default, not a fixed allowlist. Cover no types outside the selected array and add no ledger, year or current-clearing restriction. Four-part keys and document types must come from SAP. Preserve raw rows and gaps for missing/out-of-list types, missing keys, conflicts, other scope exceptions and supplemental linkage differences; never fill facts from input or add supplemental counts. Different selected types sharing one business key remain conflicting facts, not separate items. Type-based invoice recognition remains separate from procurement origin, posting eligibility and historical open state. Origin requires returned RMRP and a nonblank original reference document, without a PO reference or new join. Reconstruct key-date state from posting dates, complete clearing tuples and reversal/reset clues. Same-day clearing is closed; later clearing can be open at cutoff. Current IsCleared does not replace history. The invoice list is exactly the included canonical subset with proven origin, posting eligibility and open-at-cutoff state. Exclude cleared or non-open-managed items and retain missing/conflicting evidence as unknown. Excluded cleared/non-open-managed items need no additional open-state or amount investigation. Complete counts require valid inputs, complete traceable sources, matching scope/supplements, no unresolved raw rows and known decisions for every potential invoice. Missing evidence gives null; complete assessed populations with no qualifying items give zero, including complete empty or all-excluded populations without an extra definition-proof dependency. List original signed transaction/company-code amounts separately with no total or net. Query procurement open invoices only, without independent special G/L/noted-item review, carryforward coverage, category metrics or platform net receipts. Source categories support posting traceability only. All SAP operations remain GET-only, without payment, clearing, posting or bank-settlement conclusions.",
+      "businessKeys": [
+        "company_code",
+        "fiscal_year",
+        "accounting_document",
+        "accounting_document_item"
+      ],
+      "facts": [
+        "supplier",
+        "posting_date",
+        "document_date",
+        "document_type",
+        "document_type_name",
+        "debit_credit_code",
+        "clearing_date",
+        "clearing_accounting_document",
+        "clearing_fiscal_year",
+        "transaction_amount",
+        "transaction_currency",
+        "company_code_amount",
+        "company_code_currency",
+        "is_open_item_managed",
+        "record_kind",
+        "historical_status",
+        "scope_assessment",
+        "has_conflict",
+        "invoice_scope_status",
+        "invoice_query_status",
+        "reference_document_type",
+        "original_reference_document",
+        "reference_logical_system",
+        "procurement_origin_status"
+      ],
+      "metrics": [
+        "record_count",
+        "open_invoice_count"
+      ],
+      "factDefinitions": {
+        "company_code": "原始项目稳定键组成部分CompanyCode，必须来自SAP，不得用输入或占位值代替；缺键行单独保留并阻断完整性。 / SAP-sourced CompanyCode, a component of the stable item key; never replace it with an input or placeholder. Retain keyless rows separately and block completeness.",
+        "fiscal_year": "原始项目稳定键组成部分FiscalYear，必须来自SAP，不得用输入或占位值代替；缺键行单独保留并阻断完整性。 / SAP-sourced FiscalYear, a component of the stable item key; never replace it with an input or placeholder. Retain keyless rows separately and block completeness.",
+        "accounting_document": "原始项目稳定键组成部分AccountingDocument，必须来自SAP，不得用输入或占位值代替；缺键行单独保留并阻断完整性。 / SAP-sourced AccountingDocument, a component of the stable item key; never replace it with an input or placeholder. Retain keyless rows separately and block completeness.",
+        "accounting_document_item": "原始项目稳定键组成部分AccountingDocumentItem，必须来自SAP，不得用输入或占位值代替；缺键行单独保留并阻断完整性。 / SAP-sourced AccountingDocumentItem, a component of the stable item key; never replace it with an input or placeholder. Retain keyless rows separately and block completeness.",
+        "supplier": "源自原始完整账户项目的Supplier; 保留SAP值及金额符号，缺失或冲突时为null且记录缺口。 / From Supplier on the original complete account-item source; retain SAP values and amount signs, with null and a gap for missing or conflicting facts.",
+        "posting_date": "源自原始完整账户项目的PostingDate; 保留SAP值及金额符号，缺失或冲突时为null且记录缺口。 / From PostingDate on the original complete account-item source; retain SAP values and amount signs, with null and a gap for missing or conflicting facts.",
+        "document_date": "源自原始完整账户项目的DocumentDate; 保留SAP值及金额符号，缺失或冲突时为null且记录缺口。 / From DocumentDate on the original complete account-item source; retain SAP values and amount signs, with null and a gap for missing or conflicting facts.",
+        "document_type": "来自所选类型原始范围的SAP AccountingDocumentType；不得用输入补写。与所填类型不匹配或缺少类型的原行另列未决证据，冲突规范事实仍为null。 / SAP AccountingDocumentType from the selected-type original scope, never filled from input. Preserve missing/mismatched types separately as unresolved evidence; conflicting canonical facts remain null.",
+        "document_type_name": "源自原始完整账户项目的AccountingDocumentTypeName; 保留SAP值及金额符号，缺失或冲突时为null且记录缺口。 / From AccountingDocumentTypeName on the original complete account-item source; retain SAP values and amount signs, with null and a gap for missing or conflicting facts.",
+        "debit_credit_code": "源自原始完整账户项目的DebitCreditCode; 保留SAP值及金额符号，缺失或冲突时为null且记录缺口。 / From DebitCreditCode on the original complete account-item source; retain SAP values and amount signs, with null and a gap for missing or conflicting facts.",
+        "clearing_date": "源自原始完整账户项目的ClearingDate; 保留SAP值及金额符号，缺失或冲突时为null且记录缺口。 / From ClearingDate on the original complete account-item source; retain SAP values and amount signs, with null and a gap for missing or conflicting facts.",
+        "clearing_accounting_document": "源自原始完整账户项目的ClearingAccountingDocument; 保留SAP值及金额符号，缺失或冲突时为null且记录缺口。 / From ClearingAccountingDocument on the original complete account-item source; retain SAP values and amount signs, with null and a gap for missing or conflicting facts.",
+        "clearing_fiscal_year": "源自原始完整账户项目的ClearingDocFiscalYear; 保留SAP值及金额符号，缺失或冲突时为null且记录缺口。 / From ClearingDocFiscalYear on the original complete account-item source; retain SAP values and amount signs, with null and a gap for missing or conflicting facts.",
+        "transaction_amount": "源自原始完整账户项目的AmountInTransactionCurrency; 保留SAP值及金额符号，缺失或冲突时为null且记录缺口。 / From AmountInTransactionCurrency on the original complete account-item source; retain SAP values and amount signs, with null and a gap for missing or conflicting facts.",
+        "transaction_currency": "源自原始完整账户项目的TransactionCurrency; 保留SAP值及金额符号，缺失或冲突时为null且记录缺口。 / From TransactionCurrency on the original complete account-item source; retain SAP values and amount signs, with null and a gap for missing or conflicting facts.",
+        "company_code_amount": "源自原始完整账户项目的AmountInCompanyCodeCurrency; 保留SAP值及金额符号，缺失或冲突时为null且记录缺口。 / From AmountInCompanyCodeCurrency on the original complete account-item source; retain SAP values and amount signs, with null and a gap for missing or conflicting facts.",
+        "company_code_currency": "源自原始完整账户项目的CompanyCodeCurrency; 保留SAP值及金额符号，缺失或冲突时为null且记录缺口。 / From CompanyCodeCurrency on the original complete account-item source; retain SAP values and amount signs, with null and a gap for missing or conflicting facts.",
+        "is_open_item_managed": "源自原始完整账户项目的IsOpenItemManaged; 保留SAP值及金额符号，缺失或冲突时为null且记录缺口。 / From IsOpenItemManaged on the original complete account-item source; retain SAP values and amount signs, with null and a gap for missing or conflicting facts.",
+        "record_kind": "由有效本轮Provider逐项语义保留的来源类别，仅用于来源比较及发票已过账属性核对，不开展类别专项核查或统计。缺语义且源明确空标识的普通项目可沿用来源普通已过账口径；冲突或不明确为unknown。 / Source category retained from valid current-run item-level Provider semantics solely for source comparison and invoice posting eligibility, without category review or metrics. Explicit blank source indicators may identify normal posted items under source semantics; conflicting or unresolved semantics remain unknown.",
+        "historical_status": "过账日期<=截止日且清账字段完整明确初始、或有效清账日晚于截止日，为open_at_cutoff；清账日<=截止日为cleared_at_cutoff。非未清管理或来源结转项目为not_applicable。冲销、重置、缺失或矛盾为unknown；不使用当前未清标识替代历史。已清或非未清管理项目不触发额外未清调查。 / Posting through cutoff with complete initial clearing fields or valid clearing after cutoff is open_at_cutoff; clearing on/before cutoff is cleared_at_cutoff. Non-open-managed/source carryforward items are not_applicable. Unresolved reversals, resets, missing or conflicting facts remain unknown. Current open flags do not replace history; cleared or non-open-managed candidates require no additional open-invoice investigation.",
+        "scope_assessment": "逐项核对所填对象凭证类型、供应商、账户类型K、截止日期及选填公司。对象类型不匹配或缺失的原行只作未决证据；其他越界项目规范范围为unknown。公司留空仍为跨公司，不新增账簿或年度限制，不以输入补SAP键。 / Verify the entered object document type, supplier, account type K, cutoff and optional company per item. Preserve missing/mismatched object types only as unresolved evidence; other scope exceptions remain canonical unknown. Blank company retains cross-company scope without ledger/year restrictions or input-filled SAP keys. 还须核对本轮返回RMRP及非空原始来源凭证，缺失或不匹配为unknown。 / Also require returned RMRP and a nonblank original reference document; missing/mismatched origin remains unknown.",
+        "has_conflict": "原始同键相同事实仅去重；同键不同原始事实保留全部版本并把规范事实标未知，不选择某条金额。 / Deduplicate identical original facts by stable key; retain all differing same-key variants and mark canonical facts unknown without selecting an amount. 对象类型异常原行若与类型内项目同键，也须将该规范项目事实置未知；异常版本单列未决证据，类型内原行保留在source_records。 / A type-exception variant sharing a selected-type key also makes that canonical item unknown; retain the exception separately in unresolved evidence and the selected-type originals in source_records.",
+        "invoice_scope_status": "按本次任务选定定义，实际返回的document_type与用户指定类型一致为invoice，明确不一致为not_invoice，缺失或同键冲突为unknown；类型异常原行单列，不进入规范记录。无需额外逐项审核定义证明。此分析定义不证明企业规则已审核或SAP历史配置，不代替来源、已过账或未清证据。 / Under the definition selected for this task, a matching actual returned document_type is invoice, a known different type is not_invoice, and missing/conflicting types are unknown. Type exceptions remain separate from canonical records. No additional item-level reviewed-definition proof is required. This analysis definition establishes no approved enterprise rule or historical SAP configuration and replaces no origin, posting or open-state evidence.",
+        "invoice_query_status": "included：按所选类型认定为发票，且范围、RMRP原始来源、已过账属性及截止日未清状态均有证据支持。excluded：截止日已清或非未清管理。unknown：所需事实缺失或冲突。类型匹配却来源已证明为备注/结转时仍保留已过账属性冲突并不纳入。未清清单严格复用included规范项目，不增加记录。 / included: an invoice under the selected type with proven scope, returned RMRP origin, posting eligibility and open-at-cutoff state. excluded: cleared-at-cutoff or non-open-managed. unknown: missing/conflicting required facts. A matching type with a source-proven noted/carryforward category remains a posting conflict and is withheld. The invoice list reuses exactly the included canonical records without adding rows.",
+        "reference_document_type": "来自本轮SAP项目的ReferenceDocumentType，保留返回值；不从输入、样例或财务凭证编号补写，不拆解成未经证明的其他业务键。 / From ReferenceDocumentType on this run SAP item; preserve the returned value without input/sample/accounting-document substitutions or unproved parsing into other business keys.",
+        "original_reference_document": "来自本轮SAP项目的OriginalReferenceDocument，保留返回值；不从输入、样例或财务凭证编号补写，不拆解成未经证明的其他业务键。 / From OriginalReferenceDocument on this run SAP item; preserve the returned value without input/sample/accounting-document substitutions or unproved parsing into other business keys.",
+        "reference_logical_system": "来自本轮SAP项目的ReferenceDocumentLogicalSystem，保留返回值；不从输入、样例或财务凭证编号补写，不拆解成未经证明的其他业务键。 / From ReferenceDocumentLogicalSystem on this run SAP item; preserve the returned value without input/sample/accounting-document substitutions or unproved parsing into other business keys.",
+        "procurement_origin_status": "仅当本轮SAP返回ReferenceDocumentType=RMRP且OriginalReferenceDocument为非空字符串时为invoice_verification；缺少、不匹配或同键冲突时unknown并阻断完整范围结论。该判断使用已返回来源证据，不把用户所填AccountingDocumentType当作采购来源。官方资料说明标准字段含义，不证明租户实时字段可用或任何本轮业务事实；须由Provider实时元数据和返回证据核实，不解析或关联其他凭证。 / invoice_verification requires this run returned ReferenceDocumentType RMRP and a nonblank OriginalReferenceDocument. Missing/mismatched/conflicting facts remain unknown and block complete-scope conclusions. Use actual reference evidence, not the input AccountingDocumentType. Official references establish general field meanings only; Provider live metadata and returned evidence must verify tenant availability and current facts. Do not parse or join other documents."
+      },
+      "metricDefinitions": {
+        "record_count": "所选对象类型内可识别完整四字段键的候选证据项目数，包括排除与待核实项。相同事实去重、冲突同键一条保留全部版本、补充不相加；缺键和类型异常另列。0仅表示规范依据表为空，不代表无未清发票。 / Identifiable four-part candidate evidence keys in the selected type, including excluded/uncertain items. Deduplicate identical facts, retain one conflicting key with all variants, never add supplements, and preserve keyless/type-exception rows separately. Zero means an empty canonical evidence table, not absence of open invoices.",
+        "open_invoice_count": "按用户所选类型认定发票后，统计invoice_query_status=included的唯一规范项目数；按公司+年度+凭证+项目去重，补充不相加，按账户项目而非发票抬头计数。只有输入有效、来源完整可追溯、范围和补充一致、无未决原行，且采购来源、已过账属性和必要历史状态均判断明确时才给出；缺证为null，金额缺失不抹去已证明数量。完整且无符合项目时为0，包括完整空读取或全部候选已清/非未清管理；不另要求发票定义审核证明，空清单本身不推导0。 / After invoice recognition by the user-selected type, count unique canonical items with invoice_query_status included. Deduplicate by company/year/document/item without supplemental additions, at accounting-item rather than invoice-header grain. Count only with valid inputs, complete traceable sources, matching scope/supplements, no unresolved raw rows and known origin, posting eligibility and necessary historical states. Missing evidence gives null; missing amounts never erase a proven count. Complete assessed results with no qualifying items give zero, including complete empty reads or all-cleared/non-open-managed populations. No extra reviewed-definition proof is required; an empty list alone never proves zero."
+      },
+      "businessStatusDefinition": "no_items：有效输入、来源完整、范围和关联一致、按所选类型的发票判断及必要来源/历史状态明确，完整未清采购发票项目数为0，可保留已排除项目。reviewed：必要证据完整且有按本次口径符合的未清采购发票。needs_evidence：任一所需证据缺失/冲突，保留已证实部分清单及可独立核实的数量；缺金额不抹去已证明数量。发票口径采用用户选定类型，无需额外逐项定义审核证明；源完整不等于业务完整，任何状态不表示正式验收或发布。 / no_items: valid inputs, complete sources, matching scope/linkage, known selected-type invoice assessments and necessary origin/historical state with a proven zero procurement open-invoice count, retaining excluded items if present. reviewed: complete required evidence with qualifying open invoices under this task definition. needs_evidence: missing/conflicting required evidence, retaining proved partial invoices and independently known counts; missing amounts never erase a proven count. Invoice recognition uses the user-selected type without extra item-level reviewed-definition proof. Source completeness is not business completeness; no status grants formal acceptance or publication.",
+      "metricInvariants": {
+        "record_count": {
+          "operation": "count_records"
+        }
+      },
+      "currencyAndUnitPolicy": "compare_only_when_same_or_conversion_validated",
+      "decimalFields": [
+        "transaction_amount",
+        "company_code_amount"
+      ],
+      "decimalMetricIds": [],
+      "currencyFields": [
+        "transaction_currency",
+        "company_code_currency"
+      ],
+      "unitFields": [],
+      "dateFields": [
+        "posting_date",
+        "document_date",
+        "clearing_date"
+      ],
+      "requiredLimitations": [
+        "source_completeness_not_overstated",
+        "invoice_types_not_exhaustive",
+        "procurement_origin_evidence_required",
+        "separate_amount_currency_bases",
+        "no_payment_or_bank_settlement_conclusion"
+      ],
+      "sourceSemantics": {
+        "version": "1.0",
+        "view": "account_items",
+        "ledgerScope": null,
+        "categories": [
+          "posted_normal",
+          "unknown"
+        ],
+        "configurationTime": "posting_date"
+      },
+      "inputDefaults": {},
+      "constantDefaults": {},
+      "fieldAliases": {},
+      "fieldExtractors": {},
+      "valueMappings": {},
+      "limitationKeywords": {},
+      "zeroFactWhenMetricZero": {},
+      "currencyFromDecimal": {
+        "transaction_amount": "transaction_currency",
+        "company_code_amount": "company_code_currency"
+      },
+      "summaryRecord": false,
+      "blankBusinessKeyFields": [],
+      "compositeBlankFields": [],
+      "nonBlockingObservationCodes": [],
+      "businessDefinitions": []
+    },
+    "relationshipPolicy": "advisory"
+  },
+  "authoring": {
+    "source": "validated_free_query",
+    "correction": "Iteration 2: 特别总账未清项目净额是怎么算出来的？",
+    "freeQuerySession": {
+      "source_session_id": "fq_5cf93fcbe17346a6",
+      "accepted_iteration": 2,
+      "result_digest": "sha256:bb3dd5fc6fed5740d0774d7e02161a140286fd33b871a1469ff580aa9aba1ddb",
+      "feedback_digest": "sha256:a92024152abb56fdb40c66dce5c50a4c4e1bacc18dfbb3187a80b5d23ded818f",
+      "feedback_trace": [
+        {
+          "iteration": 2,
+          "feedback_type": "business_rule",
+          "execution_action": "requery"
+        }
+      ],
+      "plan_digest": "sha256:7c65d5119d658663a860b01c5518484f6d96455ce569a5c0d12d14927f5a2a41",
+      "accepted_iteration_plan_digest": "sha256:c9700bc207b58e55dc1bfbe7b221cca8e273582ab60ef483d3ff349e256a0529",
+      "execution_source_run_id": "run_0859814268f3456b",
+      "runtime": {
+        "provider_id": "codex",
+        "sdk_id": "codex-python-sdk",
+        "version": "0.163.0",
+        "cli_version": "0.163.0",
+        "model": "gpt-6.1-sol",
+        "model_source": "system_settings",
+        "reasoning_effort": "max",
+        "reasoning_effort_source": "system_settings",
+        "model_catalog_digest": "9d4bbe06c8610b676944fef993289a1d2d4a227c37e78789f5a1f9296fb238ce",
+        "model_check_digest": "85b2eae2e69ca389b2437dd9ce04721f9b00f086edd6876a394cc97a84f8226d",
+        "runtime_configuration_revision": 38,
+        "configuration_digest": "796a9f5ef9211190ba97dbcfbbd99c888e2d7ad3b3d9c59a39db489d0ea66c69",
+        "capabilities": [
+          "planning",
+          "tool_calling",
+          "mcp",
+          "streaming",
+          "resume",
+          "structured_output",
+          "cancel",
+          "authoring",
+          "workflow_authoring",
+          "role_matching"
+        ],
+        "integration_runtime": {
+          "adapter_id": "codex-app-server",
+          "resource_kinds": [
+            "app",
+            "mcp_server"
+          ],
+          "features": {
+            "catalog": true,
+            "configured_discovery": true,
+            "status": true,
+            "authentication": true,
+            "configuration": true,
+            "direct_tool_call": true
+          },
+          "credential_owner": "runtime",
+          "readiness": "production",
+          "blockers": []
+        },
+        "selected_at": "2026-11-01T09:25:02.148108+00:00",
+        "authentication_binding_revision": 0,
+        "execution_flow": "harness",
+        "orchestration_version": "2.0"
+      },
+      "thread_id": "01a1966d-5b32-77c2-8c5d-4128bcfb4396",
+      "expectation_statuses": [
+        "confirmed"
+      ],
+      "evidence_gaps": [],
+      "source_complete": true,
+      "business_complete": true,
+      "requires_parameterization_review": true
+    },
+    "parameterization": {
+      "status": "needs_review",
+      "input_fields": [
+        "supplier",
+        "posting_date_to"
+      ],
+      "source_plan_digest": "sha256:7c65d5119d658663a860b01c5518484f6d96455ce569a5c0d12d14927f5a2a41",
+      "sample_value_hashes": {
+        "supplier": "sha256:ed2174b19f5669e8f70f2cd86656af9d1f616b40d69f9021a6dc15a3804c0ca9",
+        "posting_date_to": "sha256:00a96c4e087d65c47d79e14d441f7a46db074da04614eea32bd824c60f7355f5"
+      }
+    }
+  },
+  "validation": {
+    "verdict": "PASS",
+    "executable": true,
+    "acceptanceMode": "runtime_trial_review",
+    "reviewProvider": "codex",
+    "reviewModel": "gpt-6-astra",
+    "testedAt": "2026-12-07T11:33:01.015963+00:00",
+    "evidenceScope": "bounded",
+    "providers": [
+      "codex-sdk-trial-review"
+    ],
+    "summary": {
+      "zh": "Codex 已审阅本修订试运行及已确认范围；未执行独立比对。",
+      "en": "Codex reviewed this revision's trial within its confirmed scope; no independent comparison was run."
+    },
+    "reportPath": "docs/formal-acceptance.md",
+    "reviewDigest": "sha256:e3f2fed59a3ad8a339889144d69166774374a8a0d6be4afe0fc5a876bb38cf82",
+    "trialReportDigest": "sha256:622cc503c23de20412ad246ceff15cc740ea3d2500e380e67720fd92f5c60089",
+    "freeQueryComparison": "NOT_TESTED",
+    "fixedAgentComparison": "NOT_TESTED"
+  },
+  "managedRule": {
+    "entrypoint": "evaluate",
+    "sha256": "sha256:2ef141af11d114d31292a3e0e4cdb658c0742692c2036ac1f125bee0ba77b747"
+  }
+}

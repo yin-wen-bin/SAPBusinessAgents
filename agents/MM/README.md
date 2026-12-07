@@ -13,6 +13,7 @@ The index below reflects current manifests. Active lifecycle does not automatica
 <!-- generated:agents:start -->
 | 模块 / Module | Agent | 版本 / Version | 生命周期 / Lifecycle | 验收 / Acceptance |
 |---|---|---|---|---|
+| MM | [供应商截止日采购未清发票查询 / Supplier Procurement Open Invoices as of Key Date](fi-ap-supplier-open-items-key-date/README.md) | 0.1.0 | 使用中 / Active | 验收通过 / Passed |
 | MM | [智能寻源与 RFQ 评估助手 / Intelligent Sourcing and RFQ Evaluation Assistant](intelligent-sourcing-rfq/README.md) | 0.1.1 | 使用中 / Active | 验收通过 / Passed |
 | MM | [库存健康检查 / Inventory Health Check](inventory-health-balancing/README.md) | 0.4.0 | 使用中 / Active | 验收通过 / Passed |
 | MM | [外购件短缺采购响应助手 / Material Shortage Procurement Response Assistant](material-shortage-procurement-response/README.md) | 0.2.1 | 使用中 / Active | 验收通过 / Passed |
