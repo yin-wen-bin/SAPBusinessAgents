@@ -88,32 +88,35 @@ def test_launch_and_admission_use_target_python_not_bootstrap(tmp_path,monkeypat
     assert len(calls)==2
 
 
+@pytest.mark.parametrize('pipeline',['1.1.0','0.174.0'],indirect=True)
 def test_independent_candidate_does_not_install_into_baseline(tmp_path,pipeline,monkeypatch):
     package,calls,network,contents=pipeline
-    binding=fake_environment(tmp_path/'old');before={p:p.read_bytes() for p in (tmp_path/'old').rglob('*') if p.is_file()}
+    target=next(name.split('-')[1] for name in contents if name.startswith('openai_codex-'))
+    base='0.163.0' if target=='0.174.0' else '1.0.0'
+    binding=fake_environment(tmp_path/'old',{'openai-codex':base,'openai-codex-cli-bin':base,'existing-dependency':'9.0.0'});before={p:p.read_bytes() for p in (tmp_path/'old').rglob('*') if p.is_file()}
     archive=tmp_path/'archive';(archive/'source').mkdir(parents=True)
-    (archive/'source/pyproject.toml').write_text('[project]\ndependencies=["openai-codex>=1,<2"]\n[tool.sapba.codex]\nreviewed_versions=["1.1.0"]\n')
+    (archive/'source/pyproject.toml').write_text('[project]\ndependencies=["openai-codex>=0.147.0"]\n[tool.sapba.codex]\nreviewed_versions=["0.163.0"]\n')
     commands=[]
     class Owned:
         def __init__(self,python):self.python=str(python)
         def run(self,args,**kw):
             commands.append((self.python,args,kw))
             if kw.get('command') and '-m' in kw['command']:fake_environment(Path(kw['command'][-1]),{
-                'openai-codex':'1.1.0','openai-codex-cli-bin':'1.1.0','existing-dependency':'9.0.0'})
+                'openai-codex':target,'openai-codex-cli-bin':target,'existing-dependency':'9.0.0'})
     def capture(path):
         python=env.python_path(path);site=path/'Lib/site-packages'
         return env.capture(path,run=lambda *a,**k:SimpleNamespace(stdout=json.dumps({
             'prefix':str(path),'site':str(site),'base_executable':str(path/'base-python.exe'),'version':'3.fixture'})))
     installer=CodexEnvironmentUpdate(tmp_path,{'environment':binding,'archive':str(archive)},'update_'+'a'*32,
         pipeline=package,owned_factory=Owned,capture=capture)
-    lock=installer.prepare('1.1.0',lambda **v:None)
+    lock=installer.prepare(target,lambda **v:None)
     receipt=installer.install(lock,lambda **v:None)
     assert receipt['activated'] is False
     assert all(p.read_bytes()==value for p,value in before.items())
     assert commands[0][2]['command'][:4]==[binding['python'],'-I','-B','-m']
     assert commands[1][0]!=binding['python'] and '--require-hashes' in commands[1][1]
     assert commands[2][1]==['check']
-    assert 'find_spec' in commands[3][2]['command'][-1] and commands[3][0]==commands[1][0]
+    assert commands[3][2]['command'][-1]=='--origins' and commands[3][0]==commands[1][0]
     assert all(0<kw['seconds']<=300 for _,_,kw in commands)
     assert not (tmp_path/'.local-data/startup-api-current.json').exists()
     with pytest.raises(SDKManagerError,match='SDK maintenance'):installer.install(lock,lambda **v:None)
@@ -124,7 +127,7 @@ def test_target_support_and_project_constraints_fail_before_install(tmp_path):
     (archive/'pyproject.toml').write_text('[project]\ndependencies=["openai-codex==1.0.0"]\n[tool.sapba.codex]\nreviewed_versions=["1.1.0"]\n')
     update=CodexEnvironmentUpdate(tmp_path,{'environment':binding,'archive':str(tmp_path)},'update_'+'a'*32)
     with pytest.raises(SDKManagerError) as error:update._constraints({'openai-codex':'2.0.0'})
-    assert error.value.code=='sdk_target_evidence_required'
+    assert error.value.code=='sdk_platform_dependency_conflict'
     with pytest.raises(SDKManagerError) as error:update._constraints({'openai-codex':'1.1.0'})
     assert error.value.code=='sdk_platform_dependency_conflict'
 
@@ -318,10 +321,10 @@ def test_handoff_uses_bound_interpreter_ports_and_ticket(tmp_path,monkeypatch):
     def create(command,*a):
         assert str(tmp_path/'old/Scripts/python.exe') in command and 'must-not-use' not in command
         assert '--port 9876' in command and '--site-port 5432' in command
-        child['command']=command;ticket=json.loads((area/'handoff.json').read_bytes())
+        child.update(command=command,image=record['base']['environment']['python']);ticket=json.loads((area/'handoff.json').read_bytes())
         identity={k:child[k] for k in ('pid','birth','sid','command')}
         atomic(area/'executor-ready.json',{'ticket_digest':ticket['digest'],'identity':identity})
-        return child['pid']
+        return dict(child)
     monkeypatch.setattr(h,'create_executor',create)
     identity=h.handoff(tmp_path,record)
     accepted=json.loads((area/'executor-accepted.json').read_bytes())

@@ -152,7 +152,7 @@ def record_schema(manifest: dict[str, Any]) -> dict[str, Any]:
 def contract_issues(manifest: dict[str, Any]) -> list[dict[str, str]]:
     try:
         return _contract_issues(manifest)
-    except (TypeError, AttributeError, KeyError, ValueError):
+    except (TypeError, AttributeError, KeyError, ValueError, IndexError):
         return [_issue("contract_definition_missing", "/execution/acceptance", "The business definition has an invalid structure; repair it before acceptance.")]
 
 
@@ -210,9 +210,14 @@ def _contract_issues(manifest: dict[str, Any]) -> list[dict[str, str]]:
     required = set((records.get("items") or {}).get("required") or [])
     if records.get("type") != "array" or not properties:
         add("contract_records_missing", "/execution/outputSchema", "Declare typed canonical records at recordScope.")
-    fields = list(value.get("businessKeys") or []) + list(value.get("facts") or [])
+    fields = list(dict.fromkeys(list(value.get("businessKeys") or []) + list(value.get("facts") or [])))
     if not value.get("businessKeys"):
         add("contract_keys_missing", base + "/businessKeys", "Declare stable business keys.")
+    blank = value.get("blankBusinessKeyFields", [])
+    if (not isinstance(blank, list) or not set(blank) <= set(value.get("businessKeys") or [])
+            or (blank and not set(value["businessKeys"]).difference(blank))):
+        add("contract_blank_keys_invalid", base + "/blankBusinessKeyFields",
+            "Only explicit optional dimensions of a composite key can be blank.")
     for name in fields:
         schema = properties.get(name) or {}
         types = schema.get("type")
@@ -251,8 +256,28 @@ def _contract_issues(manifest: dict[str, Any]) -> list[dict[str, str]]:
     for name, rule in (value.get("metricInvariants") or {}).items():
         if name not in (value.get("metrics") or []) or not isinstance(rule, dict) or rule.get("operation") not in {"count_records", "sum"}:
             add("contract_invariant_invalid", base + "/metricInvariants/" + name, "Only count_records and sum of a declared numeric record field are supported.")
-        elif rule["operation"] == "sum" and (rule.get("field") not in fields or (properties.get(rule.get("field")) or {}).get("type") != "integer"):
-            add("contract_invariant_invalid", base + "/metricInvariants/" + name, "The summed field must be a declared numeric record field.")
+        elif rule["operation"] == "sum":
+            field, unit = rule.get("field"), rule.get("unitField")
+            decimal = (field in (value.get("decimalFields") or []) and name in (value.get("decimalMetricIds") or [])
+                       and unit in fields and unit in (value.get("unitFields") or [])
+                       and properties.get(unit, {}).get("type") == "string"
+                       and properties.get(field, {}).get("type") == "string")
+            if field not in fields or not (decimal or (not unit and properties.get(field, {}).get("type") == "integer")):
+                add("contract_invariant_invalid", base + "/metricInvariants/" + name, "Declare the numeric field and unit for decimal sums.")
+    if (manifest.get("authoring") or {}).get("conversion", {}).get("status") == "converted":
+        from .converted_query import acceptance_definition, output_properties
+        steps = execution.get("steps") or []
+        recipe = steps[-1].get("recipe", {}) if steps else {}
+        if not recipe.get("typed_records"):
+            add("contract_conversion_upgrade_required", base, "请重新转换以生成完整的验收定义。")
+        else:
+            expected = acceptance_definition(recipe, steps[:-1])
+            if (any(value.get(k) != v for k, v in expected.items())
+                    or value.get("requiredLimitations") != ["source_completeness_not_overstated"]
+                    or root != output_properties(recipe)):
+                add("contract_conversion_changed", base, "验收定义、类型或计量单位与已核实的转换规则不一致。")
+            if len(recipe["sources"]) != 1:
+                add("contract_record_grain_ambiguous", base, "多来源明细需要明确统一的行粒度和跨来源行键。")
     return issues
 
 
@@ -295,6 +320,7 @@ def normalized_issues(value: dict[str, Any], contract: dict[str, Any]) -> list[d
     if not isinstance(records, list):
         return [_issue("contract_records_missing", "/records", "Canonical records must be an array.")]
     keys = contract.get("business_keys") or []
+    blank = set(contract.get("blank_business_key_fields") or [])
     seen = set()
     for i, row in enumerate(records):
         if not isinstance(row, dict):
@@ -304,7 +330,8 @@ def normalized_issues(value: dict[str, Any], contract: dict[str, Any]) -> list[d
             if name not in row or not Draft202012Validator(schema).is_valid(row[name]):
                 issues.append(_issue("contract_field_invalid", f"/records/{i}/{name}", "Missing field, wrong type or undeclared business-state value."))
         key = tuple("" if row.get(name) is None else str(row[name]) for name in keys)
-        if not all(key) or key in seen:
+        if (any(row.get(k) is None or (not text.strip() and (k not in blank or text != ""))
+                for k, text in zip(keys, key)) or not any(key) or key in seen):
             issues.append(_issue("contract_business_key_invalid", f"/records/{i}", "Business keys must be present and unique."))
         seen.add(key)
     metrics = value.get("metrics") or {}
@@ -318,7 +345,19 @@ def normalized_issues(value: dict[str, Any], contract: dict[str, Any]) -> list[d
         expected = len(records) if rule.get("operation") == "count_records" else None
         if rule.get("operation") == "sum":
             values = [row.get(rule.get("field")) for row in records if isinstance(row, dict)]
-            if all(isinstance(item, (int, float)) and not isinstance(item, bool) for item in values):
+            if rule.get("unitField"):
+                from decimal import Decimal, localcontext
+                from .numeric_aggregation import number
+                try:
+                    units = {r.get(rule["unitField"]) for r in records if isinstance(r, dict)}
+                    if len(units) == 1 and all(isinstance(u, str) and u and u.strip() == u for u in units):
+                        with localcontext() as ctx:
+                            ctx.prec = 60 + len(str(len(values)))
+                            expected = sum((number(v) for v in values), Decimal(0))
+                            actual = number(actual)
+                except (ValueError, TypeError, ArithmeticError):
+                    expected = None
+            elif all(isinstance(item, (int, float)) and not isinstance(item, bool) for item in values):
                 expected = sum(values)
         if expected is None or actual != expected:
             issues.append(_issue("contract_metric_invariant_failed", "/metrics/" + name, "The metric does not match its declared record-count or sum invariant."))
@@ -391,6 +430,13 @@ def readiness(manifest: dict[str, Any], revision: int, *, result: dict[str, Any]
     if not issues and result is not None:
         try:
             normalize_fixed(result, compile_contract(manifest))
+            if (manifest.get("authoring") or {}).get("conversion", {}).get("status") == "converted":
+                from .converted_query import verify_trial
+                try:
+                    verify_trial(manifest, result)
+                except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+                    issues.append(_issue("contract_conversion_evidence_invalid", "/workflow_output",
+                                         "转换后输出、展示引用与当前试运行取数不一致，请核对后重新试运行。"))
         except BusinessContractError as exc:
             issues.extend(exc.issues)
     return {"contract_version": contract.get("contractVersion"), "revision": revision,

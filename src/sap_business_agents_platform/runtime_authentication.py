@@ -34,6 +34,18 @@ def error(code: str, **detail: Any) -> SDKManagerError:
 
 
 def unconfirmed_error(provider, account):
+    if (provider == 'workbuddy' and account.get('status') == 'check_failed'
+            and account.get('failure_code') == 'runtime_authentication_check_timeout'):
+        diagnosis = account.get('last_check_diagnostic') or {}
+        stage = diagnosis.get('phase')
+        installing = stage == 'verifying_installation'
+        return SDKManagerError(
+            'WorkBuddy authentication timed out while verifying the installation.' if installing
+            else 'WorkBuddy authentication check timed out.',
+            code='runtime_authentication_check_timeout',
+            detail={'phase': stage if stage in {'preparing','starting_official_process',
+                    'waiting_official_result','verifying_installation'} else 'official_check',
+                    'cleanup_complete': diagnosis.get('cleanup_complete') is True})
     code = ('workbuddy_authentication_confirmation_required'
             if provider == 'workbuddy' and account.get('failure_code') == 'workbuddy_authentication_confirmation_required'
             else 'runtime_authentication_check_required')
@@ -298,6 +310,27 @@ class RuntimeAuthenticationService:
                 raise error("runtime_authentication_binding_invalid")
             if (revision is not None and revision != account["revision"]) or (revision is None and account["revision"]):
                 raise error("runtime_authentication_binding_changed")
+
+    async def verify_input_resume(self, snapshot):
+        """One user-initiated check, never a retry loop or a new binding."""
+        provider = 'workbuddy'
+        with self.lock:
+            self.assert_binding(provider, snapshot, require_authenticated=False)
+            account = self._account(provider)
+            retry_timeout = (account.get('status') == 'check_failed'
+                             and account.get('failure_code') == 'runtime_authentication_check_timeout')
+            if not retry_timeout:
+                self.assert_binding(provider, snapshot)
+            if retry_timeout and (account.get('last_check_diagnostic') or {}).get('cleanup_complete') is not True:
+                raise error('runtime_authentication_cleanup_pending')
+            needed = retry_timeout or not self._observation_current(provider) or provider in self.checking
+        if needed:
+            await self.check(provider)
+        with self.lock:
+            self.assert_binding(provider, snapshot)
+            account = self._account(provider)
+            if account.get('authenticated') is not True or not self._observation_current(provider):
+                raise unconfirmed_error(provider, account)
 
     def bind(self, provider, snapshot):
         with self.lock:

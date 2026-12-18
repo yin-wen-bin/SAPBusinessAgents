@@ -1,5 +1,16 @@
 /** View-only navigation. Never owns or infers Runtime execution permission. */
-type Runtime = { provider_id: string; name?: Record<string, string>; provider_implemented?: boolean; platform_supported?: boolean; enabled?: boolean | null; default_model_id?: string; blockers?: string[]; authentication?: { operation?: { status?: string }; failure_code?: string }; status_refresh?: { stale?: boolean } };
+type Runtime = {
+  provider_id: string;
+  name?: Record<string, string>;
+  provider_implemented?: boolean;
+  platform_supported?: boolean;
+  current_version?: string;
+  service_site?: string;
+  enabled?: boolean | null;
+  default_model_id?: string;
+  display_status?: { last_confirmed_enabled?: boolean };
+  authentication?: { operation?: { status?: string }; failure_code?: string };
+};
 export function runtimeGroups(items: Runtime[], currentDefault: string | null, previous = new Map<string, boolean>()) {
   return items.map(item => {
     const knownOther = item.provider_implemented === false || item.platform_supported === false;
@@ -15,27 +26,64 @@ export function initializeSettingsNavigation() {
   const shell: HTMLElement = found;
   const zh = shell.dataset.locale === "zh";
   const text = (cn: string, en: string) => zh ? cn : en;
-  const tabs = shell.querySelector<HTMLElement>("[data-runtime-tabs]")!;
-  const picker = shell.querySelector<HTMLSelectElement>("[data-runtime-picker]")!;
-  const more = shell.querySelector<HTMLSelectElement>("[data-runtime-more]")!;
+  const list = shell.querySelector<HTMLElement>("[data-runtime-list]")!;
   const others = shell.querySelector<HTMLElement>("[data-other-runtimes]")!;
   const previous = new Map<string, boolean>();
   let items: Runtime[] = [], currentDefault: string | null = null;
   let active = new URL(location.href).searchParams.get("provider") || "";
   let section = new URL(location.href).searchParams.get("section") === "history" ? "history" : "runtime";
-  let signature = "";
-  const name = (item: Runtime) => item.name?.[shell.dataset.locale!] || item.name?.en || item.provider_id;
-  const label = (item: Runtime) => {
-    const operation = item.authentication?.operation?.status;
-    const panel = shell.querySelector<HTMLElement>(`[data-provider-panel="${CSS.escape(item.provider_id)}"]`);
-    const activity = panel?.dataset.updateActivity || panel?.dataset.activity;
-    const status = activity || (operation && ["queued", "running", "waiting_authentication", "cancelling", "cleanup_pending"].includes(operation) ? text("操作进行中", "Operation in progress") : item.authentication?.failure_code ? text("需处理", "Needs attention") : item.enabled === true ? text("已启用", "Enabled") : item.enabled === false ? text("已停用", "Disabled") : text("待核对", "Not confirmed"));
-    return `${name(item)} · ${status}${item.provider_id === currentDefault ? text(" · 系统默认", " · System default") : ""}`;
-  };
+  let collapsed = history.state?.settingsCollapsed === true;
+  const rows = new Map<string, HTMLElement>();
+  const names = new Map([["workbuddy", "WorkBuddy"], ["codex", "Codex"]]);
+  function updateRow(item: Runtime, row: HTMLElement) {
+    const id = item.provider_id;
+    const panel = row.querySelector<HTMLElement>("[data-provider-panel]")!;
+    const open = id === active && !collapsed;
+    const auth = item.authentication;
+    const last = item.display_status?.last_confirmed_enabled;
+    const status = item.enabled === true ? text("已启用", "Enabled") : item.enabled === false
+      ? text("已停用", "Disabled") : last === true ? text("上次已启用，待核对", "Last enabled, pending verification")
+      : last === false ? text("上次已停用，待核对", "Last disabled, pending verification")
+      : text("启用状态待核对", "Enablement pending");
+    const site = item.service_site === "china" ? text("国内站", "China") :
+      item.service_site === "international" ? text("国际站", "International") : "";
+    const operation = auth?.operation?.status;
+    const activity = panel.dataset.updateActivity || panel.dataset.activity ||
+      (operation && ["queued", "running", "waiting_authentication", "cancelling", "cleanup_pending"].includes(operation)
+        ? text("操作进行中", "Operation in progress") : auth?.failure_code ? text("需处理", "Needs attention")
+        : panel.dataset.dirty === "true" && !open ? text("有未保存的更改", "Unsaved changes") : "");
+    const unavailable = item.provider_implemented === false ? text("尚未接入", "Not integrated")
+      : item.platform_supported === false ? text("当前平台不支持", "Platform unsupported") : "";
+    const label = names.get(id) || item.name?.[zh ? "zh" : "en"] || item.name?.en || id;
+    function write(selector: string, value: string) {
+      const node = row.querySelector<HTMLElement>(selector)!;
+      if (node.textContent !== value) node.textContent = value;
+      return node;
+    }
+    write("[data-runtime-name]", label);
+    write("[data-runtime-status]", unavailable || [status, site, panel.dataset.login].filter(Boolean).join(" · "));
+    write(".environment-model strong", item.default_model_id || text("尚未设置", "Not set"));
+    write(".environment-meta", panel.dataset.effort || (item.current_version ? "SDK " + item.current_version : text("版本待核对", "Version pending")));
+    write(".environment-activity", activity).hidden = !activity;
+    row.querySelector<HTMLElement>(".environment-state svg")!.toggleAttribute("hidden", !!unavailable || item.enabled !== true || panel.dataset.authenticated !== "true");
+    row.querySelector<HTMLElement>(".environment-default")!.hidden = id !== currentDefault;
+    const expand = row.querySelector<HTMLButtonElement>("[data-expand]")!;
+    expand.hidden = open;
+    expand.setAttribute("aria-label", text("展开设置", "Edit settings") + " · " + label);
+    expand.setAttribute("aria-expanded", String(open));
+    row.querySelector<HTMLElement>("[data-reread]")!.hidden = !open || !!unavailable;
+    row.classList.toggle("is-expanded", open);
+    row.classList.toggle("is-unavailable", !!unavailable);
+    const toggle = row.querySelector<HTMLButtonElement>("[data-runtime-tab]")!;
+    toggle.setAttribute("aria-expanded", String(open));
+    toggle.setAttribute("aria-controls", panel.id);
+    panel.hidden = !open;
+  }
   function updateURL(push = false) {
     const url = new URL(location.href); url.searchParams.set("section", section);
     if (active) url.searchParams.set("provider", active); else url.searchParams.delete("provider");
-    if (url.href !== location.href) history[push ? "pushState" : "replaceState"]({}, "", url);
+    if (url.href !== location.href || Boolean(history.state?.settingsCollapsed) !== collapsed)
+      history[push ? "pushState" : "replaceState"]({...history.state, settingsCollapsed: collapsed}, "", url);
     document.querySelectorAll<HTMLAnchorElement>("[data-language-link]").forEach(link => {
       const alternate = new URL(link.href); alternate.search = url.search; link.href = alternate.href;
     });
@@ -43,66 +91,72 @@ export function initializeSettingsNavigation() {
       const target = new URL(url); target.searchParams.set("section", link.dataset.settingsSection!); link.href = target.href;
     });
   }
-  function choose(provider: string, push = true) {
-    active = provider; section = "runtime"; updateURL(push); display();
-    requestRead();
-  }
   function requestRead() {
-    if (section === "runtime" && active) document.dispatchEvent(new CustomEvent("sapba:settings-read", {detail: {provider: active}}));
+    if (!collapsed && section === "runtime" && active)
+      document.dispatchEvent(new CustomEvent("sapba:settings-read", {detail: {provider: active}}));
   }
   function display() {
+    const grouped = runtimeGroups(items, currentDefault, previous);
     if (items.length && !items.some(item => item.provider_id === active)) {
-      active = items.find(item => item.provider_id === currentDefault)?.provider_id || runtimeGroups(items, currentDefault, previous).find(entry => entry.main)?.item.provider_id || items[0].provider_id;
+      active = items.find(item => item.provider_id === currentDefault)?.provider_id || grouped.find(entry => entry.main)?.item.provider_id || items[0].provider_id;
     }
     updateURL();
     shell.querySelectorAll<HTMLElement>("[data-settings-pane]").forEach(pane => { pane.hidden = pane.dataset.settingsPane !== section; });
-    shell.querySelectorAll<HTMLElement>("[data-settings-section]").forEach(link => { if (link.dataset.settingsSection === section) link.setAttribute("aria-current", "page"); else link.removeAttribute("aria-current"); });
-    shell.querySelectorAll<HTMLElement>("[data-provider-panel]").forEach(panel => { panel.hidden = panel.dataset.providerPanel !== active; });
-    const grouped = runtimeGroups(items, currentDefault, previous);
-    const main = grouped.filter(entry => entry.main).map(entry => entry.item);
-    const secondary = grouped.filter(entry => !entry.main).map(entry => entry.item);
-    const nextSignature = JSON.stringify([main.map(item => [item.provider_id, label(item)]), secondary.map(item => [item.provider_id, label(item)]), active]);
-    if (nextSignature !== signature) {
-      const focusId = (document.activeElement as HTMLElement)?.dataset.runtimeTab;
-      signature = nextSignature;
-      tabs.replaceChildren(); picker.replaceChildren(); more.replaceChildren(); others.replaceChildren();
-      const direct = main.length > 4 ? main.slice(0, 3) : main;
-      for (const item of direct) {
-        const button = document.createElement("button"); button.type = "button"; button.textContent = label(item);
-        button.dataset.runtimeTab = item.provider_id; button.id = `runtime-tab-${item.provider_id}`;
-        button.setAttribute("role", "tab"); button.setAttribute("aria-selected", String(item.provider_id === active)); button.setAttribute("aria-controls", `runtime-panel-${item.provider_id}`);
-        button.tabIndex = item.provider_id === active || !direct.some(entry => entry.provider_id === active) && item === direct[0] ? 0 : -1;
-        button.addEventListener("click", () => choose(item.provider_id)); tabs.append(button);
-      }
-      function option(item: Runtime, select: HTMLSelectElement) { const opt = document.createElement("option"); opt.value = item.provider_id; opt.textContent = label(item); select.append(opt); }
-      for (const item of [...main, ...secondary]) option(item, picker);
-      const placeholder = document.createElement("option"); placeholder.value = ""; placeholder.textContent = text("更多 Runtime", "More runtimes"); more.append(placeholder);
-      for (const item of main.slice(direct.length)) option(item, more);
-      more.parentElement!.hidden = main.length <= 4;
-      for (const item of secondary) {
-        const button = document.createElement("button"); button.type = "button"; button.textContent = `${label(item)} — ${item.provider_implemented === false ? text("尚未接入", "Not integrated") : text("当前平台不支持", "Platform unsupported")}`;
-        button.addEventListener("click", () => choose(item.provider_id)); others.append(button);
-      }
-      (others.closest("details") as HTMLDetailsElement).hidden = !secondary.length;
-      if (focusId) tabs.querySelector<HTMLButtonElement>(`[data-runtime-tab="${CSS.escape(focusId)}"]`)?.focus();
+    shell.querySelectorAll<HTMLElement>("[data-settings-section]").forEach(link => {
+      if (link.dataset.settingsSection === section) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    });
+    for (const row of rows.values()) row.hidden = !items.some(item => item.provider_id === row.dataset.environment);
+    for (const {item, main} of grouped) {
+      const row = rows.get(item.provider_id);
+      if (!row) continue;
+      const parent = main ? list : others;
+      if (parent !== row.parentElement) parent.append(row);
+      updateRow(item, row);
     }
-    picker.value = active; more.value = main.slice(main.length > 4 ? 3 : main.length).some(item => item.provider_id === active) ? active : "";
-    document.dispatchEvent(new CustomEvent("sapba:settings-select", {detail: {provider: active, section}}));
+    const details = others.closest("details")!;
+    details.hidden = !grouped.some(entry => !entry.main);
+    if (!collapsed && grouped.some(entry => !entry.main && entry.item.provider_id === active)) details.open = true;
+    document.dispatchEvent(new CustomEvent("sapba:settings-select", {detail: {provider: active, section, collapsed}}));
   }
-  tabs.addEventListener("keydown", event => {
-    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-    const buttons = [...tabs.querySelectorAll<HTMLButtonElement>("[role=tab]")]; if (!buttons.length) return;
-    const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
-    const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : (index + (event.key === "ArrowRight" ? 1 : -1) + buttons.length) % buttons.length;
-    event.preventDefault(); choose(buttons[next].dataset.runtimeTab!); tabs.querySelector<HTMLButtonElement>(`[data-runtime-tab="${CSS.escape(active)}"]`)?.focus();
-  });
-  picker.addEventListener("change", () => choose(picker.value)); more.addEventListener("change", () => { if (more.value) choose(more.value); });
+  for (const group of [list, others]) {
+    group.addEventListener("click", event => {
+      const button = (event.target as Element).closest<HTMLButtonElement>("[data-expand],[data-runtime-tab],[data-reread]");
+      if (!button) return;
+      if (button.hasAttribute("data-reread")) { requestRead(); return; }
+      const row = button.closest<HTMLElement>("[data-environment]")!;
+      const id = row.dataset.environment!;
+      collapsed = id === active && !collapsed;
+      active = id;
+      updateURL(true); display(); requestRead();
+      const toggle = row.querySelector<HTMLButtonElement>("[data-runtime-tab]")!;
+      if (button.hidden) toggle.focus({preventScroll:true});
+      if (!collapsed && (row.getBoundingClientRect().top < 0 || row.getBoundingClientRect().top > innerHeight / 2))
+        row.scrollIntoView({block:"start"});
+    });
+    group.addEventListener("keydown", event => {
+      if (!["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+      const buttons = [...group.querySelectorAll<HTMLButtonElement>("[data-environment]:not([hidden]) [data-runtime-tab]")];
+      const index = buttons.indexOf(event.target as HTMLButtonElement);
+      if (index < 0) return;
+      const direction = ["ArrowDown","ArrowRight"].includes(event.key) ? 1 : -1;
+      const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : (index + direction + buttons.length) % buttons.length;
+      event.preventDefault(); buttons[next].focus();
+    });
+  }
   shell.querySelectorAll<HTMLAnchorElement>("[data-settings-section]").forEach(link => link.addEventListener("click", event => {
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     event.preventDefault(); section = link.dataset.settingsSection!; updateURL(true); display(); requestRead();
   }));
-  window.addEventListener("popstate", () => { const params = new URL(location.href).searchParams; active = params.get("provider") || ""; section = params.get("section") === "history" ? "history" : "runtime"; display(); requestRead(); });
-  document.addEventListener("sapba:settings-state", ((event: CustomEvent) => { items = event.detail.items; currentDefault = event.detail.defaultProviderId; display(); }) as EventListener);
-  document.addEventListener("sapba:settings-activity", () => display());
+  window.addEventListener("popstate", () => { collapsed = history.state?.settingsCollapsed === true; const params = new URL(location.href).searchParams; active = params.get("provider") || ""; section = params.get("section") === "history" ? "history" : "runtime"; display(); requestRead(); });
+  document.addEventListener("sapba:settings-state", ((event: CustomEvent) => {
+    for (const row of shell.querySelectorAll<HTMLElement>("[data-environment]")) rows.set(row.dataset.environment!, row);
+    items = event.detail.items; currentDefault = event.detail.defaultProviderId; display(); }) as EventListener);
+  document.addEventListener("sapba:settings-activity", () => {
+    for (const item of items) {
+      const row = rows.get(item.provider_id);
+      if (row) updateRow(item, row);
+    }
+  });
   display(); document.dispatchEvent(new CustomEvent("sapba:settings-request-state"));
 }

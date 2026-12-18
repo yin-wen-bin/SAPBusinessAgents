@@ -1,4 +1,6 @@
 import type { AgentValidation, Locale } from "./types";
+import { isTrialReviewMode, validTrialReviewReceipt } from "../../scripts/agent-presentation.mjs";
+import { reviewRuntimeLabel } from "./agentDraft.ts";
 
 const STATUS_LABELS: Record<string, Record<Locale, string>> = {
   "Live-tested design": { zh: "已完成真机验证的设计", en: "Live-tested design" },
@@ -65,6 +67,12 @@ export const validationLabel = (value: string, locale: Locale): string => {
 
 export const statusLabel = (status: string, locale: Locale, validation?: AgentValidation) => {
   if (validation?.verdict === "PASS" && validation.documentationReuse) return locale === "zh" ? "复用原版本验收" : "Original acceptance reused";
+  if (validation?.verdict === "PASS" && isTrialReviewMode(validation.acceptanceMode)) {
+    if (!validTrialReviewReceipt(validation)) return locale === "zh" ? "审阅凭证待核对" : "Review receipt needs verification";
+    const reviewer = validation.acceptanceMode === "codex_trial_review" ? "Codex"
+      : reviewRuntimeLabel({ provider_id: validation.reviewProvider, model: validation.reviewModel });
+    return (locale === "zh" ? "试运行审阅通过" : "Trial review passed") + " · " + reviewer;
+  }
   if (validation?.verdict === "PASS" && validation.acceptanceMode === "three_stage") {
     return locale === "zh" ? "三级验收通过" : "Three-stage acceptance passed";
   }

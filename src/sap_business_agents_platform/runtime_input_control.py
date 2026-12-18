@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 
 VERSION = 2
@@ -14,6 +15,46 @@ TOOLS = (
                      "properties": {"question": {"type": "string", "minLength": 1, "maxLength": 2000}}}},
 )
 NAMES = frozenset(t["name"] for t in TOOLS)
+
+
+def choice_groups(question):
+    """Parse displayed labels, not prose, amounts or e.g. 'special stock O)'."""
+    markers = list(re.finditer(r"(?:^|[；;：:。?？]\s*|(?<=\s))([A-Z])[)）.、]\s*", question, re.M))
+    groups = []
+    for i, marker in enumerate(markers):
+        key = marker[1]
+        if key == "A":
+            groups.append({})
+        if not groups:
+            continue
+        if key != chr(65 + len(groups[-1])):
+            return []
+        end = markers[i+1].start() if i+1 < len(markers) else None
+        label = question[marker.end():end].strip(" \n；;。?？")
+        if i+1 < len(markers) and markers[i+1][1] == "A":
+            label = re.split(r"\n\s*\d+[.、)）]", label, maxsplit=1)[0].strip()
+        if not label:
+            return []
+        groups[-1][key] = label
+    return groups if groups and all(len(g) >= 2 for g in groups) else []
+
+
+def bind_choices(question, answer):
+    groups = choice_groups(question)
+    value = answer.strip().upper()
+    if len(groups) == 1 and value in groups[0]:
+        keys = [value]
+    elif groups and re.fullmatch(r"\d+\s*[:：]\s*[A-Z](?:\s*[;；,，]\s*\d+\s*[:：]\s*[A-Z])*", value):
+        pairs = re.findall(r"(\d+)\s*[:：]\s*([A-Z])", value)
+        if [i for i, _ in pairs] != [str(i+1) for i in range(len(groups))]:
+            return []
+        keys = [k for _, k in pairs]
+    else:
+        return []
+    if not all(k in g for k, g in zip(keys, groups)):
+        return []
+    return [{"question_index": i, "key": k, "label": g[k]}
+            for i, (k,g) in enumerate(zip(keys,groups), 1)]
 
 
 class InputControlError(ValueError):
@@ -52,6 +93,8 @@ def request(store, run_id, name, arguments):
         run = db.execute("SELECT status,cancel_requested FROM runs WHERE run_id=?", (run_id,)).fetchone()
         if state.get("terminal_protocol") != VERSION or not run or run[1] or run[0] in {"completed", "failed", "cancelled", "inconclusive"}:
             raise InputControlError("input_request_not_authorized")
+        if state.get("submitted_report"):
+            raise InputControlError("report_already_submitted")
         if name == "request_secure_receipt_reference" and state.get("acceptance_spec") is not None:
             raise InputControlError("acceptance_secure_input_unavailable")
         prior = state.get("input_control") or {}
@@ -142,6 +185,12 @@ def resume(store, run_id, *, request_id, value, sensitive, protector, dispositio
             text = "A bank receipt reference was supplied through the protected input channel."
         else:
             text = value.strip()
+            groups = choice_groups(item["question"])
+            selected = bind_choices(item["question"], text)
+            if len(groups) > 1 and not selected and re.fullmatch(r"[a-zA-Z]", text):
+                raise InputControlError("input_choice_ambiguous")
+            if selected:
+                item["selections"] = selected
         from .runtime_query_clock import resume_wait, now
         resume_wait(state, now())
         item.update(status="consumed", consumed_at=utc_now(), resolution="processing",

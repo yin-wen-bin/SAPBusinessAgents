@@ -97,6 +97,7 @@ class HarnessOutcome:
     extension_count: int = 0
     extension_reasons: list[str] = field(default_factory=list)
     deadline_phase: str = "querying"
+    runtime_failure: dict[str, Any] | None = None
 
 
 class AcceptanceReportValidationError(RuntimeError):
@@ -225,7 +226,8 @@ class HarnessToolBroker:
         state = self.store.get_harness_state(run_id)
         runtime = self.store.get_run(run_id).runtime
         expected = freeze_report(run_id, self._run_request_digest(run_id, state),
-            runtime.model_dump(mode="json") if runtime else None, state.get("acceptance_spec"))
+            runtime.model_dump(mode="json") if runtime else None, state.get("acceptance_spec"),
+            platform_delivery=self._platform_report_delivery(state))
         from .runtime_legacy_protocol import supported
         saved = state.get("report_contract") or {}
         if state.get("terminal_protocol", 1) == 1 and supported(saved.get("checker_binding")):
@@ -238,6 +240,12 @@ class HarnessToolBroker:
         if reference != state.get("report_contract_file"):
             raise ReportContractError()
         return expected
+
+    @staticmethod
+    def _platform_report_delivery(state):
+        from .runtime_report_contract import DELIVERY
+        return (state.get("report_delivery_protocol") == DELIVERY and state.get("terminal_protocol") == 2
+                and state.get("acceptance_spec") is None and not state.get("acceptance_direct_baseline"))
 
     def open_session(self, run_id: str) -> str:
         self._closed_runs.discard(run_id)
@@ -273,7 +281,8 @@ class HarnessToolBroker:
             )
         runtime = self.store.get_run(run_id).runtime
         contract = freeze_report(run_id, self._run_request_digest(run_id, state),
-            runtime.model_dump(mode="json") if runtime else None, state.get("acceptance_spec"))
+            runtime.model_dump(mode="json") if runtime else None, state.get("acceptance_spec"),
+            platform_delivery=self._platform_report_delivery(state))
         previous_contract = state.get("report_contract")
         if previous_contract and previous_contract.get("request_digest") == contract["request_digest"]:
             contract = self.report_contract(run_id)  # Never silently upgrade a running binding.
@@ -658,21 +667,19 @@ class HarnessToolBroker:
             self.store.append_event(run_id, "tool_denied", {"tool": tool_name[:80], "code": code})
             return {"ok": False, "code": code}
         from .runtime_input_control import NAMES, pending, request as request_input, InputControlError
+        submitted = self.store.get_harness_state(run_id).get("submitted_report")
+        if submitted and tool_name != "sap_final_report_validate":
+            return {"ok": False, "code": "report_already_submitted"}
         if pending(self.store, run_id) and tool_name not in NAMES:
             return {"ok": False, "code": "input_request_pending"}
         if tool_name in NAMES:
             if self.review_deadline(run_id)["deadline_phase"] == "deadline_exceeded":
                 return {"ok": False, "code": "harness_deadline_exceeded"}
             try:
-                return request_input(self.store, run_id, tool_name, arguments)
-            except InputControlError as exc:
-                return {"ok": False, "code": exc.code}
-        from .runtime_input_control import NAMES, pending, request as request_input, InputControlError
-        if pending(self.store, run_id) and tool_name not in NAMES:
-            return {"ok": False, "code": "input_request_pending"}
-        if tool_name in NAMES:
-            try:
-                return request_input(self.store, run_id, tool_name, arguments)
+                # Native callbacks attach transport identity to every tool.
+                # Validate the control's business arguments independently.
+                payload = {key: value for key, value in arguments.items() if key != "tool_call_id"}
+                return request_input(self.store, run_id, tool_name, payload)
             except InputControlError as exc:
                 return {"ok": False, "code": exc.code}
         stopped = report_stop_state(self.store.get_harness_state(run_id))
@@ -784,6 +791,8 @@ class HarnessToolBroker:
             prior_id = next((call for call in calls if call.get("call_id") == call_id), None)
             if prior_id is not None and prior_id.get("request_hash") != request_hash:
                 return {"ok": False, "code": "harness_tool_call_conflict"}
+            if submitted and (call_id != submitted.get("call_id") or request_hash != submitted.get("request_hash")):
+                return {"ok": False, "code": "report_already_submitted"}
         if tool_name not in {"sap_money_aggregate", "sap_final_report_validate"}:
             prior_id = next((call for call in calls if call.get('call_id') == call_id), None)
             salted = hashlib.sha256(f'{request_hash}:{call_id}'.encode()).hexdigest()
@@ -865,8 +874,11 @@ class HarnessToolBroker:
             tool_name=tool_name,
             request_hash=request_hash,
             safe_input=safe_input,
+            **({"before_final_submission": True} if report_contract.get("delivery_protocol") else {}),
         )
         if existing is not None:
+            if existing.get("submission_closed"):
+                return {"ok": False, "code": "report_already_submitted"}
             if existing.get("status") in {"completed", "failed"} and isinstance(
                 existing.get("output"), dict
             ):
@@ -974,12 +986,20 @@ class HarnessToolBroker:
                         message='Plan correction stalled. No new external reads; report preserved evidence and gaps.')
             elif output.get('ok') is True:
                 self.store.update_harness_state(run_id, {'plan_convergence': None})
-        self.store.complete_harness_tool_call(
-            call_id,
-            status=status,
-            output=_stored_tool_output(tool_name, output),
-            evidence_ref=evidence_ref,
-        )
+        committed = False
+        if (status == "completed" and tool_name == "sap_final_report_validate"
+                and report_contract.get("delivery_protocol") and "delivery" in arguments):
+            from .runtime_report_delivery import commit
+            try:
+                output = commit(self, run_id, call_id, request_hash, report_contract, output, arguments["delivery"])
+                committed = True
+            except (ValueError, ToolAdmissionError) as exc:
+                status = "failed"
+                output = {"ok": False, "report_validated": False,
+                          "code": getattr(exc, "code", "report_delivery_binding_invalid")}
+        if not committed:
+            self.store.complete_harness_tool_call(call_id, status=status,
+                output=_stored_tool_output(tool_name, output), evidence_ref=evidence_ref)
         self.store.append_event(
             run_id,
             "tool_completed" if status == "completed" else "tool_failed",
@@ -1244,6 +1264,10 @@ class HarnessToolBroker:
             }
             if sample_context is None and raw.get("source_semantics"):
                 response["source_semantics"] = raw["source_semantics"]
+            if (self._platform_report_delivery(self.store.get_harness_state(run_id))
+                    and not plan.get("steps") and response["ok"] is True):
+                response["_direct_read"] = {key: plan.get(key) for key in
+                    ("service_name", "odata_version", "entity_set", "http_method")}
             if business_advisories:
                 response["advisories"] = business_advisories
             return response
@@ -1609,7 +1633,7 @@ class HarnessToolBroker:
             definition=(state.get('acceptance_spec') or {}).get('source_semantics'),
             configurations=self._configuration_proofs(run_id))
 
-    def _check_money_report(self, run_id, presentation):
+    def _check_money_report(self, run_id, presentation, *, aggregations=()):
         from .runtime_money import report_issues, reject, monetary_request
         state = self.store.get_harness_state(run_id)
         required = monetary_request(self.store.get_run(run_id).query) or any(
@@ -1617,7 +1641,7 @@ class HarnessToolBroker:
             metric.currency for block in presentation.blocks for metric in block.metrics)
         if presentation.schema_version == '2.0':
             from .report_verification import verify
-            issues, status, verification = verify(self, run_id, presentation, required=required)
+            issues, status, verification = verify(self, run_id, presentation, required=required, aggregations=aggregations)
             if presentation.verification is not None and presentation.verification != verification:
                 issues.append({'code': 'verification_claim_invalid', 'path': '/verification', 'constraint': 'platform_derived_status'})
             presentation.verification = verification
@@ -2264,7 +2288,15 @@ class HarnessToolBroker:
             presentation = RunPresentation.model_validate(report, strict=True)
         except ValidationError as exc:
             issues.extend(schema_feedback(report, exc.errors(include_url=False, include_input=False)))
-        if set(arguments) - {"report", "acceptance_projection", "tool_call_id"}:
+        platform_delivery = self._platform_report_delivery(self.store.get_harness_state(run_id))
+        if platform_delivery and "delivery" in arguments:
+            from .runtime_report_delivery import disposition
+            try:
+                disposition(arguments["delivery"])
+            except ValueError:
+                issues.append({"code": "report_delivery_disposition_invalid", "path": "/delivery",
+                    "repair_action": "Use completed with no gaps, or inconclusive with the specific unresolved gaps."})
+        if set(arguments) - {"report", "acceptance_projection", "tool_call_id"} - ({"delivery", "aggregations"} if platform_delivery else set()):
             issues.append({"code": "acceptance_report_schema_invalid", "path": "/<unknown>",
                 "constraint": "extra_forbidden", "expected": "declared_arguments_only", "actual_type": "object",
                 "repair_action": "Remove undeclared tool arguments; do not change the business report."})
@@ -2277,7 +2309,12 @@ class HarnessToolBroker:
         spec = state.get("acceptance_spec")
         source_contexts, reassessment = self.source_reassessment(run_id)
         if presentation is not None:
-            money_issues, money_status = self._check_money_report(run_id, presentation)
+            aggregations = arguments.get("aggregations", ())
+            if "aggregations" in arguments and (not platform_delivery or presentation.schema_version != "2.0"
+                    or not isinstance(aggregations, list) or not aggregations):
+                issues.append({"code": "aggregate_request_invalid", "path": "/aggregations"})
+                aggregations = ()
+            money_issues, money_status = self._check_money_report(run_id, presentation, aggregations=aggregations)
             issues.extend(money_issues)
             if presentation.financial_verification not in {'not_requested', money_status}:
                 from .runtime_money import verification_details
@@ -2364,7 +2401,7 @@ class HarnessToolBroker:
             "_validated_acceptance_projection": projection if spec is not None and not issues else None,
         }
         if not issues:
-            if state.get("terminal_protocol") == 2 and state.get("terminal_handoff_elapsed_deadline") is None:
+            if not platform_delivery and state.get("terminal_protocol") == 2 and state.get("terminal_handoff_elapsed_deadline") is None:
                 budget = self.budget_snapshot(run_id)
                 self.store.update_harness_state(run_id, {"terminal_handoff_elapsed_deadline": min(
                     budget["hard_limit_seconds"], self._elapsed_seconds(run_id) + budget["finalization_seconds_reserved"])})
@@ -2375,7 +2412,10 @@ class HarnessToolBroker:
                 "validation_ref": output["validation_ref"]}
             from .runtime_strict_schema import NativeContract
             from .runtime_report_contract import supported_presentation_schema
-            output['native_validated_report'] = NativeContract(supported_presentation_schema(strict=True)).encode(output['validated_report'])
+            if not platform_delivery:
+                output['native_validated_report'] = NativeContract(supported_presentation_schema(strict=True)).encode(output['validated_report'])
+            elif "delivery" not in arguments:
+                output["report_preview"] = True
             output['financial_verification'] = presentation.financial_verification
             if presentation.schema_version == '2.0':
                 output['verification'] = presentation.verification.model_dump(mode='json')
@@ -2385,7 +2425,7 @@ class HarnessToolBroker:
             output['terminal_handoff'] = {k: budget[k] for k in (
                 'remaining_seconds', 'deadline_scope', 'deadline_phase')}
             output['terminal_handoff']['extends_deadline'] = False
-            self.store.append_event(run_id, 'report_handoff_ready', {
+            self.store.append_event(run_id, 'report_body_validated' if platform_delivery else 'report_handoff_ready', {
                 'validation_ref': output['validation_ref'], 'financial_verification': presentation.financial_verification})
             if presentation.financial_verification == 'unverified':
                 output['financial_warning'] = 'Amounts in unbound prose/tables/metrics are not verified; do not claim business completeness. Preserve this limitation and hand off the accepted report unchanged.'
@@ -2435,9 +2475,9 @@ class CodexHarnessController:
         self.store.append_event(run_id, "harness_interrupted", {})
         return True
 
-    async def _monitor_deadline(self, run_id: str, turn: Any) -> None:
+    async def _monitor_deadline(self, run_id: str, turn: Any) -> str | None:
         from .runtime_harness import monitor_deadline
-        await monitor_deadline(self, run_id, turn)
+        return await monitor_deadline(self, run_id, turn)
 
     async def run(self, run_id, query, thread_id, model=None, reasoning_effort=None):
         from .runtime_harness import run
@@ -2713,7 +2753,7 @@ def _public_https_citations(value: Any) -> list[str]:
     return accepted[:20]
 
 
-async def _stream_with_timeout(stream: Any, timeout_seconds: int) -> Any:
+async def _stream_with_timeout(stream: Any, timeout_seconds: int, *, handoff_monitor=None) -> Any:
     """Apply one wall-clock budget to an asynchronous App Server turn stream."""
 
     loop = asyncio.get_running_loop()
@@ -2723,7 +2763,27 @@ async def _stream_with_timeout(stream: Any, timeout_seconds: int) -> Any:
         if remaining <= 0:
             raise TimeoutError
         try:
-            event = await asyncio.wait_for(anext(stream), timeout=remaining)
+            if handoff_monitor is None:
+                event = await asyncio.wait_for(anext(stream), timeout=remaining)
+            else:
+                # The durable callback can outlive its SDK notification. Share the
+                # existing owned-turn monitor, not another timer or model request.
+                reading = asyncio.ensure_future(anext(stream))
+                try:
+                    done, _ = await asyncio.wait({reading, handoff_monitor}, timeout=remaining,
+                                                 return_when=asyncio.FIRST_COMPLETED)
+                    if not done:
+                        raise TimeoutError
+                    if handoff_monitor in done:
+                        if handoff_monitor.result() == "report_submitted":
+                            from .runtime_report_delivery import ReportSubmitted
+                            raise ReportSubmitted()
+                        handoff_monitor = None
+                    event = await asyncio.wait_for(reading, timeout=max(0, deadline - loop.time()))
+                finally:
+                    if not reading.done():
+                        reading.cancel()
+                    await asyncio.gather(reading, return_exceptions=True)
         except StopAsyncIteration:
             return
         yield event
@@ -2896,6 +2956,8 @@ def _presentation_hash(value: RunPresentation | dict[str, Any]) -> str:
 def _client_tool_output(value: dict[str, Any]) -> dict[str, Any]:
     """Remove control-plane-only values before returning a tool response."""
 
+    if value.get("control") == "report_submitted":
+        return {key: value[key] for key in ("ok", "report_validated", "validation_ref", "control")}
     return {key: item for key, item in value.items() if not str(key).startswith("_")}
 
 

@@ -17,6 +17,9 @@ PARENT = 'update_' + 'a' * 32
 
 def setup(tmp_path, monkeypatch, scenario='success'):
     manager, adapter, state, events = rig(tmp_path, monkeypatch, scenario)
+    from sap_business_agents_platform.workbuddy_site import make_configuration
+    from tests.test_workbuddy_recovery_gate import seed
+    state.update(make_configuration('china',1))
     root = manager.online_update.root
     root.mkdir(parents=True, exist_ok=True)
     parent = {'version':1,'operation_id':PARENT,'status':'failed','phase':'authentication_verification',
@@ -26,6 +29,7 @@ def setup(tmp_path, monkeypatch, scenario='success'):
     path = root / (PARENT+'.json')
     path.write_text(json.dumps(parent))
     raw = path.read_bytes()
+    seed(manager,parent)
     manager.online_update.record = copy.deepcopy(parent)
     manager.online_update.publish()
     receipt = {'environment_digest':'new','sdk_version':'1.1.0','cli_version':'2.1.0'}
@@ -191,7 +195,10 @@ def test_explicit_successor_preserves_rollback_and_reuses_proof_without_model(tm
         assert not recovery_offer(m,m.online_update.record)['available']
         with pytest.raises(SDKManagerError):
             await m.recover_update('codebuddy-agent-sdk',PARENT,expected_target_version='1.1.0',retry_of=first['operation_id'])
-        monkeypatch.setattr('sap_business_agents_platform.workbuddy_integration.manifest',lambda *_:{'fixed.py':'new'})
+        # A host-only correction is recoverable; changing the model's protocol
+        # would invalidate the original echo and must not be simulated here.
+        monkeypatch.setattr('sap_business_agents_platform.workbuddy_integration.manifest',
+                            lambda names,*args: {'fixed.py':'new'} if names==INFRASTRUCTURE_FILES else manifest(names,*args))
         def health(self,*_):self.switch_safe=True;events.append('health')
         monkeypatch.setattr(module.UpdateBackend,'health',health)
         assert recovery_offer(m,m.online_update.record)['retry_of']==first['operation_id']

@@ -115,6 +115,79 @@ test('SDK feedback matches original identity, not target or timestamps',async()=
   assert.equal(h.feedback.updateRetryDelay(20,1000,121000),null);
 });
 
+test('Codex handoff is neither a busy queue nor a completed SDK update',async()=>{
+  const h=await harness(), outcome=h.feedback.updateOutcome;
+  const state={kind:'update',target:'0.175.0',status:'needs_review',outcome:'candidate_prepared',
+    phase:'waiting_maintenance',code:'sdk_activation_handoff_unconfirmed'};
+  assert.equal(outcome(state),'handoffBlocked');
+  assert.equal(outcome({...state,status:'running',phase:'activation_handoff',code:null}),'running');
+  assert.equal(outcome({...state,status:'running',phase:'waiting_maintenance',code:null}),'waiting');
+  const done={...state,status:'completed',outcome:'activated',cleanup_complete:true,
+    observed_versions:{sdk:'0.175.0',cli:'0.175.0'}};
+  assert.equal(outcome(done,{provider_id:'codex',current_version:'0.163.0'}),'unknown');
+  assert.equal(outcome(done,{provider_id:'codex',current_version:'0.175.0',cli_version:'0.163.0'}),'unknown');
+  assert.equal(outcome(done,{provider_id:'codex',current_version:'0.175.0',cli_version:'0.175.0'}),'active');
+});
+
+for(const lang of ['zh','en'])test(lang+': a blocked Codex preparation has a read-only reread and an explicit, scoped exit',async()=>{
+  const h=await harness(lang),op='update_885ce057cd73083c37d621e8853670c2';
+  let status={operation_id:op,request_id:'original',before_version:'0.163.0',target_version:'0.174.0',
+    status:'needs_review',phase:'awaiting_review',error:{code:'sdk_target_evidence_required',phase:'preparing'},
+    candidate_prepared:false,preparation_blocked:true,cleanup_complete:true,available_actions:['keep_current'],
+    recovery:{available:true,parent_operation_id:op,target_version:'0.174.0',actions:['keep_current']}};
+  const value=()=>({...sdk,sdk_id:'codex-python-sdk',enabled:true,update_enabled:true,update_available:true,
+    current_version:'0.163.0',latest_version:'0.174.0',update_status:status});
+  h.respond(async(url,opts)=>{
+    if(opts.method==='POST'){
+      const u=new URL(url);assert.equal(u.searchParams.get('action'),'keep_current');assert.equal(u.searchParams.get('expectedTargetVersion'),'0.174.0');
+      assert.ok(u.pathname.endsWith('/'+op+'/recover'));assert.match(u.searchParams.get('requestId'),/^[\da-f-]{36}$/);
+      status={...status,status:'failed',phase:'preparing',outcome:'not_installed',preparation_blocked:false,recovery:null,available_actions:[],last_action_request_id:u.searchParams.get('requestId')};
+      return {item:value()};
+    }
+    return {items:[value()],default_provider_id:'codex'};
+  });
+  h.renderRuntimes([value()]);await h.maintenance('codex').reread.fire('click');
+  assert.ok(!h.feedback.updateDialog.node?.open);
+  h.feedback.showUpdateDialog('codex');await settle();
+  const modal=h.feedback.updateDialog;assert.match(modal.status.textContent,lang==='zh'?/未安装/:/before installation/);
+  assert.equal(modal.next.dataset.action,'keep_current');
+  await modal.next.fire('click');assert.equal(h.calls.filter(x=>x.method==='POST').length,0);
+  h.confirm(true);await modal.next.fire('click');await settle();
+  assert.equal(h.calls.filter(x=>x.method==='POST').length,1);assert.equal(modal.next.hidden,true);
+  assert.match(modal.status.textContent,lang==='zh'?/保留当前版本/:/current version retained/);
+});
+
+for(const lang of ['zh','en'])test(lang+': Codex reports exact dependency, version and source; reopening only reads',async()=>{
+  const h=await harness(lang),op='update_'+'f'.repeat(32);
+  const status={operation_id:op,request_id:'source-error',before_version:'0.163.0',target_version:'0.174.0',
+    status:'failed',phase:'verification',cleanup_complete:true,available_actions:[],
+    error:{code:'sdk_dependency_source_failed',phase:'verification',package:'codebuddy-agent-sdk',version:'0.3.247',
+      source:'reviewed_vendor',reason:'not_found',raw_log:'secret_do_not_display'}};
+  const value=()=>({...sdk,provider_id:'codex',sdk_id:'codex-python-sdk',enabled:true,update_enabled:true,
+    current_version:'0.163.0',latest_version:'0.174.0',update_status:status});
+  h.respond(async()=>({items:[value()],default_provider_id:'codex'}));h.renderRuntimes([value()]);
+  h.feedback.showUpdateDialog('codex');await settle();
+  const modal=h.feedback.updateDialog;
+  for(const item of [modal.phase,h.maintenance('codex').status]){
+    assert.match(item.textContent,/codebuddy-agent-sdk 0\.3\.247/);
+    assert.match(item.textContent,lang==='zh'?/已审核厂商制品.*恢复原文件/:/reviewed vendor artifact.*Restore the original file/);
+    assert.doesNotMatch(item.textContent,/secret_do_not_display/);
+  }
+  modal.hide();h.feedback.showUpdateDialog('codex');await settle();await h.maintenance('codex').reread.fire('click');await settle();
+  assert.match(modal.phase.textContent,/codebuddy-agent-sdk 0\.3\.247/);
+  assert.equal(h.calls.filter(x=>x.method==='POST').length,0);
+});
+
+test('old generic Codex failures do not invent a missing dependency', async()=>{
+  const h=await harness('zh');
+  const value={...sdk,provider_id:'codex',sdk_id:'codex-python-sdk',enabled:true,
+    update_status:{operation_id:'update_'+'e'.repeat(32),request_id:'old-download',status:'failed',phase:'downloading',
+      target_version:'0.174.0',cleanup_complete:true,error:{code:'sdk_package_manager_failed',phase:'downloading'}}};
+  h.respond(async()=>({items:[value],default_provider_id:'codex'}));h.renderRuntimes([value]);h.feedback.showUpdateDialog('codex');await settle();
+  assert.doesNotMatch(h.feedback.updateDialog.phase.textContent,/codebuddy|厂商制品|PyPI/i);
+  assert.equal(h.calls.filter(x=>x.method==='POST').length,0);
+});
+
 test('idle ten minutes, render notifications and visibility add no state reads',async()=>{
   const h=await harness('zh',{clock:true});const value={...sdk,enabled:true};h.renderRuntimes([value]);
   h.respond(async()=>({items:[value],default_provider_id:'codex'}));
@@ -215,9 +288,11 @@ for (const provider of ['codex','workbuddy']) test(`${provider}: activation refr
   h.calls.length=0;
   h.feedback.setMaintenance(provider,{kind:'update',operation_id:'original',requestId:'request',target:'1.1.0',status:'running'});
   const active={...value,update_status:{operation_id:'original',request_id:'request',target_version:'1.1.0',status:'completed',outcome:'activated',cleanup_complete:true,observed_versions:{sdk:'1.1.0'},updated_at:new Date().toISOString()}};
-  h.respond(async url=>url.includes('/models')?catalog:{items:[active],default_provider_id:provider});
+  const refreshed={...active,current_version:'1.1.0'};
+  let statusReads=0;
+  h.respond(async url=>url.includes('/models')?catalog:{items:[++statusReads===1?active:refreshed],default_provider_id:provider});
   h.feedback.showUpdateDialog(provider);await settle();await settle();await settle();
-  h.feedback.adoptUpdate(active);await settle();
+  h.feedback.adoptUpdate(refreshed);await settle();
   assert.equal(h.calls.filter(c=>c.url.includes('/sdk-runtimes?')).length,2);
   assert.equal(view.modelSection.querySelector('select'),field);
   assert.equal(field.value,'model-b');assert.equal(field.focused,true);
@@ -1039,6 +1114,25 @@ const recoverySDK = (overrides={}) => ({...sdk,provider_id:'workbuddy',sdk_id:'c
     started_at:'2026-10-27T08:16:37.344Z',updated_at:'2026-10-27T08:19:01.928Z',target_version:'0.3.291',
     error:{code:'workbuddy_job_index_recovery_required',phase:'evidence_publication'},
     recovery:{available:true,parent_operation_id:'update_'+'a'.repeat(32),target_version:'0.3.291'}},...overrides});
+for(const locale of ['zh','en'])test(`${locale}: unreusable model receipt never replaces a fresh, confirmed update with recovery`,async()=>{
+  const h=await harness(locale);const value=recoverySDK(),old=value.update_status;
+  value.update_status={...old,operation_id:'recovery_'+'c'.repeat(32),parent_operation_id:old.operation_id,phase:'recovery_verification',
+    error:{code:'workbuddy_update_evidence_required',phase:'recovery_verification'},
+    recovery:{...old.recovery,available:false,blocked_reason:'workbuddy_recovery_final_missing'}};
+  h.renderRuntimes([value]);const controls=h.maintenance('workbuddy');
+  assert.equal(controls.recover.hidden,true);assert.equal(controls.update.hidden,false);assert.equal(controls.update.disabled,false);
+  assert.match(controls.recoveryReason.textContent,locale==='zh'?/最终结果.*更新 SDK/:/final result.*Update SDK/);
+  h.confirm(false);await controls.update.fire('click');await controls.recover.fire('click');
+  assert.equal(h.calls.filter(c=>c.method==='POST').length,0);
+  h.confirm(true);h.respond(async(url,o)=>o.method==='POST'
+    ? {item:{maintenance_kind:'online_upgrade',update_status:{operation_id:'update_'+'d'.repeat(32),request_id:new URL(url).searchParams.get('requestId'),status:'running',phase:'version_check',target_version:value.latest_version}}}
+    : {items:[value],default_provider_id:'workbuddy'});
+  await controls.update.fire('click');
+  const posts=h.calls.filter(c=>c.method==='POST');assert.equal(posts.length,1);
+  const u=new URL(posts[0].url);assert.equal(u.pathname,'/api/system/sdks/codebuddy-agent-sdk/update');
+  assert.equal(u.searchParams.get('expectedTargetVersion'),value.latest_version);assert.ok(u.searchParams.get('requestId'));
+  assert.equal(posts[0].headers['X-SAPBA-Action'],'sdk-update');
+});
 for (const locale of ['zh','en']) test(`${locale}: recovery freezes original target and waits for confirmed activation`,async()=>{
   const h=await harness(locale);h.confirm(true);const value=recoverySDK();h.renderRuntimes([value]);
   const controls=h.maintenance('workbuddy');assert.equal(controls.recover.hidden,false);assert.equal(controls.recover.disabled,false);

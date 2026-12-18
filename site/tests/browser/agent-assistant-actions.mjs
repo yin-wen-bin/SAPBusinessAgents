@@ -5,6 +5,8 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { mkdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import {readFile} from "node:fs/promises";
+import nodePath from "node:path";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.SAPBA_PLAYWRIGHT_MODULE || "playwright");
@@ -35,21 +37,34 @@ function fixture() {
 const browser = await chromium.launch({ channel: process.env.SAPBA_BROWSER_CHANNEL || "msedge", headless: true });
 try {
   for (const locale of ["zh", "en"]) for (const width of [1440, 550, 390]) {
-    const state = { draft: fixture(), requests: [], failFirst: true, violations: [], polls: 0, streams: 0 };
+    const state = { draft: fixture(), requests: [], turns:[], failFirst: true, violations: [], polls: 0, streams: 0 };
     const context = await browser.newContext({ viewport: { width, height: 844 }, serviceWorkers: "block" });
     await context.route("**/*", async (route) => {
       const request = route.request();
       const url = new URL(request.url());
       if (!url.pathname.includes("/api/")) {
+        if (process.env.SAPBA_BROWSER_DIST && url.origin===origin.origin && request.method()==="GET") {
+          const root=nodePath.resolve(process.env.SAPBA_BROWSER_DIST),suffix=decodeURIComponent(url.pathname.slice(siteBase.length)).replace(/^\/+|\/+$/g,"");
+          const file=nodePath.resolve(root,suffix+(url.pathname.endsWith("/")?"/index.html":""));
+          if(!file.startsWith(root+nodePath.sep))throw new Error("Invalid fixture path");
+          try{return await route.fulfill({body:await readFile(file),contentType:({".html":"text/html",".js":"application/javascript",".css":"text/css",".woff2":"font/woff2"})[nodePath.extname(file)]||"application/octet-stream"});}catch{return route.fulfill({status:404});}
+        }
         if (url.origin === origin.origin && request.method() === "GET") return route.continue();
         state.violations.push(`Non-static request: ${request.method()} ${url}`);
         return route.abort("blockedbyclient");
       }
-      const path = url.pathname;
+      const path = url.pathname.replace(/^\/fixture\//, "/");
       const base = `/api/authoring/agents/${draftId}`;
       const headers = { "access-control-allow-origin": request.headers().origin || "*", "access-control-allow-methods": "GET, POST, PUT, OPTIONS", "access-control-allow-headers": "content-type, x-sapba-action" };
       const respond = (value) => route.fulfill({ status: 200, headers, json: structuredClone(value) });
       if (request.method() === "OPTIONS") return route.fulfill({ status: 204, headers });
+      if(path.startsWith("/api/work-assistant/sessions/") && request.method()==="GET")return respond({sessionId:path.split("/").at(-1),turns:state.turns});
+      if(path==="/api/work-assistant/turns" && request.method()==="POST"){
+        const b=request.postDataJSON();assert.ok(!("intent" in b));assert.equal(b.target.id,draftId);
+        state.requests.push(b);const turn={turnId:"t"+state.requests.length,requestId:b.requestId,message:b.message,status:"completed",target:b.target,answer:"Synthetic workspace result",references:[]};
+        if(b.applyTurnId){turn.applied=true;turn.sourceTurnId=b.applyTurnId;turn.resultRevision=++state.draft.revision;}else turn.candidate={summary:"Verified synthetic candidate",changes:["/title"],validation:["offline"]};
+        state.turns.push(turn);return respond(turn);
+      }
       if (request.method() === "GET" && path === "/api/agents/catalog") return respond([]);
       if (request.method() === "GET" && path === "/api/authoring/agents") return respond([state.draft]);
       if (request.method() === "GET" && path === base) { state.polls += 1; return respond(state.draft); }
@@ -97,6 +112,17 @@ try {
     const button = (zh, en) => page.getByRole("button", { name: tr(zh, en), exact: true });
     try {
       await page.goto(`${origin.origin}${siteBase}/${locale}/agent-management/?draft=${draftId}&step=trial`);
+      if(process.env.SAPBA_TEST_LEGACY_RELEASE!=="1"){
+        await page.locator("[data-open-work-assistant]").click();
+        const panel=page.getByRole("dialog",{name:tr("工作助手","Work assistant"),exact:true});
+        await panel.locator("#work-assistant-message").fill("explain and fix");
+        await panel.getByRole("button",{name:tr("发送","Send"),exact:true}).click();
+        await panel.getByText("Verified synthetic candidate").waitFor();assert.equal(state.draft.revision,1);
+        await panel.getByRole("button",{name:tr("保存修订","Save revision"),exact:true}).click();
+        await panel.getByText(tr("已保存修订，尚未发布。","Revision saved, not published.")).waitFor();
+        assert.equal(state.draft.revision,2);assert.equal(state.requests.length,2);assert.deepEqual(state.violations,[]);assert.deepEqual(errors,[]);
+        await page.keyboard.press("Escape");continue;
+      }
       await button("打开 AI 助手", "Open AI assistant").click();
       const composer = page.locator("#draft-feedback");
       await composer.fill(tr("请解释此结果", "Explain this result"));

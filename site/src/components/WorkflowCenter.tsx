@@ -11,6 +11,7 @@ import type {
 type CenterProps = { apiBase: string; locale: Locale; runPath: string; askPath: string };
 type CenterView = "published" | "create";
 type Publication = {
+  evidence?: "published" | "template" | "needs_review";
   validation_status: string;
   validation_run_id?: string | null;
   validated_at?: string | null;
@@ -216,6 +217,7 @@ const copy = {
 
 export default function WorkflowCenter({ apiBase, locale, runPath, askPath }: CenterProps) {
   const [view, setView] = useState<CenterView>("published");
+  const [publishedReceipt, setPublishedReceipt] = useState<{ id: string; sha: string } | null>(null);
   const [workflowId, setWorkflowId] = useState<string | null>(null);
   const t = copy[locale];
 
@@ -266,7 +268,7 @@ export default function WorkflowCenter({ apiBase, locale, runPath, askPath }: Ce
           locale={locale}
           runPath={runPath}
           askPath={askPath}
-          onPublished={(id) => navigate("published", id)}
+          onPublished={(id, sha) => { setPublishedReceipt(sha ? { id, sha } : null); navigate("published", id); }}
         />
       ) : (
         <PublishedWorkflowCatalog
@@ -274,6 +276,7 @@ export default function WorkflowCenter({ apiBase, locale, runPath, askPath }: Ce
           locale={locale}
           runPath={runPath}
           selectedWorkflowId={workflowId}
+          confirmedCommit={publishedReceipt && publishedReceipt.id === workflowId ? publishedReceipt.sha : undefined}
           onSelectWorkflow={(id) => navigate("published", id)}
           onCreate={() => navigate("create")}
           onEditDraft={openDraft}
@@ -288,6 +291,7 @@ function PublishedWorkflowCatalog({
   locale,
   runPath,
   selectedWorkflowId,
+  confirmedCommit,
   onSelectWorkflow,
   onCreate,
   onEditDraft,
@@ -296,6 +300,7 @@ function PublishedWorkflowCatalog({
   locale: Locale;
   runPath: string;
   selectedWorkflowId: string | null;
+  confirmedCommit?: string;
   onSelectWorkflow: (workflowId: string | null) => void;
   onCreate: () => void;
   onEditDraft: (draftId: string) => void;
@@ -309,7 +314,7 @@ function PublishedWorkflowCatalog({
   const [detailError, setDetailError] = useState("");
   const [search, setSearch] = useState("");
   const [focusRun, setFocusRun] = useState(false);
-  const [catalogState, setCatalogState] = useState<"active" | "inactive">("active");
+  const [catalogState, setCatalogState] = useState<"active" | "inactive" | "unverified">("active");
   const [reloadToken, setReloadToken] = useState(0);
 
   useEffect(() => {
@@ -353,7 +358,7 @@ function PublishedWorkflowCatalog({
 
   const filtered = useMemo(() => {
     const query = search.trim().toLocaleLowerCase(locale === "zh" ? "zh-CN" : "en-US");
-    const scoped = items.filter((item) => item.lifecycle.state === catalogState);
+    const scoped = items.filter((item) => catalogGroup(item) === catalogState);
     if (!query) return scoped;
     return scoped.filter((item) => [item.id, item.title[locale], item.description[locale]]
       .some((value) => String(value ?? "").toLocaleLowerCase(locale === "zh" ? "zh-CN" : "en-US").includes(query)));
@@ -365,7 +370,8 @@ function PublishedWorkflowCatalog({
     return (
       <main className="workflow-catalog-shell">
         <button className="workflow-back-button" onClick={() => { setFocusRun(false); onSelectWorkflow(null); }}>{t.back}</button>
-        {detailError && <p className="workflow-catalog-error" role="alert">{detailError}</p>}
+        {confirmedCommit && <p role="status">{error || detailError ? (locale === "zh" ? "已发布，目录暂未刷新。" : "Published; catalog refresh pending.") : (locale === "zh" ? "已发布" : "Published")} · <code>{confirmedCommit.slice(0, 12)}</code></p>}
+        {(detailError || error) && <p className="workflow-catalog-error" role="alert">{detailError || error} <button onClick={() => setReloadToken(value => value + 1)}>{locale === "zh" ? "重新读取目录" : "Reload catalog"}</button></p>}
         {!detail && !detailError && <p className="workflow-catalog-state"><span className="workflow-spinner" />{t.loading}</p>}
         {detail && <WorkflowDetails item={selectedItem} workflow={detail} agents={agentMap} locale={locale} apiBase={apiBase} runPath={runPath} onEditDraft={onEditDraft} onChanged={() => setReloadToken((value) => value + 1)} onDeleted={() => onSelectWorkflow(null)} />}
       </main>
@@ -378,7 +384,7 @@ function PublishedWorkflowCatalog({
         <div><p className="eyebrow">Published workflows</p><h1>{t.published}</h1><p>{t.lead}</p></div>
         <button className="workflow-primary-button" onClick={onCreate}>{t.create}</button>
       </header>
-      <div className="workflow-lifecycle-tabs" role="tablist"><button className={catalogState === "active" ? "is-active" : ""} onClick={() => setCatalogState("active")}>{t.activeWorkflows} ({items.filter((item) => item.lifecycle.state === "active").length})</button><button className={catalogState === "inactive" ? "is-active" : ""} onClick={() => setCatalogState("inactive")}>{t.inactiveWorkflows} ({items.filter((item) => item.lifecycle.state === "inactive").length})</button></div>
+      <div className="workflow-lifecycle-tabs" role="tablist"><button className={catalogState === "active" ? "is-active" : ""} onClick={() => setCatalogState("active")}>{t.activeWorkflows} ({items.filter((item) => catalogGroup(item) === "active").length})</button><button className={catalogState === "inactive" ? "is-active" : ""} onClick={() => setCatalogState("inactive")}>{t.inactiveWorkflows} ({items.filter((item) => catalogGroup(item) === "inactive").length})</button>{items.some(item => catalogGroup(item) === "unverified") && <button className={catalogState === "unverified" ? "is-active" : ""} onClick={() => setCatalogState("unverified")}>{locale === "zh" ? "历史模板／待核对" : "Templates / unverified"}</button>}</div>
       <label className="workflow-catalog-search"><span>{t.search}</span><input type="search" value={search} placeholder={t.searchPlaceholder} onChange={(event) => setSearch(event.target.value)} /></label>
       {loading && <p className="workflow-catalog-state"><span className="workflow-spinner" />{t.loading}</p>}
       {error && <p className="workflow-catalog-error" role="alert">{error}</p>}
@@ -390,15 +396,20 @@ function PublishedWorkflowCatalog({
           <div><h2>{item.title[locale]}</h2><p>{item.description[locale]}</p></div>
           <dl><div><dt>{t.version}</dt><dd>{item.version}</dd></div><div><dt>{t.nodes}</dt><dd>{item.node_count}</dd></div></dl>
           <code>{item.id}</code>
-          <footer><button onClick={() => { setFocusRun(false); onSelectWorkflow(item.id); }}>{t.view}</button>{item.lifecycle.state === "active" && <button className="workflow-primary-button" onClick={() => { setFocusRun(true); onSelectWorkflow(item.id); }}>{t.run}</button>}</footer>
+          <footer><button onClick={() => { setFocusRun(false); onSelectWorkflow(item.id); }}>{t.view}</button>{catalogGroup(item) === "active" && <button className="workflow-primary-button" onClick={() => { setFocusRun(true); onSelectWorkflow(item.id); }}>{t.run}</button>}</footer>
         </article>
       ))}</section>}
     </main>
   );
 }
 
+function catalogGroup(item: CatalogItem) {
+  return item.publication.evidence && item.publication.evidence !== "published" ? "unverified" : item.lifecycle.state;
+}
+
 function PublicationBadge({ publication, locale }: { publication: Publication; locale: Locale }) {
   const t = copy[locale];
+  if (publication.evidence && publication.evidence !== "published") return <span className="workflow-publication-badge is-unknown">{publication.evidence === "template" ? (locale === "zh" ? "历史模板" : "Historical template") : (locale === "zh" ? "发布依据待核对" : "Publication unverified")}</span>;
   const status = publication.validation_status;
   const className = status === "pass" ? "is-pass" : status === "inconclusive" ? "is-inconclusive" : "is-unknown";
   const label = status === "pass" ? t.validatedPass : status === "inconclusive" ? t.validatedWithGaps : t.validationUnknown;
@@ -458,7 +469,7 @@ function WorkflowDetails({
         <section className="workflow-detail-section"><h2>{t.outputs}</h2><ul className="workflow-contract-list">{Object.entries(workflow.outputSchema.properties).map(([name, schema]) => <li key={name}><div><strong>{schema.title?.[locale] ?? humanize(name)}</strong><small>{name}</small></div><span>{requiredOutputs.has(name) ? t.required : t.optional}</span></li>)}</ul></section>
       </div>
       <section className="workflow-detail-section workflow-publication-summary"><h2>{t.validation}</h2><dl><div><dt>{t.validation}</dt><dd><PublicationBadge publication={publication} locale={locale} /></dd></div><div><dt>{t.validationRun}</dt><dd>{publication.validation_run_id ? <a href={`${runPath}?run=${encodeURIComponent(publication.validation_run_id)}`}>{publication.validation_run_id}</a> : "—"}</dd></div><div><dt>{t.validatedAt}</dt><dd>{validationDate}</dd></div></dl>{publication.acknowledgement_recorded && <p>{t.acknowledged}</p>}<h3>{t.gaps}</h3>{publication.evidence_gap_codes.length ? <ul>{publication.evidence_gap_codes.map((code) => <li key={code}><code>{code}</code></li>)}</ul> : <p>{t.noGaps}</p>}</section>
-      {item?.lifecycle.state === "active" && <WorkflowRunForm workflow={workflow} locale={locale} apiBase={apiBase} runPath={runPath} />}
+      {item && catalogGroup(item) === "active" && <WorkflowRunForm workflow={workflow} locale={locale} apiBase={apiBase} runPath={runPath} />}
     </article>
   );
 }
@@ -522,7 +533,9 @@ function WorkflowManagementPanel({ item, workflow, locale, apiBase, onEditDraft,
         onDeleted();
         return;
       }
-      setSuccess(`${t.gitPending} ${String(payload.branch ?? "—")}`);
+      setSuccess(payload.commit_required === false && payload.commit_sha
+        ? `${locale === "zh" ? "正式目录已更新" : "Official catalog updated"} · ${String(payload.commit_sha).slice(0, 12)}`
+        : `${t.gitPending} ${String(payload.branch ?? "—")}`);
       close();
       onChanged();
     } catch (reasonValue) {

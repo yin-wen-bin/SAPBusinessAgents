@@ -36,7 +36,7 @@ jobs:
       - name: Install platform and test dependencies
         run: |
           python -m pip install --upgrade pip setuptools
-          python -m pip install -e ".[dev]"
+          python -m pip install -c constraints-bootstrap.txt -e ".[dev]"
 
       - name: Test and audit the clean platform with the shared prepush entry point
         run: python scripts/prepush.py --scope python --require-no-workbuddy
@@ -64,7 +64,7 @@ jobs:
         with:
           python-version: "3.13"
       - name: Install test dependencies only
-        run: python -m pip install -e ".[dev]"
+        run: python -m pip install -c constraints-bootstrap.txt -e ".[dev]"
       - name: Verify isolated protocol, ownership and fail-closed gates
         run: python -m pytest tests/test_workbuddy_isolation.py tests/test_workbuddy_feedback.py tests/test_workbuddy_remaining.py tests/test_workbuddy_native_schema.py -q
 
@@ -82,7 +82,7 @@ jobs:
       - name: Install platform dependencies for documentation and catalog checks
         run: |
           python -m pip install --upgrade pip setuptools
-          python -m pip install -e .
+          python -m pip install -c constraints-bootstrap.txt -e .
 
       - name: Set up Node.js
         uses: actions/setup-node@v6

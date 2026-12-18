@@ -244,12 +244,24 @@ class WorkBuddyEnvironment:
             # Full file inventory is checked on first use and whenever stat identity changes.
             observed = []
             resolved_directory = directory.resolve()
+            # Resolve a directory once per synchronous scan, not once per SDK
+            # file. Never share paths or proofs across the official CLI call.
+            parents = {}
             if scope:
                 scope.watch(directory)
                 scope.guard(('release_location', key), directory.resolve, resolved_directory)
             for name in files:
-                path = (directory / name).resolve()
-                info = path.stat()
+                entry = directory / name
+                parent = entry.parent
+                if parent not in parents:
+                    parents[parent] = parent.resolve(strict=True)
+                    if scope:
+                        scope.guard(('release_parent', key, parent), parent.resolve, parents[parent])
+                path = parents[parent] / entry.name
+                info = path.lstat()
+                if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    path = entry.resolve(strict=True)
+                    info = path.stat()
                 if resolved_directory not in path.parents or not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
                     raise WorkBuddyError("workbuddy_environment_unavailable")
                 observed.append((name, info.st_dev, info.st_ino, info.st_mode, info.st_nlink,

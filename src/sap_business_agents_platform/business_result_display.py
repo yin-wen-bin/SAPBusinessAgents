@@ -157,6 +157,15 @@ def project(result: dict, output_schema: dict) -> dict:
     if conclusion and visible(conclusion) and "business_status" in workflow_output:
         entry = {"label": pair(conclusion.get("title"), "Business status"),
                  "value": cell(workflow_output["business_status"], conclusion)}
+        # The derived status covers all contributing reads, not just the first row.
+        rules = result.get("rule_results") or []
+        scope = workflow_output.get("scope")
+        if (len(rules) == 1 and isinstance(rules[0], dict)
+                and rules[0].get("rule_id") == "replay_verified_query_v1"
+                and workflow_output.get("evidence_complete") is True and isinstance(scope, dict)):
+            entry["evidence_refs"] = list(dict.fromkeys(
+                ref for source in scope.values() if isinstance(source, dict)
+                for ref in public_refs(source)))
         if not any(b.get("type") == "key_value" and entry in (b.get("entries") or []) for b in blocks):
             blocks.append({"type": "key_value", "title": {"zh": "业务结论", "en": "Business conclusion"},
                            "entries": [entry], "claim_scope": "customer_business_fact"})
@@ -201,9 +210,14 @@ def project(result: dict, output_schema: dict) -> dict:
     return {"result": result, "sources": sources}
 
 
+def public_refs(row: dict) -> list[str]:
+    refs = row.get("evidence_refs") or row.get("_evidence_refs")
+    return [ref for ref in refs if isinstance(ref, str) and ref] if isinstance(refs, list) else []
+
+
 def render_rows(rows: list, columns: list, schemas: dict) -> list:
     return [{"values": [cell(row.get(c["key"]), schemas.get(c["key"]) or {}) for c in columns],
-             "evidence_refs": list(row.get("_evidence_refs") or [])} for row in rows]
+             "evidence_refs": public_refs(row)} for row in rows]
 
 
 def table_page(view: dict, index: int, *, offset: int, limit: int, group: str | None = None) -> dict | None:

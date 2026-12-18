@@ -45,7 +45,18 @@ try {
     });
     await page.goto("http://127.0.0.1:4339/"); await page.addScriptTag({ type: "module", content: script });
     await page.evaluate(([k,l])=>window.renderHost(k,l),[kind,locale]);
-    if (kind === "draft") await page.locator(".draft-assistant-toggle").click();
+    if (kind === "draft") {
+      // Completed history alone never adds a launcher; pending work remains recoverable.
+      assert.equal(await page.locator(".draft-recovery,.draft-assistant-toggle").count(),0);
+      await page.evaluate(() => {
+        window.draft={...window.draft,pending_clarifications:[{id:"pending",revision:16,state:"pending",question:{zh:"需要确认",en:"Please clarify"}}]};
+        window.renderHost("workflow");
+      });
+      await page.locator(".agent-draft-workspace").waitFor({state:"detached"});
+      await page.evaluate(()=>window.renderHost("draft"));
+      await page.locator(".draft-recovery").click();
+      await page.getByRole("button",{name:locale==="zh"?"答复原问题":"Answer original question",exact:true}).click();
+    }
     else if (width < 1200) await page.locator(".workflow-assistant-toggle").click();
     const aside=page.locator(kind==="draft"?".draft-assistant":".workflow-assistant-v2");
     await aside.waitFor({state:"visible"});
@@ -57,8 +68,8 @@ try {
     assert.equal(await aside.locator(".draft-turn-context").count(),0);
     assert.equal(await aside.getByText("LEGACY_PRIVATE_TECHNICAL",{exact:true}).count(),0);
     const annotation=aside.locator("header .assistant-annotation-trigger");
-    assert.equal(await annotation.isVisible(),true);
-    assert.match(await annotation.innerText(),locale==="zh"?/页面标注/:/Annotate page/);
+    assert.equal(await annotation.isVisible(),kind==="workflow");
+    if(kind==="workflow")assert.match(await annotation.innerText(),locale==="zh"?/页面标注/:/Annotate page/);
     await history.click(); const old=aside.locator(".assistant-history-older").first();
     await old.locator("summary").first().click();
     await page.evaluate(()=>window.renderHost());

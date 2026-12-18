@@ -13,15 +13,16 @@ import time
 class NativeBrokerTools:
     namespace = "sapba_broker"
 
-    def __init__(self, codex, broker, run_id, capability, *, deadline):
-        from .mcp_server import _SAP_TOOLS
-        from .runtime_report_contract import tools_for_contract
-        from .runtime_input_control import tools_for_task
-        contract = broker.report_contract(run_id)
-        state = broker.store.get_harness_state(run_id)
-        tools = tools_for_task(tools_for_contract(_SAP_TOOLS, contract),
-            formal=contract.get("acceptance_spec") is not None,
-            version=state.get("terminal_protocol", 1))
+    def __init__(self, codex, broker, run_id, capability, *, deadline, tools=None):
+        if tools is None:
+            from .mcp_server import _SAP_TOOLS
+            from .runtime_report_contract import tools_for_contract
+            from .runtime_input_control import tools_for_task
+            contract = broker.report_contract(run_id)
+            state = broker.store.get_harness_state(run_id)
+            tools = tools_for_task(tools_for_contract(_SAP_TOOLS, contract),
+                formal=contract.get("acceptance_spec") is not None,
+                version=state.get("terminal_protocol", 1))
         self.names = frozenset(item["name"] for item in tools)
         self.specs = [{"type": "namespace", "name": self.namespace,
             "description": "This run's approved read-only SAP Broker and evidence/report gates.",

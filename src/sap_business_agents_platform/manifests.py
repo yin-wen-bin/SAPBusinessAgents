@@ -34,6 +34,7 @@ ALLOWED_RULE_OPERATIONS = {
     "prepare_control_object_lookup",
     "resolve_control_object_master",
     "evidence_summary",
+    "replay_verified_query_v1",
     "extract_bounded_values",
     "resolve_mrp_analysis_context",
     "resolve_demand_forecast_context",
@@ -76,8 +77,9 @@ class ManifestError(ValueError):
 
 
 class AgentRepository:
-    def __init__(self, agents_root: Path) -> None:
+    def __init__(self, agents_root: Path, *, publication_store=None) -> None:
         self.agents_root = agents_root
+        self.publication_store = publication_store
         self._gate = repository_gate(agents_root.parent)
 
     @contextmanager
@@ -160,6 +162,8 @@ class AgentRepository:
                 **package,
                 "lifecycle": lifecycle,
                 "active": lifecycle["state"] == "active",
+                **({"publication_evidence":self.publication_evidence(package["manifest"])}
+                   if self.publication_store is not None and version is None else {}),
             }
 
     def lifecycle(self, directory_or_agent: Path | str) -> dict[str, Any]:
@@ -232,7 +236,18 @@ class AgentRepository:
         raise KeyError(agent_id)
 
     def executable(self) -> list[dict[str, Any]]:
-        return [item for item in self.list() if is_agent_executable(item)]
+        values = [item for item in self.list() if is_agent_executable(item)]
+        if self.publication_store is None:
+            return values
+        from .publication_evidence import agent_receipts, runtime_eligible
+        receipts = agent_receipts(self.publication_store)
+        return [item for item in values if runtime_eligible(self.publication_evidence(item, receipts))]
+
+    def publication_evidence(self, agent, receipts=None):
+        from .publication_evidence import agent_receipts, agent_status
+        root = self.agents_root.parent
+        return agent_status(root, self._path(agent["slug"]).relative_to(root), agent,
+                            agent_receipts(self.publication_store) if receipts is None else receipts)
 
     def _load_path(self, path: Path) -> dict[str, Any]:
         try:
@@ -391,6 +406,8 @@ def validate_execution(agent: dict[str, Any], source: str = "agent.json") -> Non
                 raise ManifestError(f"{location} skill input must be an object")
         if executor == "rule" and step.get("operation") not in ALLOWED_RULE_OPERATIONS:
             raise ManifestError(f"{location}.operation is not an approved local rule")
+    from .converted_query import validate as validate_conversion
+    validate_conversion(agent)
     if agent.get("schemaVersion") == 2:
         _validate_page_contract(agent, inputs, source)
         _validate_workflow_mapping(agent, seen, source)
@@ -402,6 +419,9 @@ def is_agent_executable(agent: dict[str, Any]) -> bool:
     if agent.get("kind") == "platform_assistant":
         return False
     validation = agent.get("validation")
+    if isinstance(validation, dict) and validation.get("acceptanceMode") in ("codex_trial_review", "runtime_trial_review"):
+        return bool(agent.get("execution") and validation.get("verdict") == "PASS" and validation.get("executable") is True
+                    and _valid_review_receipt(validation))
     deterministic_runtime = bool(
         isinstance(validation, dict)
         and validation.get("acceptanceMode") == "deterministic_runtime"
@@ -453,6 +473,13 @@ def _localized_titles(
         for locale in values:
             values[locale].append(str(title[locale]))
     return values
+
+
+def derive_output_display(schema: Any) -> dict[str, list[str]]:
+    """Authoring projection only; catalogue validation remains strict."""
+    if not isinstance(schema, dict) or schema.get("type") != "object":
+        raise ManifestError("Output Schema must be an object", issue_code="output_schema_invalid", path="/manifest/execution/outputSchema")
+    return _localized_titles(schema.get("properties"), "execution.outputSchema")
 
 
 def derive_input_display(schema: Any) -> dict[str, list[str]]:
@@ -824,6 +851,25 @@ def _validate_acceptance(value: Any, source: str) -> None:
             )
 
 
+def _valid_review_receipt(value):
+    if value.get("acceptanceMode") == "codex_trial_review":
+        provider = "codex"
+        if value.get("reviewProvider", provider) != provider:
+            return False
+    elif value.get("acceptanceMode") == "runtime_trial_review":
+        provider = value.get("reviewProvider")
+        if (provider not in ("codex", "workbuddy") or not isinstance(value.get("reviewModel"), str)
+                or not value["reviewModel"].strip()):
+            return False
+    else:
+        return False
+    return (value.get("freeQueryComparison") == value.get("fixedAgentComparison") == "NOT_TESTED"
+            and value.get("blockingLimitations", []) == []
+            and value.get("providers") == [f"{provider}-sdk-trial-review"] and value.get("evidenceScope") == "bounded"
+            and all(isinstance(value.get(k), str) and re.fullmatch(r"sha256:[0-9a-f]{64}", value[k])
+                    for k in ("reviewDigest", "trialReportDigest")))
+
+
 def _validate_live_acceptance(value: Any, source: str) -> None:
     if value is None:
         return
@@ -836,8 +882,12 @@ def _validate_live_acceptance(value: Any, source: str) -> None:
     if value.get("acceptanceMode") is not None and value.get("acceptanceMode") not in {
         "three_stage",
         "deterministic_runtime",
+        "codex_trial_review",
+        "runtime_trial_review",
     }:
         raise ManifestError(f"{source}.validation.acceptanceMode is invalid")
+    if value.get("acceptanceMode") in ("codex_trial_review", "runtime_trial_review") and value.get("verdict") == "PASS" and not _valid_review_receipt(value):
+        raise ManifestError(f"{source}.validation has an invalid trial review receipt")
     for field in ("freeQueryComparison", "fixedAgentComparison"):
         if value.get(field) is not None and value.get(field) not in {
             "MATCH",

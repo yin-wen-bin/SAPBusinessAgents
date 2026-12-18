@@ -444,12 +444,15 @@ import { publicValues, validateDraftInput, changedDefinition, clearDiscoveredInp
 // Render the actual TSX without building the catalog or starting a browser/API.
 const require = createRequire(import.meta.url);
 async function component(name, dependencies = {}) {
+  if (["CodexTrialReview", "AgentDraftConversation"].includes(name))
+    dependencies["./TrialReviewNarrative"] = await component("TrialReviewNarrative");
   dependencies["../lib/acceptancePresentation"] = await import("../src/lib/acceptancePresentation.ts");
   dependencies["../lib/acceptanceIcons"] = await import("../src/lib/acceptanceIcons.ts");
   if (name === "AcceptanceOverview") dependencies["./AcceptanceReadiness"] = await component("AcceptanceReadiness");
   if (name === "AgentDraftWorkspace") dependencies["./AcceptanceOverview"] = await component("AcceptanceOverview");
   dependencies["../lib/assistantPresentation"] = await import("../src/lib/assistantPresentation.ts");
   dependencies["../lib/assistantClarification"] = await import("../src/lib/assistantClarification.ts");
+  dependencies["../lib/workAssistant"] = await import("../src/lib/workAssistant.ts");
   if (["AgentDraftConversation", "WorkflowAssistant"].includes(name)) dependencies["./AssistantHistory"] = await component("AssistantHistory");
   if (["AgentDraftWorkspace", "WorkflowAssistant"].includes(name)) dependencies["./AssistantResize"] = await component("AssistantResize");
   if (name === "AgentDraftConversation") dependencies["./AssistantRound"] = await component("AssistantRound");
@@ -465,6 +468,7 @@ async function component(name, dependencies = {}) {
   }
   if (name === "AgentDraftWorkspace") {
     dependencies["./AgentSampleProgress"] = await component("AgentSampleProgress");
+    dependencies["./CodexTrialReview"] = await component("CodexTrialReview");
     dependencies["./AgentTrialProgress"] = await component("AgentTrialProgress");
     dependencies["./AgentFeedbackProgress"] = await component("AgentFeedbackProgress");
     dependencies["./AgentPublicationProgress"] = await component("AgentPublicationProgress");
@@ -769,12 +773,15 @@ test("public presentation rows read localized cells from the validated values ar
 
 test("workbench uses confirmed live discovery, protected inputs and formal publishability", async () => {
   const source = await readFile(new URL("../src/components/AgentDraftWorkspace.tsx", import.meta.url), "utf8");
-  assert.match(source, /className="draft-assistant-actions"[\s\S]*?submitFeedback\("explain"\)[\s\S]*?解释问题/);
-  assert.match(source, /className="draft-assistant-actions"[\s\S]*?submitFeedback\("revise"\)[\s\S]*?修改草稿/);
+  const trialReviewPanel = source.slice(source.indexOf("{draft.trial_review && !campaignActive"), source.indexOf(": <AcceptanceOverview"));
+  assert.match(trialReviewPanel, /<CodexTrialReview\b/);
+  assert.doesNotMatch(trialReviewPanel, /查看历史三级验收|View previous three-stage acceptance/);
+  assert.match(source, /openWorkAssistant\(\{target, context:context\.runId/);
+  assert.doesNotMatch(source, /onClick=\{\(\) => submitFeedback\("(explain|revise)"\)\}/);
   assert.doesNotMatch(source, /draft-assistant-modes|feedbackIntent|请求解释|提交修改要求/);
   assert.match(source, /retryIntent === intent/);
   assert.match(source, /uncertainFeedback && pendingFeedbackRequest\.current\?\.intent !== intent/);
-  assert.match(source, /disabled=\{busy \|\| draft\.status === "published" \|\| remoteConflict \|\| uncertainFeedback \|\| \(active && !feedbackTaskActive\)\}/);
+  assert.match(source, /<CodexTrialReview\b/);
   assert.match(source, /\/ui-state/);
   assert.match(source, /autoDiscover: false/);
   assert.match(source, /sensitiveInputs: secrets/);
@@ -905,7 +912,9 @@ test("input overview derives names from Schema and keeps requirement badges sepa
     assert.match(html, /<ul class="draft-input-definition-list"><li class="draft-input-definition"[^>]*><details><summary>/);
     assert.match(html, /<code>date<\/code><\/span><span class="draft-input-definition-meta">/);
     assert.match(html, locale === "zh" ? /设置查询条件与输出/ : /Set query conditions and output/);
-    assert.match(html, locale === "zh" ? /<h2>结果结构预览<\/h2>[\s\S]*?<button[^>]*>让 AI 调整<\/button>/ : /<h2>Result structure preview<\/h2>[\s\S]*?<button[^>]*>Ask AI to adjust<\/button>/);
+    assert.match(html, locale === "zh" ? /<h2>结果结构预览<\/h2>/ : /<h2>Result structure preview<\/h2>/);
+    assert.doesNotMatch(html, /<button[^>]*>(?:让 AI 调整|Ask AI to adjust)<\/button>/);
+    assert.match(html, locale === "zh" ? /让 AI 调整此字段/ : /Ask AI to adjust this field/);
     assert.doesNotMatch(html, /错误旧展示|Stale display/);
   }
 });

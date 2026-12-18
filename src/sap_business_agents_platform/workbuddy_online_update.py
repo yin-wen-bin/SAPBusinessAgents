@@ -30,6 +30,52 @@ SWITCH_BLOCKERS = {
     'startup_other_writers_active', 'startup_switch_recovery_required',
 }
 
+def model_failure_detail(root, record):
+    """Read only this failed attempt's job. No replay, log scraping or inference from timeout alone."""
+    if (record.get('phase') != 'model_verification' or not record.get('model_submitted')
+            or not re.fullmatch(r'update_[0-9a-f]{32}', record.get('operation_id') or '')):
+        return {}
+    from .workbuddy_model_protocol import SCHEMA
+    from .workbuddy_model_probe import DataEnvelopeProbe
+    op = record['operation_id']
+    task = 'model_check_' + digest(op)
+    base = Path(root).resolve()
+    path = base/op/'candidate/.local-data/runtimes/workbuddy/jobs'/(digest(task)+'.json')
+    try:
+        if path.resolve() != path:
+            return {}
+        job = json.loads(path.read_bytes())
+        binding = record['source_binding']
+        if (job['task_id'] != task or job['operation'] != 'model_check'
+                or job['status'] not in {'failed','timed_out'} or job['cleanup_complete'] is not True
+                or not record.get('candidate_environment_digest')
+                or job['environment_digest'] != record['candidate_environment_digest']
+                or job['runtime_model'] != binding['default_model_id']
+                or any(job.get(k) != binding[k] for k in ('authentication_revision','service_site_digest'))):
+            return {}
+        last = job.get('last_output_check') or {}
+        reason = (job.get('failure_diagnostic') or {}).get('probe_output_reason')
+        end = job.get('failure_code')
+        if end not in {'workbuddy_deadline_exceeded','workbuddy_structured_output_invalid',
+                       'workbuddy_structured_output_missing','workbuddy_terminal_correction_stalled','workbuddy_result_missing'}:
+            return {}
+        if (job.get('probe_wire_contract') == DataEnvelopeProbe.version
+                and job.get('probe_semantic_schema_sha256') == digest(SCHEMA)
+                and reason in DataEnvelopeProbe.instructions):
+            return {'reason':reason,'ended_by':end}
+        # Legacy jobs stored schema errors, NOT the name/value of the extra key.
+        # Never label a random timeout as this specific structure problem.
+        fields = last.get('root_fields') or {}
+        issues = {(v.get('constraint'),v.get('path')) for v in last.get('validation_issues',[])}
+        if (not job.get('probe_wire_contract') and last.get('phase') == 'native_candidate'
+                and last.get('schema_sha256') == digest(SCHEMA) and last.get('schema_valid') is False
+                and set(fields) == set(SCHEMA['required']) and all(x.get('present') is False for x in fields.values())
+                and {('required','/'+k) for k in fields} | {('additionalProperties','/')} <= issues):
+            return {'reason':'probe_root_fields_missing','ended_by':end}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return {}
+
 
 class OnlineUpdate:
     def __init__(self, registry):
@@ -86,6 +132,8 @@ class OnlineUpdate:
             'candidate_environment_digest','error','outcome','cleanup_complete','observed_versions',
             'downloaded_bytes','total_bytes','filename','cache_reused','model_submitted','model_check_limit',
             'parent_operation_id','recovery','checkpoints','reconciliation','primary_failure','retry_of'}}
+        if public.get('status') == 'failed' and (public.get('error') or {}).get('code') == 'workbuddy_update_model_failed':
+            public['error'].update(model_failure_detail(self.root,self.record))
         if 'recovery' not in public or self.record.get('status')=='rolled_back':
             from .workbuddy_update_recovery import recovery_offer
             public['recovery'] = recovery_offer(self.registry, self.record)
@@ -218,7 +266,8 @@ class OnlineUpdate:
             try: clean=(backend.cleanup_complete() if backend else True) and self.record.get('cleanup_complete') is not False
             except Exception: clean=False
             state='cleanup_pending' if not clean else 'rolled_back' if self.record.get('status')=='rolled_back' else 'needs_review' if activated or backend is not None and not backend.switch_safe or phase in {'installation','cleanup','version_confirmation'} or isinstance(exc,(asyncio.CancelledError,TimeoutError)) and self.record.get('model_submitted') else 'failed'
-            self.emit(status=state,phase=phase,cleanup_complete=clean,error={'code':code,'phase':phase})
+            detail = model_failure_detail(self.root,self.record) if code == 'workbuddy_update_model_failed' and clean else {}
+            self.emit(status=state,phase=phase,cleanup_complete=clean,error={'code':code,'phase':phase,**detail})
         finally:
             if backend:
                 try: await backend.close()
@@ -317,10 +366,15 @@ class UpdateBackend:
             if session and (session.manager.supervisor.active or session.manager.supervisor.pending() or session.authentication.checking or not session.adapter.cleanup_complete):
                 raise failure('runtime_cleanup_incomplete','cleanup')
 
-    async def verify(self,receipt,emit,claim_model):
+    async def verify(self,receipt,emit,claim_model,*,claim_auth=None):
         from .workbuddy_online_evidence import infrastructure,certificate,copy_evidence
         from .workbuddy_sdk_target_audit import TargetAdmissionAudit
         self.session=CandidateSession(self.registry,self.record,receipt['environment_digest'])
+        # Private same-version worker maintenance has a single explicitly
+        # authorized official check. Consume its durable allowance before any
+        # dispatch, including a failed/unknown response. Ordinary SDK updates
+        # keep their existing authentication recovery policy.
+        if claim_auth is not None:claim_auth()
         emit(phase='authentication_verification');await self.session.authenticate()
         # Compare the real candidate account before any model dispatch.
         account=self.session.authentication._account('workbuddy')
@@ -336,6 +390,8 @@ class UpdateBackend:
             raise failure('workbuddy_update_model_failed','model_verification')
         self.preflight()
         if self.session.authentication.view('workbuddy').get('authentication_context_status')!='current':
+            if claim_auth is not None:
+                raise failure('runtime_authentication_context_changed','authentication_verification')
             emit(phase='authentication_verification');await self.session.authenticate()
         emit(phase='target_audit')
         cert=await asyncio.to_thread(certificate,self.session,self.old_certificate,report,operations=self.old_operations,supports=self.old_certificates)

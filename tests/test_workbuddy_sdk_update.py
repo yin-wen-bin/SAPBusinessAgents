@@ -341,7 +341,7 @@ def test_existing_rest_route_preserves_target_and_never_claims_candidate_install
         calls.append((sdk_id,kwargs))
         return {'current_version':'1.0.0','maintenance_kind':'upgrade_candidate','activated':False,'restart_required':False}
     fake.update=update
-    app=create_app(Settings(repository_root=ROOT,data_root=tmp_path/'data',draft_root=tmp_path/'drafts',skillhub_root=tmp_path/'skills'),
+    app=create_app(Settings(repository_root=tmp_path,data_root=tmp_path/'data',draft_root=tmp_path/'drafts',skillhub_root=tmp_path/'skills'),
         planner=object(),sdk_manager=fake,embedded_provider=HealthyEmbeddedProvider())
     with TestClient(app) as client:
         reply=client.post('/api/system/sdks/codebuddy-agent-sdk/update?expectedTargetVersion=1.1.0',headers={'X-SAPBA-Action':'sdk-update'})

@@ -106,13 +106,19 @@ def test_v4_date_and_metadata_replacement_do_not_reuse_old_type():
 
 
 def test_full_lookup_schema_can_prove_date_is_not_local_but_not_drop_it_on_items():
-    scoped = scope()
+    scoped = scope(inputs={"supplier": INPUT["supplier"], "posting_date_to": INPUT["posting_date_to"]})
     lookup = {**SOURCE, "entity_set": "Suppliers", "filters": [{"field": "Supplier", "value": "17300001"}]}
     with pytest.raises(RuntimeContractError):
         scoped.check(lookup)
-    scoped.record_schema({"ok": True, "data": {"schema_authority": True, "fields_truncated": False,
-        "service": SOURCE, "fields": [{"entity_set": "Suppliers", "field_name": "Supplier", "data_type": "Edm.String"}]}})
+    lookup_schema = {"ok": True, "data": {"schema_authority": True, "fields_truncated": False,
+        "service": SOURCE, "fields": [{"entity_set": "Suppliers", "field_name": "Supplier", "data_type": "Edm.String"}]}}
+    scoped.record_schema(lookup_schema)
     scoped.check(lookup)
+    company_scoped = scope()
+    company_scoped.record_schema(lookup_schema)
+    with pytest.raises(RuntimeContractError, match="runtime_query_scope_rejected") as missing_company:
+        company_scoped.check(lookup)
+    assert missing_company.value.detail["validation_issues"][0]["scope_issue"] == "service_scope_mapping_or_verified_relation_required"
     candidate = plan()
     candidate["filters"].pop()
     with pytest.raises(RuntimeContractError):

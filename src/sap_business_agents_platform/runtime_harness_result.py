@@ -2,10 +2,98 @@
 import time
 from .models import RunPresentation
 
+
+def safe_runtime_failure(value):
+    """Only platform error identifiers, never exception text or provider logs."""
+    from .runtime_diagnostics import _STAGE_CODES
+    value = value if isinstance(value, dict) else {}
+    known = _STAGE_CODES | {
+        'workbuddy_task_busy', 'workbuddy_job_already_closed',
+        'workbuddy_job_index_recovery_required', 'workbuddy_attempt_mismatch',
+        'workbuddy_resume_not_authorized', 'workbuddy_resume_source_missing',
+        'workbuddy_resume_index_required', 'workbuddy_resume_archive_invalid',
+        'runtime_execution_failed', 'harness_deadline_exceeded',
+    }
+    code = value.get('code')
+    code = code if isinstance(code, str) and code in known else 'runtime_execution_failed'
+    phase = value.get('phase')
+    phase = phase if isinstance(phase, str) and phase in {
+        'dispatch', 'resume_dispatch', 'execution', 'sdk_initialize', 'thread_start',
+        'thread_resume', 'turn_start', 'message_stream', 'terminal_output', 'final_handoff',
+    } else 'execution'
+    category = ('runtime_task_conflict' if code in {'workbuddy_task_busy', 'workbuddy_attempt_mismatch'}
+                else 'runtime_resume_blocked' if code.startswith('workbuddy_resume_') else 'runtime_execution')
+    result = {'code': code, 'phase': phase, 'category': category}
+    if isinstance(value.get('provider_id'), str) and value['provider_id'] in {'codex', 'workbuddy'}:
+        result['provider_id'] = value['provider_id']
+    source = value.get('source_error')
+    if (isinstance(source, dict) and source.get('code') == 'sap_read_http_error'
+            and source.get('http_status') == 401):
+        result['source_error'] = {'code': 'sap_read_http_error', 'http_status': 401,
+                                  'category': 'sap_authentication'}
+    return result
+
+
+def interruption_summary(failure, *, has_evidence, time_exhausted=False):
+    failure = safe_runtime_failure(failure)
+    if time_exhausted:
+        zh, en = '已达到运行时间上限。', 'The runtime limit was reached. '
+    elif failure['code'] == 'report_final_submission_missing':
+        zh = '只收到了报告草稿或文本，没有收到明确提交的最终稿。'
+        en = 'No final report was explicitly submitted; a preview or text alone cannot be delivered. '
+    elif failure['code'].startswith('report_delivery_'):
+        zh = '最终稿与本次任务、证据或运行回执未能通过交付核对。'
+        en = 'The final report could not be bound to this run, its evidence and its read receipts. '
+    elif failure['code'] == 'workbuddy_task_busy':
+        if failure['phase'] == 'resume_dispatch':
+            zh = '补充答案已收到，但恢复执行遇到任务占用冲突；需要核对执行记录。'
+            en = 'Your answer was received, but resuming execution hit a task ownership conflict; execution records need review. '
+        else:
+            zh = '任务执行遇到占用冲突；需要核对执行记录。'
+            en = 'Execution hit a task ownership conflict; execution records need review. '
+    elif failure['code'] == 'workbuddy_resume_not_authorized':
+        zh = '补参恢复所需的任务归属或清理确认不完整，未继续执行。'
+        en = 'Input resumption lacks confirmed task ownership or cleanup; execution did not continue. '
+    elif failure['code'] == 'workbuddy_resume_source_missing':
+        zh = '补参对应的原执行记录缺失，未继续执行。'
+        en = 'The original execution record for this answer is missing; execution did not continue. '
+    elif failure['code'] == 'workbuddy_resume_index_required':
+        zh = '当前执行记录缺少安全恢复索引，需要维护核对后才能继续。'
+        en = 'The execution journal lacks the safe resumption index; maintenance review is required. '
+    elif failure['code'] == 'workbuddy_resume_archive_invalid':
+        zh = '原执行记录的路径或归档完整性核对未通过，已阻止补参恢复。'
+        en = 'The original execution path or archive integrity check failed; input resumption was blocked. '
+    elif failure['code'] == 'workbuddy_attempt_mismatch':
+        zh = '执行记录归属不一致，已阻止本次执行记录写入。'
+        en = 'Execution attempt ownership does not match; the record write was blocked. '
+    else:
+        zh = f"运行环境执行中断（{failure['code']}）。"
+        en = f"Runtime execution was interrupted ({failure['code']}). "
+    if has_evidence:
+        zh += '已保留已取得的只读证据，尚未形成完整业务结论。'
+        en += 'Collected read-only evidence was retained; it is not a complete business conclusion.'
+    else:
+        zh += '尚未取得可用业务数据，已保留工具调用与失败诊断。'
+        en += 'No usable business data was obtained; tool calls and failure diagnostics were retained.'
+    if failure.get('source_error'):
+        zh += '另有 SAP HTTP 401 登录认证失败，需要单独核对连接。'
+        en += ' SAP also returned HTTP 401 authentication failure; its connection needs separate review.'
+    return {'zh': zh, 'en': en}
+
+
 def outcome_errors(outcome):
     """Transport failure is not an empty SAP result or a business-evidence gap."""
     if outcome.status == 'completed':
         return []
+    if getattr(outcome, 'runtime_failure', None):
+        failure = safe_runtime_failure(outcome.runtime_failure)
+        result = [{**{k: v for k, v in failure.items() if k != 'source_error'},
+                   'message': 'Runtime execution did not finish; this is not an empty SAP business result.',
+                   'missing_evidence': outcome.missing_evidence}]
+        if failure.get('source_error'):
+            result.append({**failure['source_error'], 'phase': 'source_access',
+                           'message': 'SAP returned HTTP 401; connection authentication requires review.'})
+        return result
     if outcome.stop_reason == 'terminal_handoff_failed':
         code = next((c for c in outcome.missing_evidence if c in {
             'runtime_structured_output_missing', 'runtime_structured_output_invalid',
@@ -91,8 +179,11 @@ def finalize(settings, store, broker, run_id, payload, *, thread_id, turn_count,
             presentation_error = "presentation_schema_invalid"
     final_report_validated = False
     if presentation is not None and presentation.validation_ref:
+        submission = state.get("submitted_report") if state.get("report_delivery_protocol") else None
+        snapshot_calls = ([c for c in raw_calls if c["call_id"] == submission["call_id"]]
+                          if submission else raw_calls)
         validated_snapshot = _validated_presentation_snapshot(
-            presentation.validation_ref, raw_calls
+            presentation.validation_ref, snapshot_calls
         )
         if validated_snapshot is not None:
             presentation = validated_snapshot
@@ -118,6 +209,17 @@ def finalize(settings, store, broker, run_id, payload, *, thread_id, turn_count,
             business_complete = False
             missing_evidence.append('report_verification_receipt_changed')
         else:
+            # Only a committed, freshly reverified v2 receipt may classify a
+            # superseded exploratory read as audit-only. Unknown refs fail closed.
+            roles = proof.scope_receipt.get("roles", {})
+            if (state.get("submitted_report") and state.get("report_delivery_protocol")
+                    and proof.coverage.status == "verified" and proof.scope_receipt.get("run_id") == run_id
+                    and roles and all(item.get("evidence_ref") in roles for item in evidence)
+                    and set(evidence_refs) == {ref for ref, role in roles.items()
+                                               if role in ("final", "prerequisite", "configuration")}):
+                source_complete = _evidence_sources_complete(
+                    [item for item in evidence if item.get("evidence_ref") in roles
+                     and roles[item["evidence_ref"]] != "exploration"])
             missing_evidence = [g for g in missing_evidence if g not in {
                 'source_business_completeness_unproven', 'monetary_claims_unverified'}]
             business_complete = any(d.status == 'verified' for d in (
@@ -159,6 +261,15 @@ def finalize(settings, store, broker, run_id, payload, *, thread_id, turn_count,
             "zh": str((payload.get("summary") or {}).get("zh") or "查询未得出结论。"),
             "en": str((payload.get("summary") or {}).get("en") or "The query was inconclusive."),
         }
+    if state.get("report_delivery_protocol") and payload.get("status") != "waiting_input":
+        # A fresh proof may supersede a previous assessment, never the final submitter's stated limits.
+        missing_evidence.extend(payload.get("missing_evidence") or [])
+        source_complete = source_complete and payload.get("source_complete") is True
+        business_complete = business_complete and source_complete and not missing_evidence and status == "completed"
+        if not business_complete:
+            status = "inconclusive"
+            if not missing_evidence:
+                missing_evidence.append("business_claims_unverified")
     if status == "completed" and (not source_complete or missing_evidence):
         status = "inconclusive"
     missing_evidence = list(dict.fromkeys(missing_evidence))

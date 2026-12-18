@@ -11,6 +11,11 @@ export const legacyDraftStep = (value: unknown): DraftStep | undefined => {
   return draftStepNames.includes(key as DraftStep) ? key as DraftStep : aliases[key];
 };
 export const localText = (value: any, locale: Locale): string => typeof value === "object" && value !== null ? String(value[locale] ?? "") : String(value ?? "");
+/** Format only the public identity recorded for this review; never use the current default SDK. */
+export function reviewRuntimeLabel(binding?: { provider_id?: string; model?: string } | null): string {
+  const provider = binding?.provider_id === "codex" ? "Codex" : binding?.provider_id === "workbuddy" ? "WorkBuddy" : "";
+  return [provider, typeof binding?.model === "string" ? binding.model.trim() : ""].filter(Boolean).join(" · ");
+}
 export const publicInput = (property: ExecutionInputProperty) => property["x-sapba-internal"] !== true && property["x-sapba-workflow-only"] !== true;
 export const inputType = (property: ExecutionInputProperty) => Array.isArray(property.type) ? property.type.find((value) => value !== "null") : property.type;
 export const parseList = (value: string) => value.split(/[\n,;，；]+/u).map((item) => item.trim()).filter(Boolean);
@@ -60,7 +65,61 @@ export function feedbackDuration(seconds: number | null, locale: Locale): string
   return locale === "zh" ? `${hours ? `${hours}小时` : ""}${hours || minutes ? `${minutes}分` : ""}${remainder}秒` : `${hours ? `${hours}h ` : ""}${hours || minutes ? `${minutes}m ` : ""}${remainder}s`;
 }
 
-export function feedbackFailureText(code: unknown, locale: Locale): string {
+// Use only server-classified errors and known numeric fields; no SDK text or prompt fragments.
+export function feedbackContextFailureText(code: unknown, locale: Locale, diagnostic?: any, review = false): string {
+  const zh = locale === "zh";
+  let text: string;
+  switch (code) {
+    case "agent_authoring_context_too_large":
+    case "trial_review_context_too_large":
+      text = zh ? "当时的平台字符数预检拦截了请求，未发给模型。这不代表模型窗口不足。"
+        : "The platform’s former character limit blocked this request before it reached the model. This was not a model context-window error.";
+      break;
+    case "draft_prompt_capacity_preflight":
+      text = zh ? "完整请求超出本次可用的模型窗口，该请求未发送。"
+        : "The complete request exceeds the available model window and was not sent.";
+      break;
+    case "draft_prompt_provider_context_limit":
+      text = zh ? "模型服务明确报告：本次请求超出上下文窗口。"
+        : "The model service reported that this request exceeds its context window.";
+      break;
+    case "draft_prompt_transport_limit":
+      text = zh ? "本次消息超过平台传输大小限制；这不是模型窗口错误。"
+        : "The message exceeds the platform transport size limit, not the model context window.";
+      break;
+    case "draft_prompt_workspace_limit":
+      text = zh ? "本次工作区文件超过平台大小限制；这不是模型窗口错误。"
+        : "The workspace exceeds the platform file size limit, not the model context window.";
+      break;
+    default: return "";
+  }
+  const label: Record<string, [string, string]> = { draft:["草稿","draft"], history:["对话历史","conversation history"],
+    trial:["试运行结果","trial results"], feedback:["本轮消息","current message"], instructions:["指令","instructions"],
+    tools:["工具说明","tool definitions"], schema:["输出格式","output schema"], issues:["校验问题","validation issues"], context:["请求上下文","request context"] };
+  const sizes = typeof code === "string" && code.startsWith("draft_prompt_") ? diagnostic?.section_chars : undefined;
+  if (code === "draft_prompt_capacity_preflight"
+      && Number.isSafeInteger(diagnostic?.window_tokens) && diagnostic.window_tokens > 0
+      && Number.isSafeInteger(diagnostic?.exact_input_tokens) && diagnostic.exact_input_tokens >= 0) {
+    const reserve = diagnostic.reserved_output_tokens;
+    const reserved = Number.isSafeInteger(reserve) && reserve >= 0
+      ? (zh ? `，预留输出 ${reserve}` : `, reserved output ${reserve}`) : "";
+    text += zh ? ` 输入 ${diagnostic.exact_input_tokens}${reserved}，窗口 ${diagnostic.window_tokens} tokens。`
+      : ` Input ${diagnostic.exact_input_tokens}${reserved}; window ${diagnostic.window_tokens} tokens.`;
+  }
+  const parts = Object.keys(label).filter(k => Number.isSafeInteger(sizes?.[k]) && sizes[k] > 0);
+  if (parts.length) {
+    const k = parts.reduce((a,b) => sizes[a] >= sizes[b] ? a : b);
+    const chars = sizes[k].toLocaleString(zh ? "zh-CN" : "en-US");
+    text += zh ? ` 已统计部分中，${label[k][0]}最大（${chars} 字符）。` : ` Largest measured section: ${label[k][1]} (${chars} characters).`;
+  }
+  return text + (review || code === "trial_review_context_too_large"
+    ? (zh ? " 本次审阅未产生通过结论，草稿未更改。" : " This review did not grant a pass or change the draft.")
+    : (zh ? " 本轮未更改草稿。" : " This turn did not change the draft."));
+}
+
+export function feedbackFailureText(code: unknown, locale: Locale, diagnostic?: any, review = false): string {
+  const context = feedbackContextFailureText(code, locale, diagnostic, review);
+  if (context) return context;
   const labels: Record<string, [string, string]> = {
     agent_feedback_timeout: ["本轮超过记录的处理时限，未应用修改。请核对当前修订后重试。", "This turn exceeded its recorded processing limit; no changes were applied. Review the current revision before retrying."],
     runtime_authentication_check_required: ["Runtime 认证尚未通过，未进入草稿修改。请先重新核对认证；仅凭本提示不能认定账号已退出。", "Runtime authentication is not confirmed; draft editing has not started. Recheck authentication first; this message alone does not mean you signed out."],
@@ -107,7 +166,6 @@ export function feedbackFailureText(code: unknown, locale: Locale): string {
     runtime_model_not_registered: ["草稿绑定的模型不在当前目录中。请检查系统配置，不会自动切换模型。", "The draft's bound model is not in the current catalog. Check system settings; the model will not be switched automatically."],
     agent_draft_conflict: ["草稿修订已变化。请核对最新内容后重试。", "The draft revision changed. Review the latest content before retrying."],
     agent_draft_operation_active: ["另一项草稿操作尚未结束，请等待或取消后重试。", "Another draft operation is still active. Wait or cancel it before retrying."],
-    agent_authoring_context_too_large: ["当前定义与对话内容过长，请缩小本轮修改范围后重试。", "The definition and conversation are too large. Narrow the requested change before retrying."],
     agent_harness_sandbox_preflight_failed: ["隔离工作区预检未通过，本轮未开放工具执行。已接受的回环限制不会绕过文件权限检查。", "Workspace isolation preflight failed; tools were not started. The accepted loopback limitation does not waive filesystem checks."],
     agent_harness_sandbox_preflight_timeout: ["隔离命令启动预检超时，尚未进入模型修改阶段，未应用修改。请检查本机 SDK 沙盒状态后重试。", "Sandbox command startup preflight timed out before model editing. No changes were applied. Check the local SDK sandbox and retry."],
     agent_harness_ambiguous_changes: ["本轮同时返回文件修改和 JSON 修改，未应用歧义结果。请重试并采用一种修改方式。", "This turn mixed file edits and JSON edits. Ambiguous changes were not applied; retry using one editing method."],

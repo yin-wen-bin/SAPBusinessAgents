@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import inspect
 import json
@@ -7,12 +8,13 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Protocol
+from threading import RLock
+from typing import Any, Callable, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .codex_planner import Planner
-from .manifests import AgentRepository, validate_manifest
+from .manifests import AgentRepository, is_agent_executable, validate_manifest
 from .skills import SkillRegistry
 
 
@@ -103,6 +105,7 @@ class PluginRegistration:
     status: PluginStatus = PluginStatus.discovered
     last_health: dict[str, Any] | None = None
     error: dict[str, Any] | None = None
+    health_generation: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,19 +142,28 @@ class PluginManager:
         self.runtime_enabled = dict(runtime_enabled or {})
         self._registrations: dict[str, PluginRegistration] = {}
         self._providers: dict[str, PluginProvider] = {}
+        self._lock = RLock()
+        self._startup_health: dict[str, asyncio.Task[None]] = {}
         self.rescan()
 
     def bind_provider(self, plugin_id: str, provider: PluginProvider) -> None:
-        if plugin_id not in self._registrations:
-            raise PluginError(f"Unknown plugin: {plugin_id}", code="plugin_not_found")
-        self._providers[plugin_id] = provider
-        registration = self._registrations[plugin_id]
-        registration.provider = provider
-        if registration.manifest.enabled and registration.status == PluginStatus.failed:
-            registration.status = PluginStatus.discovered
-            registration.error = None
+        with self._lock:
+            registration = self._get(plugin_id)
+            self._providers[plugin_id] = provider
+            if registration.provider is provider:
+                return
+            registration.provider = provider
+            registration.health_generation += 1
+            if registration.manifest.enabled:
+                registration.status = PluginStatus.discovered
+                registration.last_health = None
+                registration.error = None
 
     def rescan(self) -> dict[str, Any]:
+        with self._lock:
+            return self._rescan()
+
+    def _rescan(self) -> dict[str, Any]:
         manifests = dict(self.defaults)
         sources = {plugin_id: "built-in" for plugin_id in manifests}
         errors: list[dict[str, str]] = []
@@ -195,59 +207,131 @@ class PluginManager:
             "errors": errors,
         }
 
-    async def start(self) -> None:
-        for plugin_id, registration in self._registrations.items():
-            if registration.manifest.enabled:
+    async def start(self, *, startup: bool = False, defer_catalog_health: Callable[[], bool] | None = None) -> None:
+        """Defer only the platform's local catalog probes, never arbitrary providers."""
+        from .startup_control import startup_phase
+
+        await self._cancel_startup_health()
+        local_catalogs = {
+            "business-agent-catalog": BusinessAgentPluginProvider,
+            "sapskillhub": SkillhubPluginProvider,
+        }
+        pending = []
+        for plugin_id, registration in list(self._registrations.items()):
+            if not registration.manifest.enabled:
+                continue
+            provider = registration.provider
+            if defer_catalog_health is not None and type(provider) is local_catalogs.get(plugin_id):
+                pending.append((plugin_id, (registration, provider, registration.health_generation)))
+                continue
+            with startup_phase(f"plugin_health.{plugin_id}") if startup else nullcontext():
                 await self.health(plugin_id)
+        if pending and defer_catalog_health is not None:
+            # Consult recovery state only after the blocking checks. A queued
+            # recovery must not dispatch into a capability still being checked.
+            if defer_catalog_health():
+                self._startup_health = {
+                    plugin_id: asyncio.create_task(
+                        self._check_startup_catalog(plugin_id, expected, background=True),
+                        name=f"sapba-startup-health-{plugin_id}",
+                    )
+                    for plugin_id, expected in pending
+                }
+            else:
+                for plugin_id, expected in pending:
+                    await self._check_startup_catalog(plugin_id, expected, background=False)
+
+    async def _check_startup_catalog(self, plugin_id, expected, *, background: bool) -> None:
+        from .startup_control import startup_phase
+
+        prefix = "background_plugin_health" if background else "plugin_health"
+        with startup_phase(f"{prefix}.{plugin_id}"):
+            await self._check_health(plugin_id, expected=expected)
+
+    async def wait_for_startup_health(self, plugin_id: str) -> None:
+        """Preserve the initial catalog GET without making liveness wait."""
+        task = self._startup_health.get(plugin_id)
+        if task is not None and not task.done():
+            # A disconnected GET must not cancel the shared local check.
+            await asyncio.gather(asyncio.shield(task), return_exceptions=True)
+
+    async def _cancel_startup_health(self) -> None:
+        tasks, self._startup_health = tuple(self._startup_health.values()), {}
+        for task in tasks:
+            task.cancel()
+        # Only local reads run in the workers. Cancellation drops late results.
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def stop(self) -> None:
-        for registration in self._registrations.values():
-            if registration.manifest.enabled:
-                registration.status = PluginStatus.stopped
+        await self._cancel_startup_health()
+        with self._lock:
+            for registration in self._registrations.values():
+                if registration.manifest.enabled:
+                    registration.status = PluginStatus.stopped
+                    registration.health_generation += 1
 
     async def health(self, plugin_id: str) -> dict[str, Any]:
-        registration = self._get(plugin_id)
-        if not registration.manifest.enabled:
-            registration.status = PluginStatus.disabled
-            result = {"ok": False, "code": "plugin_disabled"}
-            registration.last_health = result
-            return result
-        if registration.provider is None:
-            registration.status = PluginStatus.failed
-            registration.error = {
-                "code": "plugin_provider_unbound",
-                "message": "The manifest was discovered but no trusted provider was bound.",
-            }
-            registration.last_health = {"ok": False, "error": registration.error}
-            return registration.last_health
-        registration.status = PluginStatus.starting
+        return await self._check_health(plugin_id)
+
+    async def _check_health(self, plugin_id: str, *, expected=None) -> dict[str, Any]:
+        with self._lock:
+            if expected is not None:
+                old, provider, generation = expected
+                current = self._registrations.get(plugin_id)
+                if current is not old or current.provider is not provider or current.health_generation != generation:
+                    return {"ok": False, "code": "plugin_health_superseded"}
+            registration = self._get(plugin_id)
+            if not registration.manifest.enabled:
+                registration.status = PluginStatus.disabled
+                result = {"ok": False, "code": "plugin_disabled"}
+                registration.last_health = result
+                return result
+            provider = registration.provider
+            if provider is None:
+                registration.status = PluginStatus.failed
+                registration.error = {
+                    "code": "plugin_provider_unbound",
+                    "message": "The manifest was discovered but no trusted provider was bound.",
+                }
+                registration.last_health = {"ok": False, "error": registration.error}
+                return registration.last_health
+            registration.status = PluginStatus.starting
+            registration.health_generation += 1
+            generation = registration.health_generation
         try:
-            result = await registration.provider.health()
+            result = await provider.health()
             if not isinstance(result, dict):
                 raise TypeError("health check did not return an object")
-            registration.last_health = result
-            registration.error = None
-            registration.status = (
-                PluginStatus.ready if result.get("ok") is True else PluginStatus.degraded
-            )
-            return result
+            error = None
+            status = PluginStatus.ready if result.get("ok") is True else PluginStatus.degraded
         except Exception as exc:
-            registration.status = PluginStatus.failed
-            registration.error = {
+            status = PluginStatus.failed
+            error = {
                 "code": str(getattr(exc, "code", "plugin_health_failed")),
                 "message": str(exc),
             }
-            registration.last_health = {"ok": False, "error": registration.error}
-            return registration.last_health
+            result = {"ok": False, "error": error}
+        with self._lock:
+            if (self._registrations.get(plugin_id) is registration
+                    and registration.provider is provider
+                    and registration.status == PluginStatus.starting
+                    and registration.health_generation == generation):
+                registration.last_health = result
+                registration.error = error
+                registration.status = status
+        return result
 
     async def set_enabled(self, plugin_id: str, enabled: bool) -> dict[str, Any]:
-        registration = self._get(plugin_id)
-        registration.manifest = registration.manifest.model_copy(update={"enabled": enabled})
-        registration.status = PluginStatus.discovered if enabled else PluginStatus.disabled
-        registration.error = None
-        overrides = self._read_enabled_overrides()
-        overrides[plugin_id] = enabled
-        self._write_enabled_overrides(overrides)
+        with self._lock:
+            registration = self._get(plugin_id)
+            registration.manifest = registration.manifest.model_copy(update={"enabled": enabled})
+            registration.status = PluginStatus.discovered if enabled else PluginStatus.disabled
+            registration.error = None
+            registration.health_generation += 1
+            overrides = self._read_enabled_overrides()
+            overrides[plugin_id] = enabled
+            self._write_enabled_overrides(overrides)
         if enabled:
             await self.health(plugin_id)
         return self.get(plugin_id)
@@ -408,7 +492,7 @@ class SkillhubPluginProvider:
         self.registry = registry
 
     async def health(self) -> dict[str, Any]:
-        skills = self.registry.list()
+        skills = await asyncio.to_thread(self.registry.list)
         return {
             "ok": True,
             "data": {
@@ -584,9 +668,13 @@ class BusinessAgentPluginProvider:
         self.repository = repository
 
     async def health(self) -> dict[str, Any]:
+        return await asyncio.to_thread(self._catalog_health)
+
+    def _catalog_health(self) -> dict[str, Any]:
+        agents = self.repository.list()
         return {
             "ok": True,
-            "data": {"agents": len(self.repository.list()), "executable": len(self.repository.executable())},
+            "data": {"agents": len(agents), "executable": sum(is_agent_executable(item) for item in agents)},
         }
 
     def list(self) -> list[dict[str, Any]]:
@@ -855,6 +943,11 @@ class AgentRuntimeCapability:
                 "selected_at": None,
             }
         return method(provider_id)
+
+    def trial_review_snapshot(self) -> dict[str, Any]:
+        planner = self._planner()
+        method = getattr(planner, "trial_review_snapshot", None)
+        return method() if callable(method) else self.snapshot()
 
     def snapshot_for_model(self, provider_id: str, model_id: str) -> dict[str, Any]:
         # This capability owns a PluginManager, not an SDKManager. Resolve model

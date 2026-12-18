@@ -1,5 +1,5 @@
 ---
-import { Bot, Languages, MessageSquareText, Network, Plug, Settings } from "@lucide/astro";
+import { Bot, Languages, MessageSquareText, Network, Plug, Settings, MessagesSquare } from "@lucide/astro";
 import { agentManagementPath, askPath, homePath, pluginsPath, settingsPath, workflowsPath } from "../lib/urls";
 import type { Locale } from "../lib/types";
 
@@ -16,6 +16,9 @@ const alternateLocale: Locale = locale === "zh" ? "en" : "zh";
 <header class="site-header">
   <a class="site-brand" href={homePath(base, locale)}>SAP Business Agents</a>
   <nav class="header-actions" aria-label={locale === "zh" ? "全局导航" : "Global navigation"}>
+    <button type="button" class="header-link work-assistant-launcher" data-open-work-assistant aria-haspopup="dialog" aria-label={locale === "zh" ? "打开工作助手" : "Open work assistant"} title={locale === "zh" ? "工作助手" : "Work assistant"}>
+      <MessagesSquare size={18} aria-hidden="true"/><span>{locale === "zh" ? "工作助手" : "Work assistant"}</span>
+    </button>
     <a class="header-link" href={askPath(base, locale)}>
       <MessageSquareText size={18} stroke-width={1.8} aria-hidden="true" />
       <span>{locale === "zh" ? "自由查询" : "Free query"}</span>

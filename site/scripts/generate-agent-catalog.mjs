@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { deriveAgentPresentation } from "./agent-presentation.mjs";
+import { deriveAgentPresentation, isTrialReviewMode, validTrialReviewReceipt } from "./agent-presentation.mjs";
 
 export const MODULES = ["Common", "FI", "CO", "SD", "MM", "PP"];
 const SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -270,8 +270,11 @@ function validateLiveValidation(validation, source) {
   if (validation.executable !== undefined && typeof validation.executable !== "boolean") {
     throw new Error(`${source}.validation.executable must be boolean`);
   }
-  if (validation.acceptanceMode !== undefined && !["three_stage", "deterministic_runtime"].includes(validation.acceptanceMode)) {
+  if (validation.acceptanceMode !== undefined && !["three_stage", "deterministic_runtime"].includes(validation.acceptanceMode) && !isTrialReviewMode(validation.acceptanceMode)) {
     throw new Error(`${source}.validation.acceptanceMode is invalid`);
+  }
+  if (isTrialReviewMode(validation.acceptanceMode) && validation.verdict === "PASS" && !validTrialReviewReceipt(validation)) {
+    throw new Error(source + ".validation has an invalid trial review receipt");
   }
   for (const field of ["freeQueryComparison", "fixedAgentComparison"]) {
     if (validation[field] !== undefined && !["MATCH", "MISMATCH", "BLOCKED", "NOT_TESTED"].includes(validation[field])) {

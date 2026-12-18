@@ -7,7 +7,7 @@ _LOCALIZED_TEXT_SCHEMA = {
     "properties": {"zh": {"type": "string"}, "en": {"type": "string"}},
 }
 
-def turn_prompt(query, *, continuing, acceptance_spec=None, version=1):
+def turn_prompt(query, *, continuing, acceptance_spec=None, version=1, platform_delivery=False):
     prompt = _turn_prompt(query, continuing=continuing)
     if version == 2:
         start = prompt.index("If one essential business identifier is missing")
@@ -17,9 +17,10 @@ def turn_prompt(query, *, continuing, acceptance_spec=None, version=1):
             "These tools pause the run through the platform; do not return a waiting_input business terminal. ") + prompt[end:]
     from .runtime_clarification import POLICY
     prompt += "\n" + POLICY
-    prompt += "\n" + report_instructions(acceptance=acceptance_spec is not None)
+    prompt += "\n" + report_instructions(acceptance=acceptance_spec is not None, platform_delivery=platform_delivery)
     from .runtime_terminal_contract import handoff_instructions
-    prompt += handoff_instructions(terminal_schema(acceptance_spec, version=version))
+    if not platform_delivery:
+        prompt += handoff_instructions(terminal_schema(acceptance_spec, version=version))
     if acceptance_spec and version == 2:
         prompt += ("\nFormal tasks are non-interactive. Request missing frozen case inputs with request_query_clarification; do not request a bank receipt. Never claim a successful comparison without evidence. "
             "Pass acceptance_projection together with report to sap_final_report_validate, following this frozen projection contract: "
@@ -141,7 +142,7 @@ _HARNESS_OUTPUT_SCHEMA: dict[str, Any] = {
     },
 }
 
-def _developer_instructions(*, full_access: bool = False, budget: dict[str, Any] | None = None) -> str:
+def _developer_instructions(*, full_access: bool = False, budget: dict[str, Any] | None = None, platform_delivery=False) -> str:
     instructions = """
 You are the read-only SAP research and evidence agent inside SAPBusinessAgents.
 Use iterative tool calls: search the public web when documentation or tool discovery can improve
@@ -245,14 +246,16 @@ block must cite run-scoped SAP evidence. For a list question with no more than 2
 the primary table must contain every qualifying business record, not only exceptions or highlighted
 subsets. Include the dates, statuses, paired amount/currency, and other fields needed to reproduce the
 requested business classification. An optional exception table may follow only after that complete
-primary table. Before finishing, call
+primary table.""".strip()
+    from .runtime_report_contract import HANDOFF_DEFINITION, DELIVERY_INSTRUCTIONS
+    if platform_delivery:
+        instructions += " " + DELIVERY_INSTRUCTIONS
+    else:
+        instructions += """ Before finishing, call
 sap_final_report_validate with the exact presentation object and then copy its validation_ref into the
 final presentation without changing any other presentation content. Prioritize this mandatory
 validation over optional document expansion after the core business result is supported. Return exactly the requested
-structured output.
-""".strip()
-    from .runtime_report_contract import HANDOFF_DEFINITION
-    instructions += "\n" + HANDOFF_DEFINITION
+structured output.""" + "\n" + HANDOFF_DEFINITION
     if full_access:
         instructions = instructions.replace(
             "The only executable tools are the two provided MCP servers plus native Web Search. Never use shell,\nfiles, browser automation, computer use, subagents, or write-capable actions.",

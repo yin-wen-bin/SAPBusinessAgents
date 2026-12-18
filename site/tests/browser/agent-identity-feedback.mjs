@@ -124,6 +124,7 @@ async function installMocks(context, state) {
           execution: { started_at: iso(state.now - 125000), deadline_at: iso(state.now + 3475000), timeout_seconds: 3600, elapsed_seconds: 125 } } });
       return respond({ status: "running", turn: 5, operation_id: "synthetic-operation" });
     }
+    if (method === "GET" && path === "/api/system/free-query-history") return respond({ retention_days: 30 });
     if (method === "GET" && path === "/api/system/sdk-runtimes") return respond({ items: [sdkFixture(state)], default_provider_id: "synthetic" });
     if (method === "GET" && path === "/api/system/sdk-runtimes/synthetic/models") return respond(modelFixture(state));
     if (method === "POST" && path === "/api/system/sdk-runtimes/synthetic/models/check") {
@@ -279,7 +280,7 @@ try {
       assert.equal(await effort.inputValue(), "high");
       assert.deepEqual(await effort.locator("option").evaluateAll((items) => items.map((item) => item.value)), ["low", "medium", "high", "xhigh"]);
       await effort.selectOption("low");
-      const selectModel = modelRow.getByRole("button", { name: tr("设为默认模型", "Set as default model"), exact: true });
+      const selectModel = page.locator(".settings-editor-footer").getByRole("button", { name: tr("保存模型", "Save model"), exact: true });
       assert.equal(await selectModel.isDisabled(), true);
       let releaseCheck; state.modelCheckGate = new Promise((resolve) => { releaseCheck = resolve; });
       await modelRow.getByRole("button", { name: tr("检查兼容性", "Check compatibility"), exact: true }).click();
@@ -295,7 +296,8 @@ try {
       await page.reload(); await modelRow.waitFor(); assert.equal(await effort.inputValue(), "low");
       await selectModel.click();
       await eventually(() => state.defaultModel, "synthetic-model", "Default selection keeps saved model effort");
-      await modelRow.locator(".sdk-model-badge.is-selected").waitFor();
+      await page.locator(".settings-editor-footer .settings-saved").waitFor();
+      assert.equal(await page.locator(".environment-model strong").first().innerText(), "synthetic-model");
       await eventually(() => selectModel.count(), 0, "The refreshed row reflects the selected model");
       assert.deepEqual(state.modelWrites, [{ model_id: "synthetic-model" }]);
       assert.equal(state.effort, "low");

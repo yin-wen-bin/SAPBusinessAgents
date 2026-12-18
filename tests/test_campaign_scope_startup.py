@@ -18,7 +18,8 @@ from sap_business_agents_platform.engine import RunCoordinator
 from sap_business_agents_platform.harness import HarnessToolBroker, CodexHarnessController
 from sap_business_agents_platform.runtime import RuntimeRouter
 from sap_business_agents_platform.runtime_authentication import RuntimeAuthenticationService
-from sap_business_agents_platform.runtime_contract import RuntimeContractError, RuntimeResult, RuntimeSession
+from sap_business_agents_platform.runtime_contract import RuntimeContractError
+from sap_business_agents_platform.runtime_input_control import InputPause
 from sap_business_agents_platform.workbuddy_harness import WorkBuddyHarnessController
 from sap_business_agents_platform.workbuddy_supervisor import WorkBuddySupervisor
 from sap_business_agents_platform.workbuddy_site import make_configuration
@@ -106,8 +107,11 @@ def test_campaign_admission_reaches_real_scope_parser_and_preserves_failure(tmp_
         assert scoped.bounds[0]["operator"] == "le" and scoped.bounds[0]["day"].isoformat() == INPUT["posting_date_to"]
         scoped.record_schema(metadata())
         scoped.check(plan(value="2023-01-01" if case == "wider_plan" else "2022-12-31T00:00:00"))
-        assert request.output_schema["properties"]["input_kind"]["type"] == "null"
-        assert request.output_schema["properties"]["input_field"]["type"] == "null"
+        # New campaigns use V2: input requests are committed controls, never
+        # nullable legacy fields or a waiting_input business terminal.
+        assert context["state"]["terminal_protocol"] == 2
+        assert {"input_kind", "input_field", "clarification_question"}.isdisjoint(request.output_schema["properties"])
+        assert request.output_schema["properties"]["status"]["enum"] == ["completed", "inconclusive"]
         if case == "native_terminal_missing":
             from sap_business_agents_platform.runtime_terminal_contract import VERSION
             failure = RuntimeContractError("runtime_structured_output_missing")
@@ -116,12 +120,12 @@ def test_campaign_admission_reaches_real_scope_parser_and_preserves_failure(tmp_
                 "terminal_convergence": {"without_progress": 2}}
             raise failure
         if case == "business_question":
-            value = {"status": "waiting_input", "intent": "read", "clarification_question": "请确认业务范围 / Confirm business scope",
-                "input_kind": None, "input_field": None, "summary": {"zh": "需要业务确认", "en": "Business confirmation needed"},
-                "source_complete": False, "business_complete": False, "missing_evidence": [], "evidence_refs": [],
-                "executed_plans": [], "presentation": None, "acceptance_projection": None}
+            control = await broker.handle(context["run_id"], context["capability"],
+                "request_query_clarification", {"question": "请确认业务范围 / Confirm business scope"})
+            assert control["ok"] is True
             context["thread_id"] = "offline-native"
-            return RuntimeResult(value, RuntimeSession(provider, "offline-native"), cleanup_complete=True)
+            context["cleanup_state"]["complete"] = True
+            raise InputPause()
         raise RuntimeContractError("offline_native_boundary_observed")
     monkeypatch.setattr(CodexHarnessDriver, "harness_turn", native)
     monkeypatch.setattr(WorkBuddyHarnessDriver, "harness_turn", native)

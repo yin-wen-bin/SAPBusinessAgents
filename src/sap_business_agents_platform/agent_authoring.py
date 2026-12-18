@@ -18,9 +18,9 @@ from types import SimpleNamespace
 from typing import Any
 
 from .acceptance import agent_execution_digest
-from .agent_feedback_context import clarification_state, conversation_context, pending_questions, safe_context
+from .agent_feedback_context import clarification_state, conversation_context, pending_questions, public_context_diagnostic, safe_context
 from .managed_rules import validate_managed_rule
-from .manifests import ManifestError, derive_input_display, validate_execution
+from .manifests import ManifestError, derive_input_display, derive_output_display, validate_execution
 from .models import utc_now
 from .relationships import apply_advisory_relationship_policy
 
@@ -36,12 +36,23 @@ def apply_package_edits(package: dict[str, Any], edits: Any) -> dict[str, Any]:
     def invalid() -> None:
         raise AgentLifecycleError("Runtime returned an invalid targeted Agent edit.", code="runtime_agent_feedback_invalid")
 
+    def allowed(tokens: tuple[str, ...]) -> bool:
+        return tokens[0] in {"manifest", "readme", "rules", "files"} and not (
+            tokens[0] == "manifest" and (len(tokens) == 1 or tokens[1] in {"validation", "slug", "module", "version"}))
+
+    return apply_checked_edits(package, edits, allowed=allowed, invalid=invalid)
+
+
+def apply_checked_edits(document, edits, *, allowed, invalid):
+    """Copy-on-write JSON Pointer edits using the caller's editable path policy."""
     if not isinstance(edits, list) or not 1 <= len(edits) <= 100:
         invalid()
     try:
-        if len(json.dumps(edits, ensure_ascii=False, allow_nan=False).encode("utf-8")) > 100_000:
-            invalid()
-    except (TypeError, ValueError):
+        # Edits are already model output. Require valid UTF-8 JSON (including
+        # finite numbers), not a byte count masquerading as model capacity.
+        for part in json.JSONEncoder(ensure_ascii=False, allow_nan=False).iterencode(edits):
+            part.encode("utf-8")
+    except (TypeError, ValueError, RecursionError):
         invalid()
     parsed: list[tuple[str, tuple[str, ...], dict[str, Any]]] = []
     seen: list[tuple[str, ...]] = []
@@ -53,15 +64,13 @@ def apply_package_edits(package: dict[str, Any], edits: Any) -> dict[str, Any]:
         if op not in {"add", "replace", "remove"} or set(edit) != required or not isinstance(path, str) or not path.startswith("/") or re.search(r"~(?![01])", path):
             invalid()
         tokens = tuple(token.replace("~1", "/").replace("~0", "~") for token in path[1:].split("/"))
-        if tokens[0] not in {"manifest", "readme", "rules", "files"} or any(not token for token in tokens):
-            invalid()
-        if tokens[0] == "manifest" and (len(tokens) == 1 or tokens[1] in {"validation", "slug", "module", "version"}):
+        if any(not token for token in tokens) or not allowed(tokens):
             invalid()
         if any(tokens[:len(previous)] == previous or previous[:len(tokens)] == tokens for previous in seen):
             invalid()
         seen.append(tokens)
         parsed.append((str(op), tokens, edit))
-    result = copy.deepcopy(package)
+    result = copy.deepcopy(document)
 
     def index(token: str, array: list[Any], *, insertion: bool = False) -> int:
         if token == "-" and insertion:
@@ -407,6 +416,10 @@ class AgentAuthoringMixin:
         snapshot = self._feedback_runtime_snapshot(draft)
         if not self._assistant_capabilities(snapshot)["image_input"]:
             raise self._authoring_error("This Runtime does not accept images.", "agent_feedback_image_unsupported")
+        return self.store_assistant_image(draft_id, data_url)
+
+    def store_assistant_image(self, draft_id: str, data_url: str) -> dict[str, Any]:
+        """Internal only: caller supplies a validated draft or server-owned work scope."""
         match = re.fullmatch(r"data:(image/png|image/jpeg);base64,([A-Za-z0-9+/=]+)", data_url)
         if not match:
             raise self._authoring_error("Only PNG or JPEG screenshots are supported.", "agent_feedback_image_invalid")
@@ -469,11 +482,11 @@ class AgentAuthoringMixin:
         return {"draft_id": draft_id, "baseline": "revision", "from_revision": source,
                 "to_revision": target, "changes": package_changes(before, after)}
 
-    def _apply_package(self, draft_id: str, expected_revision: int, package: dict[str, Any], *, kind: str, operation_id: str, record_turn: bool = True, decision: dict[str, Any] | None = None, safe_runtime: bool = False, deadline_check: Any = None, runtime_thread_id: str | None = None, runtime_snapshot: dict | None = None, runtime_binding_change: dict | None = None, allow_catalog_module_change: bool = False, preserve_validation: bool = False) -> dict[str, Any]:
-        self._assert_operation(draft_id, operation_id, expected_revision)
-        draft = self.store.get_agent_authoring_draft(draft_id)
+    def _checked_authoring_package(self, draft: dict, previous: dict, package: dict, *, kind: str,
+                                   safe_runtime: bool, allow_catalog_module_change: bool = False,
+                                   preserve_validation: bool = False) -> dict:
+        """Normalize/check the candidate in memory. Never persist or run candidate code."""
         self._assert_editable(draft)
-        previous = self.store.get_agent_authoring_revision(draft_id, expected_revision)["package"]
         package = copy.deepcopy(package)
         manifest = package.get("manifest")
         identity_changed = self._prepare_identity_package(draft, package, kind=kind)
@@ -498,6 +511,8 @@ class AgentAuthoringMixin:
         if identity_changed:
             manifest["validation"] = self._not_tested_identity_validation()
         self._validate_package_paths(package)
+        from .authoring_checks import check_storage_boundary
+        check_storage_boundary(package, previous)
         if kind in {"feedback", "manual_edit"}:
             try:
                 manifest["inputs"] = derive_input_display(manifest.get("execution", {}).get("inputSchema"))
@@ -506,8 +521,13 @@ class AgentAuthoringMixin:
                 # correction. Runtime proposals must pass the full gate now.
                 if safe_runtime:
                     raise
+            try:
+                manifest["outputs"] = derive_output_display(manifest.get("execution", {}).get("outputSchema"))
+            except ManifestError:
+                if safe_runtime:
+                    raise
         if safe_runtime:
-            validate_execution(manifest, f"agent-draft:{draft_id}")
+            validate_execution(manifest, f"agent-draft:{draft['draft_id']}")
             from .authoring_checks import (
                 revision_business_output_issues,
                 candidate_input_issues,
@@ -527,6 +547,15 @@ class AgentAuthoringMixin:
                 validate_managed_rule(package["rules"], expected_digest=(manifest.get("managedRule") or {}).get("sha256"))
             elif manifest.get("managedRule"):
                 raise self._authoring_error("The declared managed rule source is missing.", "agent_managed_rule_missing")
+        return package
+
+    def _apply_package(self, draft_id: str, expected_revision: int, package: dict[str, Any], *, kind: str, operation_id: str, record_turn: bool = True, decision: dict[str, Any] | None = None, safe_runtime: bool = False, deadline_check: Any = None, runtime_thread_id: str | None = None, runtime_snapshot: dict | None = None, runtime_binding_change: dict | None = None, allow_catalog_module_change: bool = False, preserve_validation: bool = False, work_candidate_digest: str | None = None) -> dict[str, Any]:
+        self._assert_operation(draft_id, operation_id, expected_revision)
+        draft = self.store.get_agent_authoring_draft(draft_id)
+        previous = self.store.get_agent_authoring_revision(draft_id, expected_revision)["package"]
+        package = self._checked_authoring_package(draft, previous, package, kind=kind, safe_runtime=safe_runtime,
+            allow_catalog_module_change=allow_catalog_module_change, preserve_validation=preserve_validation)
+        manifest = package["manifest"]
         diff = package_changes(previous, package)
         if runtime_binding_change is not None:
             diff.append({'path':'/metadata/runtime_snapshot','kind':'runtime_binding','group':'basic',
@@ -587,6 +616,10 @@ class AgentAuthoringMixin:
                 "static_checks": None,
                 "trial": None,
             }
+        if work_candidate_digest is not None:
+            # The receipt and revision share one CAS. An unknown response must
+            # never cause another revision or mistake an unrelated edit for success.
+            draft["metadata"].setdefault("work_assistant_saves", {})[work_candidate_digest] = draft["revision"]
         path = self._draft_path(draft_id)
         if Path(draft["path"]).resolve() != path:
             raise self._authoring_error("Agent draft escaped its registered directory.", "agent_draft_path_invalid")
@@ -597,6 +630,8 @@ class AgentAuthoringMixin:
         committed = False
         try:
             self._write_package(staging, package)
+            from .work_assistant_diagnostics import verify_manifest_storage
+            verify_manifest_storage(package["manifest"], self._read_json(staging / "agent.json"))
             if callable(deadline_check):
                 deadline_check()
             path.replace(backup)
@@ -652,6 +687,11 @@ class AgentAuthoringMixin:
     def _public_feedback_turn(self, original: dict[str, Any]) -> dict[str, Any]:
         """Derive live elapsed time without rewriting history or fabricating old limits."""
         item = copy.deepcopy(original)
+        decision = item.get("decision", {})
+        decision.pop("proposed_edits", None)
+        diagnostic = public_context_diagnostic(decision.get("error_code"), decision.pop("context_diagnostic", None))
+        if diagnostic:
+            decision["context_diagnostic"] = diagnostic
         execution = item.get("decision", {}).get("execution")
         if isinstance(execution, dict) and execution.get("started_at") and item.get("status") in {"running", "queued", "cancelling"}:
             started = datetime.fromisoformat(execution["started_at"])
@@ -790,6 +830,9 @@ class AgentAuthoringMixin:
             fingerprint_data.pop("executionMode", None)
         if fingerprint_data.get("clarificationDisposition") is None:
             fingerprint_data.pop("clarificationDisposition", None)
+        for key in ("reviewAction", "reviewTurn", "reviewGap", "trialDigest"):
+            if fingerprint_data.get(key) is None:
+                fingerprint_data.pop(key, None)
         if not fingerprint_data.get("trustedLocalConfirmed"):
             fingerprint_data.pop("trustedLocalConfirmed", None)
         fingerprint = self._feedback_digest(fingerprint_data)
@@ -803,9 +846,13 @@ class AgentAuthoringMixin:
                         "base_revision": prior["base_revision"]}
         if int(payload.base_turn) != latest_turn:
             raise self._authoring_error("Agent conversation changed.", "agent_draft_conflict")
+        if intent == "review_trial":
+            from .agent_trial_review import admit
+            return admit(self, draft, payload, turns, fingerprint)
         if retry_of_turn is not None:
             source = next((item for item in turns if item["turn"] == retry_of_turn), None)
-            if not source or source["kind"] != "feedback" or source["status"] not in {"failed", "cancelled", "interrupted"}:
+            if (not source or source["kind"] != "feedback" or source["decision"].get("intent") == "review_trial"
+                    or source["status"] not in {"failed", "cancelled", "interrupted"}):
                 raise self._authoring_error("Only a failed or interrupted turn in this draft can be retried.", "agent_feedback_retry_invalid")
         feedback_context = self._feedback_context(draft_id, revision, payload)
         reply_id = getattr(payload, "reply_to_clarification_id", None)
@@ -935,6 +982,10 @@ class AgentAuthoringMixin:
         self._start_feedback_task(draft_id, turn, payload, claimed["task_id"])
 
     async def _run_feedback(self, draft_id: str, turn: dict[str, Any], payload: Any, operation_id: str) -> None:
+        if turn["decision"].get("intent") == "review_trial":
+            from .agent_trial_review import execute
+            await execute(self, draft_id, turn, operation_id)
+            return
         if (turn["decision"].get("runtime_snapshot", {}).get("provider_id") == "workbuddy"
                 and turn["decision"].get("clarification_disposition") != "defer"
                 and not self.runtime.workbuddy_reserved()):
@@ -1120,8 +1171,12 @@ class AgentAuthoringMixin:
             status = "cancelled"
             turn.update(status=status, decision={**turn["decision"], "error_code": "agent_feedback_cancelled"})
         except Exception as exc:
-            code = self._feedback_error_code(exc)
+            from .draft_prompt_material import context_failure
+            failure = context_failure(exc)
+            code = failure[0] if failure else self._feedback_error_code(exc)
             turn.update(status="failed", decision={**turn["decision"], "error_code": code})
+            if failure:
+                turn["decision"]["context_diagnostic"] = public_context_diagnostic(code, failure[1])
             if isinstance(exc, ManifestError):
                 turn["decision"]["validation_issues"] = [exc.public_issue()]
             from .authoring_harness import AuthoringHarnessError, public_issues, public_checkpoints
@@ -1138,8 +1193,10 @@ class AgentAuthoringMixin:
                 if isinstance(detail.get("harness"), dict):
                     turn["decision"]["harness"] = {"checks": public_checkpoints(detail["harness"].get("checks")),
                         "platform_apply": "not_performed", "live_testing": "not_performed"}
-                if detail.get("cleanup_failure_code") == "runtime_cleanup_incomplete":
-                    turn["decision"]["error_code"] = "runtime_cleanup_incomplete"
+            details = getattr(exc, "detail", None)
+            if isinstance(details, dict) and details.get("cleanup_failure_code") == "runtime_cleanup_incomplete":
+                turn["decision"]["error_code"] = "runtime_cleanup_incomplete"
+                turn["decision"].pop("context_diagnostic", None)
         finally:
             if tool_session is not None:
                 tool_broker.close_authoring_session(operation_id)
@@ -1147,11 +1204,13 @@ class AgentAuthoringMixin:
             turn["decision"]["tool_events"] = (operation.get("detail") or {}).get("tool_events") or []
             turn["decision"]["runtime_diagnostics"] = self.store.list_agent_conversation_turn_diagnostics(draft_id, int(turn["turn"]))
             code = turn["decision"].get("error_code")
-            if operation["status"] == "cancelling" and code not in {"agent_feedback_timeout", "agent_feedback_cleanup_failed"}:
+            if operation["status"] == "cancelling" and code not in {"agent_feedback_timeout", "agent_feedback_cleanup_failed", "runtime_cleanup_incomplete"}:
                 # Cancellation is a persisted write barrier, even if a Provider
                 # swallows CancelledError and returns a late revision proposal.
                 status = "cancelled"
                 turn.update(status=status, result_revision=None, diff=[], decision={**turn["decision"], "error_code": "agent_feedback_cancelled"})
+                code = turn["decision"]["error_code"]
+                turn["decision"].pop("context_diagnostic", None)
             turn["completed_at"] = utc_now()
             turn["decision"]["execution"].update(completed_at=turn["completed_at"], elapsed_seconds=max(0, monotonic() - started))
             self.store.save_agent_conversation_turn(turn)
@@ -1237,6 +1296,11 @@ class AgentAuthoringMixin:
         return self.conversation(draft_id)
 
     async def stop(self) -> None:
+        rechecks = list(getattr(self, "_review_rechecks", {}).values())
+        for task in rechecks:
+            task.cancel()
+        if rechecks:
+            await asyncio.gather(*rechecks, return_exceptions=True)
         image_cleanup = getattr(self, "_feedback_image_cleanup_task", None)
         if image_cleanup is not None:
             image_cleanup.cancel()

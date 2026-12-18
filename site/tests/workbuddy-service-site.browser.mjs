@@ -60,12 +60,11 @@ try {
     page.on("dialog", async dialog => { confirmations++; await dialog.accept(); });
     await page.goto("http://127.0.0.1:4339/");
     await page.locator('[data-runtime-tab="workbuddy"]').waitFor({state:'attached'});
-    if(width<=820) await page.locator('[data-runtime-picker]').selectOption('workbuddy');
-    else await page.locator('[data-runtime-tab="workbuddy"]').click();
-    const wb = page.locator(".sdk-card").filter({has: page.getByRole("heading", {name: "WorkBuddy", exact: true})});
-    const codex = page.locator(".sdk-card").filter({has: page.getByRole("heading", {name: "Codex", exact: true})});
+    const toggle = page.locator('[data-runtime-tab="workbuddy"]');
+    if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
+    const wb = page.locator('[data-provider-panel="workbuddy"]');
+    const codex = page.locator('[data-provider-panel="codex"]');
     const site = wb.getByRole("combobox", {name: locale === "zh" ? "服务站点" : "Service site"});
-    await wb.locator('.settings-site-editor > summary').click();
     await site.waitFor();
     assert.equal(await codex.locator(".sdk-service-site").count(), 0);
     assert.equal(await page.evaluate(() => window.syntheticWrites.length), 0);
@@ -80,7 +79,6 @@ try {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     await page.screenshot({path: path.join(destination, `${locale}-${width}.png`), fullPage: true});
     await page.reload();
-    await wb.locator('.settings-site-editor > summary').click();
     await site.waitFor(); assert.equal(await site.inputValue(), "international");
     const login = wb.getByRole("button", {name: locale === "zh" ? "登录" : "Sign in", exact: true});
     await login.focus(); await page.keyboard.press("Enter");

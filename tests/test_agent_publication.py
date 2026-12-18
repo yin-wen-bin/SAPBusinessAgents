@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import subprocess
 import threading
 import time
@@ -135,7 +136,9 @@ def test_site_fingerprint_includes_catalog_lifecycle_and_frontend_sources(tmp_pa
     assert before != after
 
 
-def test_manual_restart_builds_before_stopping_services_and_switch_does_not_stop_api() -> None:
+def test_manual_restart_uses_activated_launcher_and_switch_does_not_stop_api(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     root = Path(__file__).resolve().parents[1]
     startup = (root / "scripts" / "Start-SAPBusinessAgents.ps1").read_text(
         encoding="utf-8-sig"
@@ -143,8 +146,37 @@ def test_manual_restart_builds_before_stopping_services_and_switch_does_not_stop
     switch = (root / "scripts" / "Switch-SAPBusinessAgentsSite.ps1").read_text(
         encoding="utf-8-sig"
     )
-    assert startup.index('Name "site_build_before_restart"') < startup.index('Name "port_detection"')
-    assert "Stop-ExpectedListener -Name \"SAPBusinessAgents API\"" in startup
+    restart = (root / "restart-sap-business-agents.cmd").read_text(encoding="utf-8")
+    assert 'call "%~dp0start-sap-business-agents.cmd" -Restart %*' in restart
+    assert "scripts\\start-active.py" in startup
+    assert "if ($Restart) { $launcherArguments += '--restart' }" in startup
+    assert "Invoke-ActiveLauncher -Python $PlatformPython -Arguments $launcherArguments\n        return" in startup
+
+    definition = importlib.util.spec_from_file_location("publication_restart_bootstrap", root / "scripts/start-active.py")
+    bootstrap = importlib.util.module_from_spec(definition)
+    definition.loader.exec_module(bootstrap)
+    (tmp_path / ".local-data").mkdir()
+    (tmp_path / ".local-data/startup-api-current.json").write_text("{}")
+    python, launcher = tmp_path / "verified-python.exe", tmp_path / "frozen/service-startup.py"
+    resolved = []
+    calls = []
+
+    def resolve(checkout):
+        resolved.append(checkout)
+        return python, launcher
+
+    def dispatch(command, *, env):
+        calls.append((command, env))
+        return 0
+
+    monkeypatch.setattr(bootstrap, "resolve", resolve)
+    monkeypatch.setattr(bootstrap.subprocess, "call", dispatch)
+    arguments = ["ensure", "--root", str(tmp_path), "--restart", "--no-browser"]
+    assert bootstrap.main(arguments) == 0
+    assert resolved == [tmp_path.resolve()]
+    assert len(calls) == 1
+    assert calls[0][0] == [str(python), "-I", "-B", str(launcher), *arguments]
+    assert calls[0][1]["PYTHONDONTWRITEBYTECODE"] == "1"
     assert 'Stop-Site -ProcessId $oldPid' in switch
     assert "Stop-ExpectedListener" not in switch
     assert "Stop-Site" in switch

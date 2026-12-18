@@ -58,6 +58,16 @@ class WorkBuddySDKDriver:
 
     async def feedback_turn(self, session, prompt, *, cwd, workspace, thread_id, intent, image_inputs):
         from .runtime_prompts import AGENT_FEEDBACK_OUTPUT_SCHEMA
+        if intent == "review_trial":
+            from .trial_review import SCHEMA
+            if (session["profile"].get("full_access") is not False
+                    or self.owner._authoring.get() is not None
+                    or any(value is not None for value in (workspace, thread_id, image_inputs))):
+                raise RuntimeContractError("trial_review_context_invalid")
+            return await self.owner._structured_turn(prompt, SCHEMA, thread_id=None,
+                system_prompt="Review only the supplied saved trial and draft. No tools except the local "
+                              "StructuredOutput formatter. Never access SAP, files, or external services.",
+                native_schema=True, allow_repair=False)
         return await self.owner._structured_turn(prompt, AGENT_FEEDBACK_OUTPUT_SCHEMA, thread_id=None,
             system_prompt=("Trusted local Agent authoring. No production writes; SAP via authorized platform tools only."
                 if session["profile"]["full_access"] else "Draft-only feedback. Only the local StructuredOutput formatter is allowed. Never access SAP or the checkout."),
@@ -385,6 +395,7 @@ class WorkBuddyHarnessDriver:
         from .runtime_terminal_contract import VERSION as terminal_contract
         owner, run_id = self.owner, context["run_id"]
         contract = context.get("report_contract") or owner.broker.report_contract(run_id)
+        platform_delivery = bool(contract.get("delivery_protocol")) and request.operation == "free_query"
         tools = tools_for_contract(_SAP_TOOLS if request.permissions["acceptance_direct_baseline"] else _SAP_TOOLS + _TOOL_TOOLS, contract)
         from .runtime_input_control import tools_for_task
         tools = tools_for_task(tools, formal=bool(context["state"].get("acceptance_spec")),
@@ -399,12 +410,16 @@ class WorkBuddyHarnessDriver:
             if result.get("control") == "waiting_input" and result.get("ok") is True:
                 result = {**result, "_workbuddy_stop_after_response": True,
                           "_runtime_report_stop_code": "runtime_input_requested"}
+            if (platform_delivery and name == "sap_final_report_validate" and result.get("ok") is True
+                    and result.get("control") == "report_submitted"):
+                result = {**result, "_workbuddy_stop_after_response": True,
+                          "_runtime_report_stop_code": "platform_report_submitted"}
             stopped = stop_state(owner.store.get_harness_state(run_id))
             if stopped:
                 result = {**result, "_workbuddy_stop_after_response": True,
                     "_runtime_report_stop_code": stopped.get("stop_code") or "acceptance_report_validation_failed"}
             return budgeted_tool_response(result, broker=owner.broker, run_id=run_id,
-                deadline=request.deadline, tool_name=name)
+                deadline=request.deadline, tool_name=name, platform_delivery=platform_delivery)
         snapshot = {k: v for k, v in request.binding.items()
                     if k not in {"workspace_id", "candidate_access", "base_digest", "base_commit"}}
         # provider_id is omitted only when a historical snapshot did not carry it.
@@ -415,17 +430,42 @@ class WorkBuddyHarnessDriver:
             "protocol": "agent_runtime.v2", "web_search": False,
             "acceptance_direct_baseline": request.permissions["acceptance_direct_baseline"],
             "turn_count": context["turn_count"]})
+        resume_options = {}
+        input_control = context['state'].get('input_control') or {}
+        if input_control.get('status') == 'consumed':
+            if (request.operation != 'free_query' or input_control.get('run_id') != run_id
+                    or not input_control.get('cleanup_confirmed_at')
+                    or context['state'].get('cleanup_incomplete')):
+                raise WorkBuddyError('workbuddy_resume_not_authorized')
+            resume_options['input_resume'] = {'input_request_id': input_control.get('id'),
+                'generation': input_control.get('generation')}
         try:
             response = await owner.manager.supervisor.run(task_id=run_id, snapshot=snapshot,
                 operation=request.operation, payload={"prompt": request.prompt + ("\nPlatform-owned conversation context:\n" +
                     json.dumps(request.context, ensure_ascii=False) if request.context else ""),
-                    "system_prompt": (request.instructions or "") + native_contract.instructions() + native_terminal_instructions(native_contract.schema),
-                    "cwd": request.cwd, "tools": tools, "output_schema": native_contract.schema,
-                    "terminal_contract": terminal_contract,
+                    "system_prompt": (request.instructions or "") + ("" if platform_delivery else
+                        native_contract.instructions() + native_terminal_instructions(native_contract.schema)),
+                    "cwd": request.cwd, "tools": tools,
+                    **({} if platform_delivery else {"output_schema": native_contract.schema,
+                        "terminal_contract": terminal_contract}),
                     "timeout_ms": int(request.remaining() * 1000),
                     "terminal_v2": context["state"].get("terminal_protocol") == 2,
+                    "platform_report_delivery": platform_delivery,
                     "terminal_finalization_seconds": getattr(getattr(owner, "settings", None), "free_query_finalization_budget_seconds", 300)}, seconds=request.remaining(),
-                tool_handler=handle, emit=lambda kind, data: owner.store.append_event(run_id, kind, data))
+                tool_handler=handle, emit=lambda kind, data: owner.store.append_event(run_id, kind, data), **resume_options)
+            if platform_delivery:
+                # Only the supervisor's own callback path returns this control, never a worker result.
+                from .runtime_report_delivery import ReportSubmitted
+                receipt = owner.store.get_harness_state(run_id).get("submitted_report") or {}
+                if (response.get("host_control") != "report_submitted" or not receipt.get("validation_ref")
+                        or receipt["validation_ref"] != response.get("validation_ref")):
+                    raise RuntimeContractError("report_final_submission_missing")
+                handle_id = "workbuddy:" + run_id
+                context["thread_id"] = handle_id
+                owner.store.update_run(run_id, thread_id=handle_id)
+                owner.store.update_harness_state(run_id, {"thread_id": handle_id, "turn_count": context["turn_count"]})
+                await self.cleanup(run_id, context)
+                raise ReportSubmitted()
             owner.store.append_event(run_id, "workbuddy_terminal_output", output_diagnostic(response.get("text"),
                 operation=request.operation, output_format=response.get("output_format")))
             raise_if_stopped(owner.store.get_harness_state(run_id))

@@ -103,6 +103,52 @@ def test_hot_start_is_two_gets_and_no_disk_audit_or_lock(setup):
     assert state.starts == state.locks == writes == []
 
 
+@pytest.mark.parametrize('stale', ['pid', 'birth'])
+def test_late_ready_api_refreshes_only_its_same_release_receipt(setup, stale):
+    args, api, _, _, state, writes, _, identities = setup
+    path = args.root/'.local-data/startup-api-current.json'
+    saved = {**api, 'listener_identity':{**identities[10]}}
+    if stale == 'pid':
+        saved['pid'] = saved['listener_identity']['ProcessId'] = 999
+    else:
+        saved['listener_identity']['CreationDate'] = 'old-birth'
+    path.write_text(json.dumps(saved))
+    assert start(setup) == 0
+    assert simple.read(path) == {**api, 'pid':10, 'listener_identity':identities[10]}
+    assert len(writes) == len(state.locks) == 1
+    assert state.starts == []
+
+
+@pytest.mark.parametrize('blocked', ['reuse_only', 'maintenance'])
+def test_late_ready_receipt_refresh_respects_readonly_and_maintenance(setup, blocked):
+    args, api, _, _, state, writes, *_ = setup
+    path = args.root/'.local-data/startup-api-current.json'
+    saved = {**api, 'pid':999}
+    path.write_text(json.dumps(saved))
+    if blocked == 'reuse_only':
+        args.reuse_only = True
+    else:
+        (args.root/'.local-data/startup-maintenance.json').write_text('{"existing":"audit"}')
+    assert start(setup) == 0
+    assert simple.read(path) == saved
+    assert state.starts == state.locks == writes == []
+
+
+@pytest.mark.parametrize('timeout', [None, 17])
+def test_ordinary_start_uses_cold_start_budget_and_honors_explicit_timeout(tmp_path, monkeypatch, timeout):
+    record = tmp_path/'.local-data/startup-api-current.json'
+    record.parent.mkdir(parents=True)
+    record.write_text('{}')
+    observed = []
+    monkeypatch.setattr(simple, 'resolve', lambda root:(Path('python.exe'),Path('frozen.py')))
+    monkeypatch.setattr(simple, 'simple_start', lambda args,*rest:observed.append(args.timeout) or 0)
+    argv = ['ensure','--root',str(tmp_path),'--no-browser']
+    if timeout is not None:
+        argv += ['--timeout',str(timeout)]
+    assert simple.main(argv) == 0
+    assert observed == [300 if timeout is None else timeout]
+
+
 @pytest.mark.parametrize('missing', ['api', 'site', 'both'])
 def test_only_missing_services_start_without_activation_journal(setup, missing):
     args, api, site, script, state, writes, *_ = setup
@@ -229,6 +275,113 @@ def test_slow_start_stops_waiting_without_restart_or_repeated_dispatch(setup, mo
     assert setup[5] == []
 
 
+@pytest.mark.parametrize('slow', ['api', 'site'])
+@pytest.mark.parametrize('interruption', ['timeout', 'cancel'])
+def test_partial_cold_start_keeps_ready_identity_for_next_open(setup, monkeypatch, slow, interruption):
+    args, api, site, _, state, writes, _, identities = setup
+    state.api = state.site = False
+    original_status = simple.status
+    waiting = [True]
+
+    def status(url):
+        component = 'site' if 'sapba-build' in url else 'api'
+        return None if waiting[0] and component == slow else original_status(url)
+
+    clock = [0]
+
+    def sleep(seconds):
+        if interruption == 'cancel':
+            raise KeyboardInterrupt
+        clock[0] += seconds
+
+    monkeypatch.setattr(simple, 'status', status)
+    monkeypatch.setattr(simple, 'time', SimpleNamespace(
+        monotonic=lambda:clock[0], sleep=sleep, strftime=lambda value:'clock'))
+    error = KeyboardInterrupt if interruption == 'cancel' else ValueError
+    with pytest.raises(error):
+        start(setup)
+
+    ready = 'site' if slow == 'api' else 'api'
+    paths = {'api':args.root/'.local-data/startup-api-current.json',
+             'site':args.root/'.local-data/site-builds/current.json'}
+    original = {'api':api, 'site':site}
+    recorded = simple.read(paths[ready])
+    # The API listener may be a child of the Python launcher on Windows.
+    expected_pid = 102 if ready == 'site' else 10
+    assert recorded['pid'] == expected_pid
+    assert recorded['listener_identity'] == identities[expected_pid]
+    assert {key:value for key,value in recorded.items() if key not in {'pid','listener_identity'}} == {
+        key:value for key,value in original[ready].items() if key not in {'pid','listener_identity'}}
+    if slow == 'api':
+        assert simple.read(paths[slow]) == original[slow]
+        assert len(writes) == 1
+    else:
+        # Save the frontend's proven creation identity before readiness too;
+        # it may become healthy only after this invocation has timed out.
+        assert simple.read(paths['site'])['listener_identity'] == identities[102]
+        assert len(writes) == 2
+
+    waiting[0] = False
+    assert start(setup) == 0
+    assert len(state.starts) == 2  # Retry reuses both services, never duplicates them.
+
+
+def test_ready_frontend_is_recorded_when_api_process_exits(setup):
+    setup[4].api = setup[4].site = False
+    spawn = setup[6]['spawn']
+
+    def fail_api(argv, cwd, log):
+        process = spawn(argv, cwd, log)
+        if argv[0] != 'node.exe':
+            setup[4].api = False
+            process.poll = lambda:1
+        return process
+
+    setup[6]['spawn'] = fail_api
+    with pytest.raises(ValueError, match='api_exited'):
+        start(setup)
+    recorded = simple.read(setup[0].root/'.local-data/site-builds/current.json')
+    assert recorded['pid'] == 102
+    assert recorded['listener_identity'] == setup[7][102]
+    assert len(setup[5]) == 1
+
+
+def test_record_change_during_readiness_is_not_overwritten(setup):
+    args, _, _, _, state, writes, *_ = setup
+    state.api = state.site = False
+    original_spawn = setup[6]['spawn']
+    changed = args.root/'.local-data/site-builds/current.json'
+
+    def spawn(argv, cwd, log):
+        process = original_spawn(argv, cwd, log)
+        value = simple.read(changed)
+        value['fingerprint'] = 'c'*64
+        changed.write_text(json.dumps(value))
+        return process
+
+    setup[6]['spawn'] = spawn
+    with pytest.raises(ValueError, match='active_records_changed'):
+        start(setup)
+    assert simple.read(changed)['fingerprint'] == 'c'*64
+    assert writes == []
+
+
+def test_unconfirmed_new_frontend_is_not_recorded(setup):
+    _, _, _, _, state, writes, boot, identities = setup
+    state.site = False
+    original_spawn = boot['spawn']
+
+    def spawn(argv, cwd, log):
+        process = original_spawn(argv, cwd, log)
+        identities[process.pid]['CommandLine'] = 'node.exe unrelated.mjs'
+        return process
+
+    boot['spawn'] = spawn
+    with pytest.raises(ValueError, match='frontend_process_unconfirmed'):
+        start(setup)
+    assert writes == []
+
+
 @pytest.mark.parametrize('value', [[], 'not a health object'])
 def test_malformed_health_never_starts_another_service(setup, monkeypatch, value):
     monkeypatch.setattr(simple, 'status', lambda url:value)
@@ -257,3 +410,88 @@ def test_browser_only_opens_after_readiness(setup):
     setup[0].no_browser = False
     assert start(setup) == 0
     assert setup[4].browser == ['http://127.0.0.1:4321/zh/']
+
+
+CODEX = 'SAPBA_WORK_ASSISTANT_CODEX_NATIVE'
+WORKBUDDY = 'SAPBA_WORK_ASSISTANT_WORKBUDDY_NATIVE'
+
+
+@pytest.fixture
+def remembered_assistants(setup, monkeypatch):
+    args, api, _, _, state, _, boot, identities = setup
+    for key in (CODEX, WORKBUDDY):
+        monkeypatch.delenv(key, raising=False)
+    data = args.root / '.local-data'
+    archive = data / 'startup-releases' / api['source_digest']
+    script = archive / 'source/scripts/service-startup.py'
+    api['archive'] = str(archive)
+    (data / 'startup-api-current.json').write_text(json.dumps(api))
+    identities[10]['CommandLine'] = f'python.exe -I -B {script} serve'
+    pref = data / 'work-assistant-native.json'
+    pref.write_text(json.dumps(dict(source_digest=api['source_digest'], codex=True, workbuddy=True)))
+    monkeypatch.setattr(simple, 'resolve', lambda root: (Path('python.exe'), script))
+    return pref, ['ensure', '--root', str(args.root), '--no-browser']
+
+
+def test_cold_start_restores_only_api_flags_and_hot_open_does_not_reread(setup, remembered_assistants, monkeypatch):
+    pref, argv = remembered_assistants
+    state, boot = setup[4], setup[6]
+    state.api = state.site = False
+    observed = []
+    spawn = boot['spawn']
+
+    def capture(*args):
+        observed.append((simple.os.getenv(CODEX), simple.os.getenv(WORKBUDDY)))
+        return spawn(*args)
+
+    boot['spawn'] = capture
+    assert simple.main(argv) == 0
+    assert observed == [('1', '1'), (None, None)]
+    assert CODEX not in simple.os.environ and WORKBUDDY not in simple.os.environ
+    monkeypatch.setattr(simple, 'assistant_switches', lambda *_: pytest.fail('hot open reread preferences'))
+    assert simple.main(argv) == 0
+    assert len(observed) == 2 and pref.is_file()
+
+
+@pytest.mark.parametrize('value', ['{bad json', '[]', '{"source_digest":"bad"}',
+                                   json.dumps(dict(source_digest='c'*64, codex=True, workbuddy=True))])
+def test_invalid_or_other_release_does_not_enable_assistants_or_block_start(setup, remembered_assistants, value):
+    pref, argv = remembered_assistants
+    pref.write_text(value)
+    setup[4].api = False
+    spawn = setup[6]['spawn']
+
+    def check(*args):
+        assert CODEX not in simple.os.environ and WORKBUDDY not in simple.os.environ
+        return spawn(*args)
+
+    setup[6]['spawn'] = check
+    assert simple.main(argv) == 0
+    assert len(setup[4].starts) == 1
+
+
+def test_launch_error_restores_environment_and_honors_disable(setup, remembered_assistants, monkeypatch):
+    _, argv = remembered_assistants
+    monkeypatch.setenv(CODEX, '0')
+    setup[4].api = False
+
+    def fail(*args):
+        assert simple.os.getenv(CODEX) == '0' and simple.os.getenv(WORKBUDDY) == '1'
+        raise OSError('fixture')
+
+    setup[6]['spawn'] = fail
+    with pytest.raises(OSError, match='fixture'):
+        simple.main(argv)
+    assert simple.os.getenv(CODEX) == '0' and WORKBUDDY not in simple.os.environ
+
+
+@pytest.mark.parametrize('action', ['--restart', '--site-only', '--dev', '--rebuild'])
+def test_only_api_restart_inherits_recognized_options(remembered_assistants, monkeypatch, action):
+    pref, argv = remembered_assistants
+    pref.write_text(json.dumps({**simple.read(pref), 'workbuddy': 'true', 'OTHER_SETTING': 'value'}))
+    monkeypatch.delenv('OTHER_SETTING', raising=False)
+    env = {}
+    monkeypatch.setattr(simple.subprocess, 'call', lambda cmd, **kw: env.update(kw['env']) or 0)
+    assert simple.main([*argv, action]) == 0
+    assert env.get(CODEX) == ('1' if action == '--restart' else None)
+    assert WORKBUDDY not in env and 'OTHER_SETTING' not in env and CODEX not in simple.os.environ

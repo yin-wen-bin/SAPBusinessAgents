@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import AgentDraftWorkspace from "./AgentDraftWorkspace";
 import AgentActivationDialog from "./AgentActivationDialog";
-import { ListResource, managementRows, filterManagementRows, pollingDelay } from "../lib/agentManagement";
+import AgentDetailActions, { type VersionBump } from "./AgentDetailActions";
+import { acceptanceIcons } from "../lib/acceptanceIcons";
+import { ListResource, managementRows, filterManagementRows, pollingDelay, detailDescription, authoredDetailLabel, acceptanceState } from "../lib/agentManagement";
 import { CatalogResource, catalogPollingDelay } from "../lib/agentCatalog";
 import { legacyDraftStep } from "../lib/agentDraft";
 import type { DraftStep } from "../lib/agentDraft";
@@ -39,6 +41,10 @@ const text = {
     agent: "Agent", state: "状态", actions: "操作", revision: "修订", updatedAt: "更新时间",
     draftSource: "创建来源", deleteDraft: "删除草稿", cancel: "取消",
     catalogModule: "所属模块", saveModule: "保存所属模块",
+    overview: "版本与状态", moreDescription: "查看完整说明", editModule: "调整所属模块", riskActions: "风险操作",
+    catalogBack: "Agent 目录", businessNotes: "业务说明", currentVersion: "当前版本", moreManagement: "更多管理",
+    versionType: "选择版本类型", confirmCreate: "确认创建草稿", close: "关闭", accepted: "验收通过",
+    verifyStatus: "启用结果待核对", connectionLost: "暂未取得最新启用状态，请核对原操作。",
     moduleHelp: "仅调整目录归类、导航和发现方式，不改变SAP范围、执行逻辑或验收状态。",
     moduleSaved: "所属模块已更新；原版本与验收保持不变。",
     moduleReloadRequired: "所属模块已更新；请重新启动前台以刷新静态目录。",
@@ -50,11 +56,15 @@ const text = {
     sourceType: "创建方式", createBlank: "空白Agent", createClone: "复制现有Agent", createFromQuery: "从自由查询创建",
     deleteDraftWarning: "此操作会永久删除草稿包、修订和对话，无法恢复。历史验证运行将继续保留。",
     confirmDraftId: "输入完整 Agent ID 确认删除草稿", draftDeleted: "未发布草稿已删除。",
-    statusLabels: { unpublished: "未发布草稿", PARTIAL: "部分通过", PENDING: "验证中", UNRECORDED: "未记录", draft: "编辑中", invalid: "检查未通过", validated: "已验证", validating: "正在真机验证", needs_review: "需要复核", published: "已发布", cancelled: "已取消", active: "使用中", inactive: "已停用", PASS: "通过", BLOCKED: "阻塞", NOT_TESTED: "未测试", INCONCLUSIVE: "证据不足", FAIL: "失败" },
+    statusLabels: { legacy_runnable: "历史可运行，正式发布待核对", template: "历史模板", publication_needs_review: "发布依据待核对", unpublished: "未发布草稿", PARTIAL: "部分通过", PENDING: "验证中", UNRECORDED: "未记录", draft: "编辑中", invalid: "检查未通过", validated: "已验证", validating: "正在真机验证", needs_review: "需要复核", published: "已发布", cancelled: "已取消", active: "使用中", inactive: "已停用", PASS: "通过", BLOCKED: "阻塞", NOT_TESTED: "未测试", INCONCLUSIVE: "证据不足", FAIL: "失败" },
     sourceLabels: { blank: "空白模板", clone: "复制现有 Agent", free_query: "自由查询结果", workflow_gap: "工作流能力缺口" },
   },
   en: {
     eyebrow: "Deterministic Agent lifecycle", heading: "Agent management center",
+    overview: "Version and status", moreDescription: "View full description", editModule: "Change catalog module", riskActions: "Risk actions",
+    catalogBack: "Agent catalog", businessNotes: "Business description", currentVersion: "Current version", moreManagement: "More management",
+    versionType: "Choose version type", confirmCreate: "Confirm draft creation", close: "Close", accepted: "Acceptance passed",
+    verifyStatus: "Activation needs verification", connectionLost: "The latest activation status is unavailable. Check the original operation.",
     lead: "Create Agents from free queries; revise, validate, publish and manage fixed Agents here.",
     active: "Active Agents", inactive: "Inactive Agents", drafts: "Unpublished drafts", create: "Create Agent",
     all: "All", reset: "Reset filters", retry: "Retry", catalogSource: "Fixed Agent catalog", draftSourceName: "Unpublished drafts",
@@ -92,7 +102,7 @@ const text = {
     sourceType: "Creation source", createBlank: "Blank Agent", createClone: "Clone Agent", createFromQuery: "Create from free query",
     deleteDraftWarning: "This permanently deletes the draft package, revisions and conversation. Validation runs remain available.",
     confirmDraftId: "Enter the complete Agent ID to confirm draft deletion", draftDeleted: "The unpublished draft was deleted.",
-    statusLabels: { unpublished: "Unpublished draft", PARTIAL: "Partially passed", PENDING: "Validating", UNRECORDED: "Unrecorded", draft: "Editing", invalid: "Checks failed", validated: "Validated", validating: "Live validation running", needs_review: "Needs review", published: "Published", cancelled: "Cancelled", active: "Active", inactive: "Inactive", PASS: "Passed", BLOCKED: "Blocked", NOT_TESTED: "Not tested", INCONCLUSIVE: "Inconclusive", FAIL: "Failed" },
+    statusLabels: { legacy_runnable: "Historically runnable; formal publication unverified", template: "Historical template", publication_needs_review: "Publication unverified", unpublished: "Unpublished draft", PARTIAL: "Partially passed", PENDING: "Validating", UNRECORDED: "Unrecorded", draft: "Editing", invalid: "Checks failed", validated: "Validated", validating: "Live validation running", needs_review: "Needs review", published: "Published", cancelled: "Cancelled", active: "Active", inactive: "Inactive", PASS: "Passed", BLOCKED: "Blocked", NOT_TESTED: "Not tested", INCONCLUSIVE: "Inconclusive", FAIL: "Failed" },
     sourceLabels: { blank: "Blank template", clone: "Existing Agent copy", free_query: "Free-query result", workflow_gap: "Workflow capability gap" },
   },
 };
@@ -136,7 +146,128 @@ async function request(url: string, init?: RequestInit) {
   return body;
 }
 
-export default function AgentManagementCenter({ apiBase, locale, runPath, askPath }: Props) {
+function creationProblem(locale: Locale, code: string) {
+  const zh = locale === "zh";
+  if (/schema|structured_output|correction_stalled/.test(code))
+    return zh ? "生成内容的格式未通过校验，未保存草稿。" : "Draft output failed validation. No draft was saved.";
+  if (code === "draft_creation_interrupted" || code === "draft_creation_cancelled")
+    return zh ? "生成已中断，未自动重试。" : "Generation was interrupted. No automatic retry.";
+  if (/authentication/.test(code)) return zh ? "请先核对原账号的认证状态。" : "Check the original account authentication.";
+  if (/deadline/.test(code)) return zh ? "生成超时，原查询仍保留。" : "Generation timed out. The query was kept.";
+  return zh ? "未收到可保存的草稿。已保留原查询和确认结果。" : "No usable draft was delivered. Your confirmed result is intact.";
+}
+
+function DraftCreation({ apiBase, locale, runPath, session, source }: Props & { session: string; source: string }) {
+  const zh = locale === "zh";
+  const [value, setValue] = useState<any>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [epoch, refresh] = useState(0);
+  const writing = useRef(false);
+  const active = useRef(false);
+  const base = window.location.pathname;
+  const url = apiBase + "/api/free-query-sessions/" + encodeURIComponent(session);
+  const open = (id: string) => window.location.replace(base + "?draft=" + encodeURIComponent(id));
+  const progress = value?.draft_creation;
+  const failed = progress?.status === "failed";
+  const generated = progress?.status === "generated";
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+  useEffect(() => {
+    if (busy || error) return;
+    let done = false, reading = false, timer: ReturnType<typeof setTimeout> | undefined;
+    const read = async () => {
+      clearTimeout(timer);
+      if (done || reading || document.hidden || writing.current) return;
+      reading = true;
+      try {
+        const result = await request(url);
+        if (done || writing.current) return;
+        if (result.session_id !== session) throw Error();
+        if (result.draft_id === source && result.managed_draft_id) return open(result.managed_draft_id);
+        const p = result.draft_creation;
+        if (p?.source_draft_id !== source || (result.draft_id && result.draft_id !== source)) throw Error();
+        setValue(result); setError("");
+        if (p.status === "creating") timer = setTimeout(read, 3000);
+      } catch {
+        if (!done) { setValue(null); setError(zh ? "未能核对原任务。请重新读取状态，或返回目录查看。" : "Could not verify this attempt. Reload its status or return to the list."); }
+      } finally { reading = false; }
+    };
+    void read();
+    document.addEventListener("visibilitychange", read);
+    return () => { done = true; clearTimeout(timer); document.removeEventListener("visibilitychange", read); };
+  }, [epoch, busy, error, session, source]);
+
+  async function act(kind: "retry" | "dismiss" | "import") {
+    if (writing.current || !progress) return;
+    if (kind === "dismiss" && !window.confirm(zh ? "从列表移除这条失败记录？保留原查询和诊断。" : "Remove the failed entry? The source and diagnostics are kept.")) return;
+    if (kind === "retry" && !window.confirm(zh ? "使用已确认的结果重新生成草稿？可能调用模型，不重跑 SAP 查询。" : "Regenerate from the confirmed result? This may call the model but will not rerun SAP.")) return;
+    writing.current = true;
+    setBusy(true); setError("");
+    try {
+      if (kind === "dismiss") {
+        await request(apiBase + "/api/authoring/draft-creations/" + encodeURIComponent(source) +
+          "?expected=" + encodeURIComponent(progress.updated_at), { method: "DELETE" });
+        if (active.current) window.location.replace(base);
+        return;
+      }
+      const result = kind === "import" ? await request(apiBase + "/api/authoring/drafts/" + encodeURIComponent(source) + "/import-to-management", { method: "POST" })
+        : await request(url + "/agent-draft?background=true&retry=" + encodeURIComponent(source + "@" + progress.updated_at),
+          { method: "POST", body: JSON.stringify({ module: progress.module,
+            expectedIteration: value.accepted_iteration, expectedResultDigest: value.accepted_result_digest }) });
+      if (!active.current) return;
+      if (result.managed_draft_id && result.draft_id === source) open(result.managed_draft_id);
+      else { setValue(null); refresh(n => n + 1); }
+    } catch {
+      if (active.current) setError(zh ? "操作未能确认，请核对当前状态。不会自动重发。" : "Operation unconfirmed. Check its status. No automatic retry.");
+    } finally {
+      writing.current = false;
+      if (active.current) setBusy(false);
+    }
+  }
+
+  const canRetry = failed && value.status === "satisfied" && value.can_create_draft === true;
+  return <main className="agent-management">
+    <a href={base}>{zh ? "返回目录" : "Back to catalog"}</a>
+    <section className="agent-panel" aria-live="polite" aria-busy={busy}>
+      <h1>{zh ? "生成固定 Agent 草稿" : "Create fixed Agent draft"}</h1>
+      {error ? <p role="alert">{error}</p> : busy ? <p>{zh ? "正在提交操作…" : "Submitting…"}</p> : !progress
+        ? <p>{zh ? "正在核对生成状态…" : "Checking draft status…"}</p>
+        : <>
+          <p><strong>{progress.module} · {failed ? (zh ? "草稿生成失败" : "Draft generation failed")
+            : generated ? (zh ? "草稿已生成，待接入管理" : "Generated, pending import")
+            : (zh ? "已接收查询结果，正在编写草稿…" : "Query result received. Writing draft…")}</strong></p>
+          {failed ? <>
+            <p>{creationProblem(locale, progress.error_code || "")}</p>
+            {!canRetry && <p>{zh ? "当前结果暂不可重新生成，请查看来源并核对确认状态。" : "Check the source and confirmation before retrying."}</p>}
+            {progress.error_code && <details><summary>{zh ? "诊断信息" : "Diagnostics"}</summary><code>{progress.error_code}</code></details>}
+          </> : generated ? <p>{zh ? "可单独重试接入，无需重新生成。" : "Retry import without generating again."}</p>
+            : <p>{zh ? "完成后自动打开草稿。离开页面不会停止生成。" : "The editor will open when ready. Leaving will not stop generation."}</p>}
+        </>}
+      <div className="agent-actions">
+        {error ? <button className="agent-secondary-action" disabled={busy} onClick={() => setError("")}>{zh ? "重新读取状态" : "Reload status"}</button> :
+          !busy && <>
+            {canRetry && <button className="agent-primary-action" onClick={() => act("retry")}>{zh ? "重新生成" : "Regenerate"}</button>}
+            {failed && <button className="agent-danger-action" onClick={() => act("dismiss")}>{zh ? "移除失败记录" : "Dismiss failed entry"}</button>}
+            {generated && value.draft_id === source && <button className="agent-primary-action" onClick={() => act("import")}>{zh ? "重试接入" : "Retry import"}</button>}
+          </>}
+        {progress && <a className="agent-secondary-action" href={`${runPath}?session=${encodeURIComponent(session)}&run=${encodeURIComponent(progress.source_run_id)}`}>{zh ? "查看来源" : "View source"}</a>}
+      </div>
+    </section>
+  </main>;
+}
+
+export default function AgentManagementCenter(props: Props) {
+  const [params, setParams] = useState<URLSearchParams | null>(null);
+  useEffect(() => setParams(new URLSearchParams(window.location.search)), []);
+  if (!params) return null;
+  const session = params.get("session"), source = params.get("creation");
+  return session && source ? <DraftCreation {...props} session={session} source={source} /> : <ManagementDirectory {...props} />;
+}
+
+function ManagementDirectory({ apiBase, locale, runPath, askPath }: Props) {
   const t = text[locale];
   const creationText = locale === "zh"
     ? { creating: "正在生成草稿", failed: "草稿生成失败", source: "查看来源与创建进度", noRevision: "尚未生成修订" }
@@ -161,12 +292,13 @@ export default function AgentManagementCenter({ apiBase, locale, runPath, askPat
   const [selected, setSelected] = useState<any>(null);
   const [detailBusy, setDetailBusy] = useState(false);
   const detailGeneration = useRef(0);
+  const detailOwner = useRef<string | null>(null);
+  const catalogPosition = useRef<{ row: string; top: number; offset: number } | null>(null);
   const [draft, setDraft] = useState<any>(null);
   const [step, setStep] = useState<DraftStep>("purpose");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [bump, setBump] = useState<"patch" | "minor" | "major">("patch");
   const [confirmId, setConfirmId] = useState("");
   const [reason, setReason] = useState("");
   const [deleteCandidate, setDeleteCandidate] = useState<any>(null);
@@ -191,7 +323,7 @@ export default function AgentManagementCenter({ apiBase, locale, runPath, askPat
     let failures = 0;
     const schedule = () => {
       clearTimeout(timer);
-      if (stopped || document.hidden || !loaders.drafts.state.data.some((item) => ["creating", "validating"].includes(item.status))) return;
+      if (stopped || document.hidden || !loaders.drafts.state.data.some((item) => (item.status === "validating" || (item.status === "creating" && item.creation?.phase !== "awaiting_import")))) return;
       timer = setTimeout(async () => {
         await loaders.drafts.refresh();
         failures = loaders.drafts.state.error ? failures + 1 : 0;
@@ -257,22 +389,28 @@ export default function AgentManagementCenter({ apiBase, locale, runPath, askPat
     const requested = new URLSearchParams(window.location.search).get("activationDraft");
     const draftId = requested || selected.pending_activation?.draft_id || selected.latest_activation?.draft_id;
     if (!draftId) return;
+    let current = true;
     setActivationDraftId(draftId);
     void request(`${apiBase}/api/authoring/agents/${encodeURIComponent(draftId)}`)
       .then((value) => {
+        if (!current) return;
         const activation = value.activation_operation;
         const refresh = value.publication_operation?.kind === "site_refresh" ? value.publication_operation : null;
         const latest = refresh && (!activation || String(refresh.created_at) >= String(activation.created_at)) ? refresh : activation;
         if (latest) setActivation(latest);
+        setActivationConnectionError(false);
       })
-      .catch(() => setActivationConnectionError(true));
+      .catch(() => { if (current) setActivationConnectionError(true); });
+    return () => { current = false; };
   }, [apiBase, selected?.id, selected?.pending_activation?.draft_id, selected?.latest_activation?.draft_id]);
 
   useEffect(() => {
     if (!activationDraftId || !["starting", "queued", "running"].includes(String(activation?.status))) return;
+    let current = true;
     const timer = window.setInterval(() => {
       void request(`${apiBase}/api/authoring/agents/${encodeURIComponent(activationDraftId)}`)
         .then((value) => {
+          if (!current) return;
           const latest = [value.activation_operation, value.publication_operation].find((item) => item?.operation_id === activation?.operation_id);
           if (latest) {
             setActivation(latest);
@@ -282,9 +420,9 @@ export default function AgentManagementCenter({ apiBase, locale, runPath, askPat
             }
           }
         })
-        .catch(() => setActivationConnectionError(true));
+        .catch(() => { if (current) setActivationConnectionError(true); });
     }, 2000);
-    return () => window.clearInterval(timer);
+    return () => { current = false; window.clearInterval(timer); };
   }, [apiBase, activationDraftId, activation?.operation_id, activation?.status, loaders.catalog]);
 
   useEffect(() => {
@@ -319,6 +457,7 @@ export default function AgentManagementCenter({ apiBase, locale, runPath, askPat
   }, [list, rows, filters, t.changedFilter]);
   const backToList = (writeHistory = true) => {
     ++detailGeneration.current; setDetailBusy(false);
+    detailOwner.current = null;
     setDraft(null); setSelected(null); setSelectedModule("");
     setActivationDialogOpen(false); setActivationConfirming(false);
     setActivation(null); setActivationDraftId(""); setActivationConnectionError(false);
@@ -328,6 +467,11 @@ export default function AgentManagementCenter({ apiBase, locale, runPath, askPat
 
   const openAgent = async (item: any) => {
     const generation = ++detailGeneration.current;
+    if (detailOwner.current !== item.id) {
+      detailOwner.current = item.id;
+      setReason(""); setConfirmId("");
+      setActivation(null); setActivationDraftId(""); setActivationDialogOpen(false); setActivationConnectionError(false);
+    }
     setSelected({ ...item, _management_ready: false }); setDetailBusy(true); setError('');
     try {
       const value = await request(`${apiBase}/api/agents/${encodeURIComponent(item.id)}?view=management`);
@@ -355,15 +499,16 @@ export default function AgentManagementCenter({ apiBase, locale, runPath, askPat
     } catch (e: any) { setError(e.message); } finally { setBusy(false); }
   };
 
-  const createVersion = async () => {
-    if (!selected?._management_ready || detailBusy) return;
+  const createVersion = async (bump: VersionBump) => {
+    if (!selected?._management_ready || !selected.management?.can_create_version || detailBusy || busy) return false;
     setBusy(true); setError("");
     try {
       const value = await request(`${apiBase}/api/agents/${encodeURIComponent(selected.id)}/versions/draft`, {
         method: "POST", body: JSON.stringify({ bump, expectedVersion: selected.version, expectedAgentHash: selected.digest }),
       });
       await openDraft(value.draft_id || value.draft?.draft_id);
-    } catch (e: any) { setError(e.message); } finally { setBusy(false); }
+      return true;
+    } catch (e: any) { setError(e.message); return false; } finally { setBusy(false); }
   };
 
   const lifecycleAction = async (action: string, version?: string) => {
@@ -483,26 +628,101 @@ export default function AgentManagementCenter({ apiBase, locale, runPath, askPat
     } catch (e: any) { setError(e.message); } finally { setBusy(false); }
   };
 
+  const catalogLoading = loaders.catalog.state.loading || loaders.drafts.state.loading;
+  useEffect(() => {
+    if (selected || draft || catalogLoading || !catalogPosition.current) return;
+    const position = catalogPosition.current;
+    const frame = requestAnimationFrame(() => {
+      const row = document.querySelector<HTMLElement>(`[data-row-key="${CSS.escape(position.row)}"] .agent-list-actions button`);
+      const target = row || document.querySelector<HTMLElement>(".agent-filter-bar select");
+      target?.focus({ preventScroll: true });
+      // A refresh may insert/remove a status line above the list. Restore the visible row, not a stale pixel offset.
+      window.scrollTo({ top: row ? window.scrollY + row.getBoundingClientRect().top - position.offset : position.top, behavior: "instant" });
+      catalogPosition.current = null;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [selected?.id, draft?.draft_id, catalogLoading]);
+
   if (draft) return <AgentDraftWorkspace key={draft.draft_id} initialDraft={draft} apiBase={apiBase} locale={locale} runPath={runPath} initialStep={step} onBack={() => { loaders.drafts.state.updatedAt = null; backToList(); }} onPublished={(result) => { void openPublishedAgent(result); }} onActivatePublished={(result) => { void openPublishedAgent(result, true); }} />;
 
-  if (selected) return <main className="agent-management agent-management-detail">
-    <header className="agent-detail-header"><button className="agent-secondary-action" onClick={() => backToList()}>{t.back}</button><div><p className="eyebrow">{t.eyebrow}</p><h1>{localized(selected.title, locale)}</h1><p>{localized(selected.summary, locale)}</p></div></header>
+  if (selected) {
+    const [lead, body] = detailDescription(localized(selected.summary, locale), locale);
+    const [paragraph, rest] = detailDescription(body, locale);
+    const [scope, more] = detailDescription(rest, locale);
+    const [scopeLabel, scopeText] = authoredDetailLabel(scope);
+    const active = selected.lifecycle?.state === "active";
+    const disabled = busy || detailBusy || !selected._management_ready;
+    const verdict = selected._management_ready ? acceptanceState(selected) : null;
+    const currentVersion = selected.lifecycle?.active_version;
+    const verdictVersion = selected.version && selected.version !== currentVersion ? selected.version : null;
+    const provenance = ({ legacy_runnable: t.statusLabels.legacy_runnable, needs_review: t.statusLabels.publication_needs_review, template: t.statusLabels.template } as Record<string, string>)[selected.publication_evidence];
+    const pending = selected.pending_activation;
+    const recordedOperation = (!pending || activationDraftId === pending.draft_id ? activation : null)
+      || (!pending || pending.draft_id === selected.latest_activation?.draft_id ? selected.latest_activation : null);
+    const activated = (recordedOperation?.activation_status || recordedOperation?.result?.activation_status) === "active";
+    const activationTitle = activated ? recordedOperation.site_refresh_status === "failed" ? t.activationSiteFailed : t.activationDone
+      : recordedOperation?.activation_status === "unknown" ? t.verifyStatus
+      : recordedOperation?.status === "failed" ? t.activationFailed
+      : ["starting", "queued", "running"].includes(recordedOperation?.status) ? t.activationRunning : t.verifyStatus;
+    return <main key={selected.id} id="main-content" className="agent-management agent-management-detail">
+    <header className="agent-detail-header">
+      <button type="button" className="agent-detail-back" onClick={() => backToList()}><img className="agent-detail-chevron back" src={acceptanceIcons["chevron-right"]} alt="" />{t.catalogBack}</button>
+      <h1>{localized(selected.title, locale) || selected.id}</h1>
+      {lead && <p>{lead}</p>}
+    </header>
     {detailBusy && <p role="status">{locale === 'zh' ? '正在核对该 Agent 的管理状态…' : 'Checking this Agent’s management status…'}</p>}
-    {error && !selected._management_ready && <p role="alert">{error} <button onClick={() => void openAgent(selected)}>{t.retry}</button></p>}
-    <fieldset disabled={busy || detailBusy || !selected._management_ready} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
-    <dl className="agent-detail-overview"><div><dt>ID</dt><dd><code>{selected.id}</code></dd></div><div><dt>{t.catalogModule}</dt><dd>{selected.module}</dd></div><div><dt>{t.activeVersion}</dt><dd>{selected.lifecycle?.active_version || t.noActiveVersion}</dd></div><div><dt>{t.validation}</dt><dd>{selected.validation?.verdict || "—"}</dd></div><div><dt>{t.dependencies}</dt><dd>{selected.workflow_dependencies?.length || 0}</dd></div></dl>
-    {error && <p className="agent-alert error" role="alert">{error}</p>}{notice && <p className="agent-alert" role="status">{notice}</p>}
-    {selected.pending_activation && <section className="agent-panel agent-activation-card"><div><h2>{t.pendingVersion} {selected.pending_activation.version}</h2><p>{selected.lifecycle?.state === "active" && selected.lifecycle?.active_version ? `${t.activeVersion} ${selected.lifecycle.active_version} → ${t.pendingVersion} ${selected.pending_activation.version}` : t.activationHelp}</p></div><p>{t.activationHelp}</p><div className="agent-actions"><button disabled={busy || !selected.pending_activation.can_activate || ["starting", "queued", "running"].includes(String(activation?.status))} onClick={() => { setActivationDraftId(selected.pending_activation.draft_id); setActivationConfirming(true); setActivationDialogOpen(true); }}>{t.activateVersion}</button>{activation && <button className="agent-secondary-action" onClick={() => { setActivationConfirming(false); setActivationDialogOpen(true); }}>{t.activationProgress}</button>}</div>{!selected.pending_activation.can_activate && <div role="status"><p>{t.activationBlocked}</p><ul>{selected.pending_activation.blockers.map((item: string) => <li key={item}>{(t.activationBlockerLabels as Record<string, string>)[item] || item}</li>)}</ul></div>}</section>}
-    {activation && !selected.pending_activation && <section className="agent-panel agent-activation-card" role="status"><h2>{activation.activation_status === "active" ? activation.site_refresh_status === "failed" ? t.activationSiteFailed : t.activationDone : activation.status === "failed" ? t.activationFailed : t.activationRunning}</h2><p>{t.version} {activation.version || activation.result?.version || "—"}</p><div className="agent-actions"><button className="agent-secondary-action" onClick={() => { setActivationConfirming(false); setActivationDialogOpen(true); }}>{t.activationProgress}</button>{activation.activation_status === "active" && activation.site_refresh_status === "failed" && <button onClick={() => { void retryActivationSite(); }}>{locale === "zh" ? "重试刷新页面" : "Retry page refresh"}</button>}</div></section>}
-    <div className="agent-detail-grid">
-      <section className="agent-panel agent-module-card"><h2>{t.catalogModule}</h2><div className="draft-module-editor"><select aria-label={t.catalogModule} value={selectedModule || selected.module} disabled={busy} onChange={(event) => setSelectedModule(event.target.value)}>{catalogModules.map((item) => <option key={item} value={item}>{item}</option>)}</select><button disabled={busy || !selectedModule || selectedModule === selected.module} onClick={saveSelectedModule}>{t.saveModule}</button></div><p>{t.moduleHelp}</p></section>
-      <section className="agent-panel"><h2>{t.createVersion}</h2><div className="agent-actions"><select aria-label={t.createVersion} value={bump} onChange={(e) => setBump(e.target.value as any)}><option value="patch">{t.patch}</option><option value="minor">{t.minor}</option><option value="major">{t.major}</option></select><button disabled={busy || !selected.management?.can_create_version} onClick={createVersion}>{t.createVersion}</button></div></section>
-      <section className="agent-panel"><h2>{selected.lifecycle?.state === "active" ? t.deactivate : t.activate}</h2><label>{t.reason}<input value={reason} onChange={(e) => setReason(e.target.value)} /></label><div className="agent-actions">{selected.lifecycle?.state === "active" ? <button disabled={busy} onClick={() => lifecycleAction("deactivate")}>{t.deactivate}</button> : !selected.pending_activation && <button disabled={busy || !selected.management?.can_activate} onClick={() => lifecycleAction("activate")}>{t.activate}</button>}</div>{selected.lifecycle?.state === "inactive" && !selected.pending_activation && !selected.management?.can_activate && <div role="status"><p>{t.activateBlocked}</p><ul>{(selected.management?.activate_blockers || []).map((item: string) => <li key={item}>{(t.activationBlockerLabels as Record<string, string>)[item] || t.activateBlocked}</li>)}</ul></div>}</section>
-    </div>
-    <details className="agent-panel danger agent-detail-danger"><summary>{t.delete}</summary>{(selected.management?.delete_blockers || []).length > 0 && <ul>{selected.management.delete_blockers.map((item: string) => <li key={item}>{item}</li>)}</ul>}<label>{t.confirmId}<input value={confirmId} onChange={(e) => setConfirmId(e.target.value)} /></label><button disabled={busy || !selected.management?.can_delete || confirmId !== selected.id} onClick={() => lifecycleAction("delete")}>{t.delete}</button></details>
-    <AgentActivationDialog open={activationDialogOpen} confirming={activationConfirming} value={activation} pending={selected.pending_activation} currentVersion={selected.lifecycle?.state === "active" ? selected.lifecycle?.active_version : null} locale={locale} connectionError={activationConnectionError} onClose={() => { setActivationDialogOpen(false); setActivationConfirming(false); }} onConfirm={() => { void confirmActivation(); }} onRetrySite={() => { void retryActivationSite(); }} />
+    {error && <p className="agent-alert error" role="alert">{error} {!selected._management_ready && <button onClick={() => void openAgent(selected)}>{t.retry}</button>}</p>}
+    {notice && <p className="agent-alert" role="status">{notice}</p>}
+    {activationConnectionError && <p className="agent-alert" role="status">{t.connectionLost}</p>}
+    <fieldset disabled={disabled} className="agent-detail-gate">
+    {pending && <section className="agent-panel agent-activation-card">
+      <h2>{t.pendingVersion} {pending.version}</h2>
+      {active && currentVersion && <p>{t.activeVersion} {currentVersion} → {t.pendingVersion} {pending.version}</p>}
+      <p>{t.activationHelp}</p>
+      <div className="agent-actions">
+        <button disabled={busy || !pending.can_activate || ["starting", "queued", "running"].includes(recordedOperation?.status)}
+          onClick={() => { setActivationDraftId(pending.draft_id); setActivationConfirming(true); setActivationDialogOpen(true); }}>{t.activateVersion}</button>
+        {recordedOperation && <button className="agent-secondary-action" onClick={() => { setActivationConfirming(false); setActivationDialogOpen(true); }}>{t.activationProgress}</button>}
+      </div>
+      {!pending.can_activate && <div role="status"><p>{t.activationBlocked}</p><ul>{pending.blockers.map((item: string) =>
+        <li key={item}>{(t.activationBlockerLabels as Record<string, string>)[item] || item}</li>)}</ul></div>}
+    </section>}
+    {recordedOperation && (!selected.pending_activation || !["starting", "queued", "running"].includes(recordedOperation.status)) && <section className="agent-panel agent-activation-card" role="status"><h2>{activationTitle}</h2><p>{t.version} {recordedOperation.version || recordedOperation.result?.version || "—"}</p><div className="agent-actions">{!selected.pending_activation && <button className="agent-secondary-action" onClick={() => { setActivationConfirming(false); setActivationDialogOpen(true); }}>{t.activationProgress}</button>}{activated && recordedOperation.site_refresh_status === "failed" && <button onClick={() => { void retryActivationSite(); }}>{locale === "zh" ? "重试刷新页面" : "Retry page refresh"}</button>}</div></section>}
+    {selected.lifecycle?.state === "inactive" && !selected.pending_activation && <section className="agent-panel"><h2>{t.activate}</h2><label>{t.reason}<input value={reason} onChange={(e) => setReason(e.target.value)} /></label><button disabled={busy || !selected.management?.can_activate} onClick={() => lifecycleAction("activate")}>{t.activate}</button>{!selected.management?.can_activate && <div role="status"><p>{t.activateBlocked}</p><ul>{(selected.management?.activate_blockers || []).map((item: string) => <li key={item}>{(t.activationBlockerLabels as Record<string, string>)[item] || t.activateBlocked}</li>)}</ul></div>}</section>}
     </fieldset>
+    <div className="agent-detail-columns">
+    <aside className="agent-detail-rail" aria-label={t.overview}>
+      <h2>{t.currentVersion}</h2><p className="agent-detail-version">{currentVersion || (selected._management_ready ? t.noActiveVersion : "—")}</p>
+      <p className={verdict === "PASS" ? "agent-detail-verdict passed" : "agent-detail-verdict"}>
+        {verdict === "PASS" && <img src={acceptanceIcons["circle-check"]} width="18" height="18" alt="" />}
+        <span>{verdictVersion && <>{t.version} {verdictVersion} · </>}{verdict === "PASS" ? t.accepted : `${t.validation} · ${mappedLabel(t.statusLabels, verdict)}`}</span>
+      </p>
+      {selected.lifecycle?.state === "inactive" && <p className="agent-detail-provenance">{t.statusLabels.inactive}</p>}
+      {provenance && <p className="agent-detail-provenance">{provenance}</p>}
+      <AgentDetailActions labels={t} agentId={selected.id} canCreate={Boolean(selected.management?.can_create_version)} disabled={disabled} onCreate={createVersion}
+        onOpenManagement={() => { setConfirmId(""); setReason(""); setSelectedModule(selected.module || ""); }} error={error} notice={notice}>
+    <details className="agent-detail-disclosure"><summary>{t.editModule}</summary><div className="agent-detail-fields">
+      <div className="draft-module-editor"><select aria-label={t.catalogModule} value={selectedModule || selected.module} disabled={busy} onChange={(event) => setSelectedModule(event.target.value)}>{catalogModules.map((item) => <option key={item} value={item}>{item}</option>)}</select><button disabled={busy || !selectedModule || selectedModule === selected.module} onClick={saveSelectedModule}>{t.saveModule}</button></div><p>{t.moduleHelp}</p>
+    </div></details>
+    <section className="agent-detail-risk"><h2>{t.riskActions}</h2>
+      {active && <details className="agent-detail-disclosure"><summary>{t.deactivate}</summary><div className="agent-detail-fields">
+        <label>{t.reason}<input value={reason} onChange={(e) => setReason(e.target.value)} /></label><button className="agent-danger-action" disabled={busy} onClick={() => lifecycleAction("deactivate")}>{t.deactivate}</button>
+      </div></details>}
+      <details className="agent-detail-disclosure"><summary>{t.delete}</summary><div className="agent-detail-fields">
+        {(selected.management?.delete_blockers || []).length > 0 && <ul>{selected.management.delete_blockers.map((item: string) => <li key={item}>{item}</li>)}</ul>}<label>{t.confirmId}<input value={confirmId} onChange={(e) => setConfirmId(e.target.value)} /></label><button className="agent-danger-action" disabled={busy || !selected.management?.can_delete || confirmId !== selected.id} onClick={() => lifecycleAction("delete")}>{t.delete}</button>
+      </div></details>
+    </section>
+      </AgentDetailActions>
+    </aside>
+    <section className="agent-detail-business" aria-label={t.businessNotes}>
+      {paragraph && <><h2>{t.businessNotes}</h2><p>{paragraph}</p>{scopeLabel && <h3>{scopeLabel}</h3>}{scopeText && <p>{scopeText}</p>}</>}
+      {more && <details className="agent-detail-full"><summary>{t.moreDescription}<img className="agent-detail-chevron" src={acceptanceIcons["chevron-right"]} alt="" /></summary><p>{more}</p></details>}
+      <dl className="agent-detail-meta"><div><dt>{t.catalogModule}</dt><dd>{selected.module || "—"}</dd></div><div><dt>{t.dependencies}</dt><dd>{selected.workflow_dependencies?.length ?? "—"}</dd></div></dl>
+    </section>
+    </div>
+    <AgentActivationDialog open={activationDialogOpen} confirming={activationConfirming} value={recordedOperation} pending={selected.pending_activation} currentVersion={active ? currentVersion : null} locale={locale} connectionError={activationConnectionError} onClose={() => { setActivationDialogOpen(false); setActivationConfirming(false); }} onConfirm={() => { void confirmActivation(); }} onRetrySite={() => { void retryActivationSite(); }} />
   </main>;
+  }
 
   return <main className="agent-management">
     <header className="agent-management-heading">
@@ -514,7 +734,7 @@ export default function AgentManagementCenter({ apiBase, locale, runPath, askPat
     {showCreate && <section className="agent-panel agent-create-panel"><h2>{t.create}</h2><p>{t.createHelp}</p><div className="draft-basic-grid"><label>{t.sourceType}<select value={createSource} onChange={(event) => { const source = event.target.value as "blank" | "clone"; setCreateSource(source); if (source === "blank") setCreateModule("Common"); }}><option value="blank">{t.createBlank}</option><option value="clone">{t.createClone}</option></select></label><label>{t.catalogModule}<select value={createModule} onChange={(event) => setCreateModule(event.target.value)}>{catalogModules.map((item) => <option key={item} value={item}>{item}</option>)}</select></label><label>{t.agentId}<input value={createAgentId} onChange={(event) => setCreateAgentId(event.target.value.trim().toLowerCase())} /></label>{createSource === "clone" && <label>{t.sourceAgent}<select value={createSourceAgent} onChange={(event) => { const id = event.target.value; setCreateSourceAgent(id); const source = catalog.find((item: any) => item.id === id); if (source?.module) setCreateModule(source.module); }}><option value="">—</option>{catalog.map((item: any) => <option key={item.id} value={item.id}>{localized(item.title, locale)} · {item.id}</option>)}</select></label>}</div><div className="agent-actions"><button disabled={busy || !createAgentId || (createSource === "clone" && !createSourceAgent)} onClick={createDraft}>{t.start}</button><a className="agent-create-link" href={askPath}>{t.createFromQuery}</a><button className="agent-secondary-action" disabled={busy} onClick={() => setShowCreate(false)}>{t.cancel}</button></div></section>}
     <section className="agent-filter-bar" aria-label={locale === "zh" ? "筛选 Agent" : "Filter Agents"}>
       <label>{t.module}<select value={filters.module} onChange={(e) => { setFilters({ ...filters, module: e.target.value }); setDeleteCandidate(null); }}><option value="">{t.all}</option>{modules.map((module) => <option key={module} value={module}>{module === "unknown" ? "—" : module}</option>)}</select></label>
-      <label>{t.state}<select value={filters.state} onChange={(e) => { setFilters({ ...filters, state: e.target.value }); setDeleteCandidate(null); }}><option value="">{t.all}</option>{["active", "inactive", "unpublished"].map((state) => <option key={state} value={state}>{mappedLabel(t.statusLabels, state)}</option>)}</select></label>
+      <label>{t.state}<select value={filters.state} onChange={(e) => { setFilters({ ...filters, state: e.target.value }); setDeleteCandidate(null); }}><option value="">{t.all}</option>{["active", "inactive", "unpublished", "template", "publication_needs_review", "legacy_runnable"].map((state) => <option key={state} value={state}>{mappedLabel(t.statusLabels, state)}</option>)}</select></label>
       <label>{t.validation}<select value={filters.acceptance} onChange={(e) => { setFilters({ ...filters, acceptance: e.target.value }); setDeleteCandidate(null); }}><option value="">{t.all}</option>{["PASS", "PARTIAL", "BLOCKED", "FAIL", "INCONCLUSIVE", "NOT_TESTED", "PENDING", "UNRECORDED"].map((state) => <option key={state} value={state}>{mappedLabel(t.statusLabels, state)}</option>)}</select></label>
       <div className="agent-filter-actions"><button className="agent-secondary-action" onClick={() => { setFilters({ module: "", state: "", acceptance: "" }); setDeleteCandidate(null); }}>{t.reset}</button><button className="agent-secondary-action" onClick={() => void load(true)}>{t.refresh}</button></div>
     </section>
@@ -538,12 +758,22 @@ export default function AgentManagementCenter({ apiBase, locale, runPath, askPat
             <div data-label={t.module}>{item.module || "—"}</div>
             <div className="agent-list-identity" data-label={t.agent}><strong>{localized(item.title, locale) || item.agent_id || item.id}</strong>{item.summary && <span>{localized(item.summary, locale)}</span>}<code>{item.agent_id || item.id}</code>{item.kind === "draft" && <small>{t.draftSource}: {mappedLabel(t.sourceLabels, item.source_type)} · {t.updatedAt}: {formattedDate(item.updated_at, locale)}</small>}</div>
             <div data-label={t.version}>{item.kind === "draft" ? item.target_version || "—" : item.version || "—"}{item.kind === "draft" && <small>{item.creation_pending ? creationText.noRevision : <>{t.targetVersion} · {t.revision} {item.revision}</>}</small>}</div>
-            <div data-label={t.state}><span className="agent-list-status">{mappedLabel(t.statusLabels, item.state)}</span>{item.kind === "draft" && <small>{item.creation_pending ? item.status === "creating" ? creationText.creating : creationText.failed : mappedLabel(t.statusLabels, item.status)}</small>}</div>
+            <div data-label={t.state}><span className="agent-list-status">{item.kind === "draft" && item.creation_pending ? item.creation?.phase === "awaiting_import" ? (locale === "zh" ? "待接入" : "Pending import") : item.status === "creating" ? creationText.creating : creationText.failed : mappedLabel(t.statusLabels, item.state)}</span>{item.kind === "draft" && !item.creation_pending && <small>{mappedLabel(t.statusLabels, item.status)}</small>}</div>
             <div data-label={t.validation}>{mappedLabel(t.statusLabels, item.acceptance)}{item.sync_error && <small role="status">{t.syncError}</small>}</div>
             <div className="agent-list-actions" data-label={t.actions}>
               {item.creation_pending
-                ? <a href={`${runPath}?run=${encodeURIComponent(item.metadata.source_run_id)}`}>{creationText.source}</a>
-                : <button onClick={() => { if (item.kind === "draft") void openDraft(item.draft_id, draftPrimaryStep(item)); else { void openAgent(item); history.pushState({}, "", `${window.location.pathname}?agent=${encodeURIComponent(item.id)}`); } }}>{item.kind !== "draft" ? t.view : item.active_operation && ["queued", "running", "cancelling"].includes(item.active_operation.status) ? t.viewProgress : item.wizard?.recommended_step === "publish" && item.wizard?.steps?.publish === "available" ? t.reviewPublish : Object.values(item.wizard?.steps || {}).includes("needs_action") ? t.handleIssue : t.continueDraft}</button>}
+                ? <>{item.metadata.source_session_id && <a className="agent-secondary-action" href={`?creation=${encodeURIComponent(item.metadata.source_draft_id)}&session=${encodeURIComponent(item.metadata.source_session_id)}`}>
+                  {item.status === "creation_failed" ? (locale === "zh" ? "处理失败" : "Review failure") : item.creation?.phase === "awaiting_import" ? (locale === "zh" ? "接入草稿" : "Import draft") : (locale === "zh" ? "查看进度" : "View progress")}</a>}
+                  <a href={`${runPath}?run=${encodeURIComponent(item.metadata.source_run_id)}`}>{item.metadata.source_session_id ? (locale === "zh" ? "查看来源" : "View source") : creationText.source}</a></>
+                : <button onClick={(event) => {
+                  if (item.kind === "draft") void openDraft(item.draft_id, draftPrimaryStep(item));
+                  else {
+                    catalogPosition.current = { row: item.rowKey, top: window.scrollY, offset: event.currentTarget.getBoundingClientRect().top };
+                    void openAgent(item);
+                    history.pushState({}, "", `${window.location.pathname}?agent=${encodeURIComponent(item.id)}`);
+                    window.scrollTo({ top: 0, behavior: "instant" });
+                  }
+                }}>{item.kind !== "draft" ? t.view : item.active_operation && ["queued", "running", "cancelling"].includes(item.active_operation.status) ? t.viewProgress : item.wizard?.recommended_step === "publish" && item.wizard?.steps?.publish === "available" ? t.reviewPublish : Object.values(item.wizard?.steps || {}).includes("needs_action") ? t.handleIssue : t.continueDraft}</button>}
               {item.kind === "draft" && !item.creation_pending && <button className="agent-danger-action" disabled={busy || !item.management?.can_delete} title={(item.management?.delete_blockers || []).join(", ")} onClick={() => { setDeleteCandidate(item); setDraftConfirmId(""); setError(""); }}>{t.deleteDraft}</button>}
             </div>
           </div>

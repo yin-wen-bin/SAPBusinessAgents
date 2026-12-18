@@ -12,6 +12,37 @@ from typing import Any
 _INPUT = re.compile(r"\{\{\s*input\.([A-Za-z0-9_]+)(\?)?\s*\}\}")
 
 
+def check_storage_boundary(package: dict[str, Any], previous: dict[str, Any]) -> None:
+    """Draft storage must be safe even when the graph is not executable yet."""
+    from .managed_rules import validate_managed_rule
+    from .manifests import (ManifestError, ALLOWED_EXECUTORS, ALLOWED_RULE_OPERATIONS,
+                            ALLOWED_SAP_READ_OPERATIONS, _reject_write_methods)
+    manifest = package["manifest"]
+    execution = manifest["execution"]
+    steps = execution.get("steps", [])
+    if execution.get("mode") != "deterministic":
+        raise ManifestError("Execution mode must be deterministic.", issue_code="execution_mode_invalid",
+                            path="/manifest/execution/mode")
+    if (not isinstance(steps, list)
+            or any(not isinstance(execution.get(key, {}), dict) for key in
+                   ("inputSchema", "outputSchema", "outputMapping", "acceptance"))):
+        raise ManifestError("Invalid draft execution structure.")
+    for index, step in enumerate(steps):
+        executor = step.get("executor") if isinstance(step, dict) else None
+        if (executor not in ALLOWED_EXECUTORS
+                or executor != "rule" and step.get("readOnly") is not True
+                or executor == "rule" and step.get("operation") not in ALLOWED_RULE_OPERATIONS
+                or executor == "sap_read" and step.get("operation") not in ALLOWED_SAP_READ_OPERATIONS):
+            raise ManifestError(f"Unsafe draft step {index}.")
+        _reject_write_methods(step, f"steps[{index}]")
+    rule = manifest.get("managedRule")
+    if package.get("rules") != previous.get("rules") or rule != previous["manifest"].get("managedRule"):
+        if rule and not package.get("rules"):
+            raise ManifestError("Managed rule source missing.")
+        if package.get("rules"):
+            validate_managed_rule(package["rules"], expected_digest=(rule or {}).get("sha256"))
+
+
 def is_metadata_only_revision(package: dict[str, Any], original: dict[str, Any]) -> bool:
     """Allow presentation edits while every executable/package input stays exact."""
     def protected(value: dict[str, Any]) -> dict[str, Any]:
@@ -121,6 +152,28 @@ def candidate_input_issues(manifest: dict[str, Any]) -> list[dict[str, str]]:
     return issues
 
 
+def direct_details(manifest: dict[str, Any]) -> dict[str, str]:
+    """A visible, schema-bound table may directly map an owned read's rows."""
+    execution = manifest.get("execution") or {}
+    reads = {s.get("id") for s in execution.get("steps") or []
+             if isinstance(s, dict) and s.get("executor") == "sap_read"
+             and s.get("operation") == "execute_plan" and s.get("readOnly") is True}
+    mapping = execution.get("outputMapping") or {}
+    tables = {}
+    for name, field in (execution.get("outputSchema", {}).get("properties") or {}).items():
+        if not isinstance(field, dict) or name in _TECHNICAL_OUTPUT_FIELDS or field.get("type") != "array":
+            continue
+        items = field.get("items") or {}
+        display = field.get("x-sapba-display") or {}
+        if (not isinstance(items, dict) or items.get("type") != "object" or not items.get("properties")
+                or isinstance(display, dict) and display.get("visible") is False):
+            continue
+        match = re.fullmatch(r"\{\{\s*steps\.([\w-]+)\.output\.data\.results\s*\}\}", str(mapping.get(name)))
+        if match and match[1] in reads:
+            tables[name] = match[1]
+    return tables
+
+
 def business_output_coverage(manifest: dict[str, Any]) -> dict[str, bool] | None:
     """The existing gate's obligations, not a substitute qualification result."""
     execution = manifest.get("execution") or {}
@@ -128,7 +181,7 @@ def business_output_coverage(manifest: dict[str, Any]) -> dict[str, bool] | None
     if not any(str(item.get("executor") or "") in {"sap_read", "skill"} for item in steps):
         return None
     return {
-        "deterministic_rule": any(str(item.get("executor") or "") == "rule"
+        "deterministic_rule": bool(direct_details(manifest)) or any(str(item.get("executor") or "") == "rule"
             and str(item.get("operation") or "") not in {"", "evidence_summary"} for item in steps),
         "business_output": any(str(name) not in _TECHNICAL_OUTPUT_FIELDS and isinstance(schema, dict)
             and not (isinstance(schema.get("x-sapba-display"), dict)
@@ -154,14 +207,14 @@ def candidate_business_output_issues(manifest: dict[str, Any]) -> list[dict[str,
             "code": "agent_business_output_contract_missing",
             "path": "/manifest/execution/outputSchema",
             "message": (
-                "A SAP-reading draft needs a deterministic business rule and at least "
+                "A SAP-reading draft needs a deterministic business rule or direct detail mapping and at least "
                 "one non-technical business output; evidence_summary alone is insufficient."
             ),
         }
     ]
 
 
-def trial_business_output_summary(result: Any) -> dict[str, Any]:
+def trial_business_output_summary(result: Any, manifest: dict[str, Any] | None = None) -> dict[str, Any]:
     """Inspect the public deterministic result without exposing raw evidence."""
 
     workflow_output = getattr(result, "workflow_output", None) or {}
@@ -234,6 +287,26 @@ def trial_business_output_summary(result: Any) -> dict[str, Any]:
                 elif isinstance(table.get("rows"), list):
                     counts.append(len(table["rows"]))
     available = bool(report_content and presentation_content)
+    if not explicit_report and presentation_content and manifest and (tables := direct_details(manifest)):
+        from .deterministic_evidence import owned_reads
+        from .authoring_harness import content_digest
+        try:
+            reads = {v["evidence_binding"]["step_id"]: v for v in
+                     owned_reads(result.evidence, run_id=result.run_id).values()}
+            matched = []
+            for name, step in tables.items():
+                rows = (reads[step].get("data") or {}).get("results")
+                if (not isinstance(rows, list) or not isinstance(workflow_output.get(name), list)
+                        or content_digest(workflow_output[name]) != content_digest(rows)):
+                    break
+                matched.append(len(rows))
+            else:
+                # Even an empty table needs the actual response; never treat
+                # technical counters or a self-declared evidence ref as detail.
+                available = True
+                counts.extend(matched)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            available = False
     issues = [] if available else [
         {
             "code": "agent_trial_business_output_missing",

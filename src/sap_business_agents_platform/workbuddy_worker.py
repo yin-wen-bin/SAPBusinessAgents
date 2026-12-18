@@ -38,7 +38,7 @@ NATIVE_CAPTURE_INSTRUCTIONS = (
 _protocol_output = sys.stdout
 
 FAILURE_CODES = frozenset({
-    "workbuddy_execution_failed", "workbuddy_upstream_empty_stream", "workbuddy_upstream_error",
+    "workbuddy_execution_failed", "workbuddy_upstream_empty_stream", "workbuddy_upstream_error", "workbuddy_context_window_exceeded",
     "workbuddy_result_missing", "workbuddy_structured_output_missing", "workbuddy_structured_output_invalid",
     "workbuddy_schema_check_response_invalid", "workbuddy_tool_response_invalid",
     "workbuddy_terminal_correction_stalled", "workbuddy_terminal_protocol_invalid",
@@ -96,6 +96,14 @@ class NativeTerminalFailure(ValueError):
 
 def native_failure_code(error):
     """Recognize explicit native signatures without exporting exception text."""
+    # Only explicit SDK error codes, never fuzzy matches in business/model text.
+    values = error if isinstance(error, (list, tuple)) else (error,)
+    for item in values:
+        if isinstance(item, dict) and isinstance(item.get("error"), dict):
+            item = item["error"]
+        code = item.get("code") if isinstance(item, dict) else getattr(item, "code", item)
+        if code in ("context_length_exceeded", "contextWindowExceeded"):
+            return "workbuddy_context_window_exceeded"
     text = str(error)
     if re.search(r"\bEmptyStreamError\b", text):
         return "workbuddy_upstream_empty_stream"

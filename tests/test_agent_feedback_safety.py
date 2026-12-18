@@ -183,6 +183,7 @@ def test_cancellation_resistant_abort_cannot_extend_cleanup_deadline(tmp_path):
         def __init__(self):
             super().__init__()
             self.release = asyncio.Event()
+            self.abort_started = asyncio.Event()
             self.active = None
 
         async def review_agent_feedback(self, **kwargs):
@@ -195,6 +196,7 @@ def test_cancellation_resistant_abort_cannot_extend_cleanup_deadline(tmp_path):
             return {"action": "reply", "summary": {"zh": "迟到", "en": "Late"}}
 
         async def abort_agent_feedback(self, operation_id):
+            self.abort_started.set()
             while not self.release.is_set():
                 try:
                     await self.release.wait()
@@ -209,14 +211,102 @@ def test_cancellation_resistant_abort_cannot_extend_cleanup_deadline(tmp_path):
     async def scenario():
         submitted = await service.submit_feedback(draft["draft_id"], feedback_payload(draft))
         owner = service._feedback_tasks[submitted["task_id"]]
-        done, _ = await asyncio.wait({owner}, timeout=0.25)
-        runtime.release.set()
-        await owner
-        await asyncio.gather(runtime.active, return_exceptions=True)
-        assert done, "Abort swallowed cancellation and exceeded the configured cleanup deadline"
-        turn = store.list_agent_conversation_turns(draft["draft_id"])[-1]
-        assert turn["decision"]["error_code"] == "agent_feedback_cleanup_failed"
-        assert store.get_agent_operation(draft["draft_id"])["status"] == "cancelling"
+        # This owner also writes SQLite history before and after cleanup. Its
+        # watchdog must not be mistaken for the provider's cleanup budget,
+        # which is checked independently at the cleanup boundary below.
+        done, _ = await asyncio.wait({owner}, timeout=5)
+        try:
+            assert done, "Cancellation-resistant abort prevented feedback from finishing"
+            assert not runtime.release.is_set()
+            assert runtime.abort_started.is_set()
+            assert runtime.active is not None and not runtime.active.done()
+            turn = store.list_agent_conversation_turns(draft["draft_id"])[-1]
+            assert turn["decision"]["error_code"] == "agent_feedback_cleanup_failed"
+            assert store.get_agent_operation(draft["draft_id"])["status"] == "cancelling"
+            assert service.get_draft(draft["draft_id"])["revision"] == draft["revision"]
+        finally:
+            runtime.release.set()
+            await owner
+            if runtime.active is not None:
+                await asyncio.gather(runtime.active, return_exceptions=True)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("first_wait_elapsed", [0.02, 0.04])
+def test_feedback_cleanup_abort_uses_only_remaining_total_budget(tmp_path, monkeypatch, first_wait_elapsed):
+    from types import SimpleNamespace
+    from sap_business_agents_platform import agent_authoring
+
+    service, _, settings = _service(tmp_path)
+    budget = 0.025
+    service.settings = replace(settings, agent_feedback_cleanup_seconds=budget)
+
+    async def scenario():
+        release, started = asyncio.Event(), asyncio.Event()
+        cancellations = {"runtime": 0, "abort": 0}
+        abort_tasks, wait_budgets = [], []
+        clock = [100.0]
+
+        class ResistantRuntime(Runtime):
+            async def review_agent_feedback(self):
+                started.set()
+                while not release.is_set():
+                    try:
+                        await release.wait()
+                    except asyncio.CancelledError:
+                        cancellations["runtime"] += 1
+
+            async def abort_agent_feedback(self, operation_id):
+                while not release.is_set():
+                    try:
+                        await release.wait()
+                    except asyncio.CancelledError:
+                        cancellations["abort"] += 1
+                return False
+
+        runtime = ResistantRuntime()
+        service.runtime = runtime
+        active = asyncio.create_task(runtime.review_agent_feedback())
+        await started.wait()
+
+        async def elapsed_wait(tasks, *, timeout):
+            wait_budgets.append(timeout)
+            # Real tasks receive cancellation and remain pending. Only elapsed
+            # time is deterministic, including a scheduler overrun case.
+            await asyncio.sleep(0)
+            if len(wait_budgets) == 1:
+                clock[0] += first_wait_elapsed
+            return set(), set(tasks)
+
+        def create_abort(coroutine):
+            task = asyncio.create_task(coroutine)
+            abort_tasks.append(task)
+            return task
+
+        # Replace module references, not the shared asyncio/time modules used
+        # by the event loop and the independent watchdog.
+        with monkeypatch.context() as scoped:
+            scoped.setattr(agent_authoring, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+            scoped.setattr(agent_authoring, "asyncio", SimpleNamespace(
+                wait=elapsed_wait, create_task=create_abort, CancelledError=asyncio.CancelledError))
+            cleanup = asyncio.create_task(service._stop_feedback_runtime(active, "cleanup-budget-test"))
+            done, _ = await asyncio.wait({cleanup}, timeout=5)
+            try:
+                assert cleanup in done, "Cleanup awaited a cancellation-resistant task without a deadline"
+                with pytest.raises(AgentLifecycleError) as failed:
+                    cleanup.result()
+                assert failed.value.code == "agent_feedback_cleanup_failed"
+                assert len(wait_budgets) == 2
+                assert 0 <= wait_budgets[0] <= budget
+                assert wait_budgets[1] == pytest.approx(max(0, budget - first_wait_elapsed))
+                await asyncio.sleep(0)
+                assert not release.is_set() and not active.done()
+                assert len(abort_tasks) == 1 and not abort_tasks[0].done()
+                assert cancellations["runtime"] >= 1 and cancellations["abort"] >= 1
+            finally:
+                release.set()
+                await asyncio.gather(cleanup, active, *abort_tasks, return_exceptions=True)
+
     asyncio.run(scenario())
 
 

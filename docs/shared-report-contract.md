@@ -6,7 +6,11 @@
 
 `RunPresentation` 与现有业务检查器是权威来源。共享构造器从业务模型生成工具 Schema 和严格终态 Schema：前者保留已声明的合法默认值，后者要求输出完整字段；非法结构不自动补值或转换。
 
-工具入参是 `{"report": <presentation>}`，不是完整终态。成功时返回 `validated_report` 和有效 `validation_ref`，用返回的规范报告作为完整终态中的 `presentation`；失败时凭据为 null，保留字段路径、期望约束、实际类型及安全纠错说明。诊断不包含输入值、SAP 原始行或推理内容。
+新建自由查询中，模型通过 `sap_final_report_validate` 一次提交 `report` 和 `delivery`。后者给出业务判断（`completed` 或 `inconclusive`）及仍缺哪些证据（`missing_evidence`）。只传 `report` 是预览，不能交付；需要用户补参仍走原澄清入口。校验失败时保留字段路径和纠错说明。
+
+最终提交成功后，平台把本次调用、不可变正文、校验编号以及报告所用的本轮读取回执绑在一起。模型不再誊抄正文、拼查询回执或再发一份终态 JSON。平台确认进程清理后，按原业务校验的实际结论保存结果；报告可以交付为“证据不足”，这不是验收 PASS。历史任务不追认，正式验收和 SDK 资格验证不采用这一交付协议。
+
+同一工具调用重传只返回原回执；取消、清理未确认、回执串轮或证据内容变化均不能转成完成。进程在回执落盘后意外中断时，不另起 SDK 调用来替它确认。源码测试 `tests/test_platform_report_delivery.py` 覆盖两个 Runtime；可选库存回放用 `SAPBA_STOCK_REPLAY_ROOT` 指定已保存证据目录，以只读方式打开原库，另建临时库保存结果。
 
 普通查询不注册验收投影；验收任务按平台冻结的具体契约注册。工具目录、授权摘要、提示和后台检查绑定同一版本、任务、Runtime及请求摘要。
 
@@ -24,8 +28,8 @@ WorkBuddy 通过现有 payload 获得工具定义；Codex MCP 通过作业目录
 
 - Codex 与 WorkBuddy 同时获得展开的工具契约、交接说明和精确纠错反馈。
 - Codex 现在也会在报告持续不收敛时提前失败；模型、推理强度、权限、SDK依赖及预算不改变。
-- Codex 保留已验证报告的提前收尾路径，清理确认后才能返回。
-- WorkBuddy 必须取得有效 `StructuredOutput` 原生终态；候选或报告工具成功不能替代终态。
+- 新建普通自由查询由平台接收明确提交的最终稿。Codex 的工具事件与 WorkBuddy 的工具回调均以平台落盘的同一类回执为准，未确认清理不能交付。
+- 旧协议和正式验收保持原收尾要求；需要原生 `StructuredOutput` 的操作仍不能用候选报告代替。
 - 两种传输均以 `isError=true` 表达工具失败；共享业务正文相同。
 
 ## 验证、资格与上线
@@ -39,6 +43,8 @@ WorkBuddy 通过现有 payload 获得工具定义；Codex MCP 通过作业目录
 Shared authority, repair feedback and bounded convergence apply to both providers. Only native transport, accepted terminal handoff and owned cleanup differ. Offline tests are not live model/SAP qualification, and historical PASS records remain immutable.
 
 ## 五模型离线修复：规范值、范围与交接
+
+以下为历史协议记录。涉及模型再交原生终态的约定仅适用于沿用旧协议的任务；新建普通自由查询按文首的单次提交办理。
 
 金额指标的双语 `value` 是计算工具返回的精确规范字符串，不是带千分位、币种后缀或单位的显示字符串；count 的 currency 必须为 JSON null。工具Schema与共享交接提示明确同一规则。错误保留原 `money_metric_binding_invalid`，并兼容增加 `binding_issues`、安全的期望规范值及币种，不自动修改候选、数值、引用或证据。
 

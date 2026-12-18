@@ -47,8 +47,13 @@ try{
   });
   await page.goto(`${origin}/${locale}/settings/?section=runtime&provider=workbuddy`);
   const card=page.locator('[data-provider-panel=workbuddy]');await card.waitFor();
-  await page.locator('[data-runtime-picker] option').first().waitFor({state:'attached'});
-  const choose=async provider=>{const tab=page.locator(`[data-runtime-tab="${provider}"]`);if(await tab.isVisible())await tab.click();else await page.locator('[data-runtime-picker]').selectOption(provider);};
+  await page.locator('[data-runtime-list] [data-runtime-tab]').first().waitFor({state:'attached'});
+  const choose=async provider=>{
+    const row=page.locator(`[data-environment="${provider}"]`);
+    const toggle=row.locator('[data-runtime-tab]');
+    if(await toggle.getAttribute('aria-expanded')==='true') await row.locator('[data-reread]').click();
+    else await toggle.click();
+  };
   assert.equal(await page.locator('.settings-default-strip').count(),0);
   assert.equal(await page.locator('[data-default-summary]').count(),0);
   const picker=card.locator('.sdk-model-section .sdk-model-picker select');await picker.selectOption('model-b');
@@ -61,7 +66,7 @@ try{
   await choose('workbuddy');await page.waitForFunction(()=>window.fixture.gets.at(-1)==='workbuddy');
   assert.equal(await picker.inputValue(),'model-b');
   assert.equal(await page.evaluate(()=>window.savedInput===document.querySelector('[data-provider-panel=workbuddy] .sdk-model-section .sdk-model-picker select')),true);
-  assert.equal(await page.locator('[data-runtime-picker] option').count(),2);
+  assert.equal(await page.locator('[data-runtime-list] [data-runtime-tab]').count(),2);
   await page.evaluate(()=>{window.fixture.pending=true;});
   const pendingStart=await page.evaluate(()=>window.fixture.gets.length);await choose('workbuddy');
   await page.clock.runFor(10000);

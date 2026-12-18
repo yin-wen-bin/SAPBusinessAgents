@@ -112,7 +112,7 @@ class RunPageLease(BaseModel):
 class RunInput(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
     input_request_id: str | None = Field(default=None, alias="inputRequestId")
-    clarification_disposition: Literal["defer"] | None = Field(default=None, alias="clarificationDisposition")
+    clarification_disposition: Literal["defer", "review_saved"] | None = Field(default=None, alias="clarificationDisposition")
     input: str | None = Field(default=None, min_length=1)
     sensitive_inputs: dict[str, str] = Field(
         default_factory=dict, alias="sensitiveInputs"
@@ -129,6 +129,8 @@ class RunInput(BaseModel):
             for name, value in self.sensitive_inputs.items()
             if isinstance(value, str) and value.strip()
         }
+        if self.clarification_disposition == "review_saved" and self.input:
+            raise ValueError("saved review does not accept replacement input")
         if self.clarification_disposition and (not self.input_request_id or self.sensitive_inputs):
             raise ValueError("defer requires a bound inputRequestId and no sensitive input")
         if self.input is None and not self.sensitive_inputs and not self.clarification_disposition:
@@ -691,7 +693,11 @@ class AgentFeedbackRequest(BaseModel):
     base_revision: int = Field(alias="baseRevision", ge=1)
     feedback: str = Field(min_length=1, max_length=12_000)
     locale: Literal["zh", "en"] = "zh"
-    intent: Literal["explain", "revise"] = "revise"
+    intent: Literal["explain", "revise", "review_trial"] = "revise"
+    review_action: Literal["start", "answer", "exclude", "apply", "save"] | None = Field(default=None, alias="reviewAction")
+    review_turn: int | None = Field(default=None, alias="reviewTurn", ge=1)
+    review_gap: str | None = Field(default=None, alias="reviewGap", min_length=1, max_length=1000)
+    trial_digest: str | None = Field(default=None, alias="trialDigest", pattern=r"^sha256:[a-f0-9]{64}$")
     step: Literal["purpose", "io", "logic", "trial", "acceptance", "publish"] | None = None
     field_path: str | None = Field(default=None, alias="fieldPath", max_length=512, pattern=r"^/manifest(?:/[A-Za-z0-9_~.-]+)*$")
     run_id: str | None = Field(default=None, alias="runId", min_length=1, max_length=100)
@@ -710,6 +716,16 @@ class AgentFeedbackRequest(BaseModel):
 
     @model_validator(mode="after")
     def strip_feedback(self) -> "AgentFeedbackRequest":
+        if self.intent == "review_trial":
+            if (not self.run_id or not self.trial_digest or not self.request_id or not self.review_action
+                    or (self.review_action == "start") != (self.review_turn is None)
+                    or self.enqueue_if_busy or self.annotations or self.image_ids or self.selection
+                    or self.acceptance_campaign_id or self.field_path or self.execution_mode or self.trusted_local_confirmed
+                    or self.clarification_disposition or self.reply_to_clarification_id or self.clarification_option_id
+                    or self.retry_of_turn or (self.review_action == "exclude") != bool(self.review_gap)):
+                raise ValueError("A review action must address one saved trial and its current review turn.")
+        elif self.review_action or self.review_turn or self.review_gap or self.trial_digest:
+            raise ValueError("Review fields are only valid for a trial review.")
         if self.clarification_disposition and (not self.reply_to_clarification_id or self.clarification_option_id or self.annotations or self.image_ids or self.selection):
             raise ValueError("defer must only answer a bound clarification")
         self.feedback = self.feedback.strip()
@@ -735,6 +751,9 @@ class AgentUndoRequest(BaseModel):
 
 
 class AgentLiveValidationRequest(BaseModel):
+    purpose: Literal["trial", "debug", "offline"] = "trial"
+    confirm_debug: bool = Field(default=False, alias="confirmDebug", strict=True)
+    fixture: dict[str, Any] | None = None
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     input: dict[str, Any] = Field(default_factory=dict)
@@ -1072,18 +1091,21 @@ class WorkflowValidationExpectation(BaseModel):
 
 
 class WorkflowValidationRequest(BaseModel):
+    ai_review: bool = Field(default=False, alias="aiReview", strict=True)
+    expected_revision: int | None = Field(default=None, alias="expectedRevision", gt=0)
+    request_id: str | None = Field(default=None, alias="requestId", min_length=1, max_length=128)
     model_config = ConfigDict(extra="forbid")
 
     auto_discover: bool = Field(default=True, alias="autoDiscover")
     input: dict[str, Any] = Field(default_factory=dict)
-    expectations: list[WorkflowValidationExpectation] = Field(
-        default_factory=list, max_length=20
-    )
+    expectations: list[WorkflowValidationExpectation] = Field(default_factory=list)
 
 
 class WorkflowPublishRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    request_id: str | None = Field(default=None, alias="requestId", min_length=1, max_length=128)
+    expected_revision: int | None = Field(default=None, alias="expectedRevision", gt=0)
     acknowledge_inconclusive: bool = Field(default=False, alias="acknowledgeInconclusive")
     validation_run_id: str | None = Field(default=None, alias="validationRunId")
     validation_report_digest: str | None = Field(

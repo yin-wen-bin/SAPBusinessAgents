@@ -78,7 +78,7 @@ export function FeedbackProgressSummary({ turn, operation, locale, connectionErr
     </div>
     {Number.isInteger(completedUnits) && Number.isInteger(totalUnits) && <p>{tr("已完成阶段", "Completed stages")}: {completedUnits} / {totalUnits}</p>}
     {timing.deadline_reached && <p role="status">{tr("已到本轮截止时间，正在等待服务确认终态；请勿重复发送。", "The turn deadline has been reached. Waiting for the server to confirm the terminal state; do not submit a duplicate.")}</p>}
-    {!active && status !== "completed" && <p className="draft-feedback-failure" role="alert">{feedbackFailureText(failureCode(turn), locale)}</p>}
+    {!active && status !== "completed" && <p className="draft-feedback-failure" role="alert">{feedbackFailureText(failureCode(turn), locale, turn?.decision?.context_diagnostic, turn?.decision?.intent === "review_trial")}</p>}
     {!active && status !== "completed" && validationIssues.length > 0 && <ul aria-label={tr("定义校验阻断原因", "Definition validation blockers")}>
       {validationIssues.map((issue, index) => <li key={`${issue.path}-${index}`}>{issue.text} <code>{issue.path}</code></li>)}
     </ul>}

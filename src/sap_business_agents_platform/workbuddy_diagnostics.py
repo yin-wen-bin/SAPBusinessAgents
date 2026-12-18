@@ -7,7 +7,7 @@ import json
 NATIVE_DIAGNOSTICS = "sapba.workbuddy.native-output/1"
 NATIVE_FAILURE_CODES = frozenset({
     "workbuddy_authentication_required", "workbuddy_authentication_refresh_failed",
-    "workbuddy_execution_failed", "workbuddy_upstream_empty_stream", "workbuddy_upstream_error",
+    "workbuddy_execution_failed", "workbuddy_upstream_empty_stream", "workbuddy_upstream_error", "workbuddy_context_window_exceeded",
     "workbuddy_result_missing", "workbuddy_structured_output_missing", "workbuddy_structured_output_invalid",
     "workbuddy_schema_check_response_invalid", "workbuddy_tool_response_invalid",
     "workbuddy_terminal_correction_stalled", "workbuddy_terminal_protocol_invalid",

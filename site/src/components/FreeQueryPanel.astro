@@ -81,6 +81,7 @@ const copy = locale === "zh" ? {
 
 <script>
   import {rememberQueryOwner} from '../lib/free-query-lifecycle.mjs';
+  import {matchingHandoff,attachHandoff} from '../lib/workAssistant';
   document.querySelectorAll<HTMLElement>("[data-free-query]").forEach((panel) => {
     const form = panel.querySelector<HTMLFormElement>("form");
     const error = panel.querySelector<HTMLElement>(".runtime-form-error");
@@ -94,6 +95,8 @@ const copy = locale === "zh" ? {
     const workflowDraft = params.get("workflowDraft");
     const gap = params.get("gap");
     const retryHistory = params.get("retryHistory");
+    const handoff = !retryHistory && !gap && !workflowDraft ? matchingHandoff("sap_query") : undefined;
+    if (textarea && handoff?.question && !textarea.value) textarea.value = handoff.question;
     if (retryHistory) {
       const submit = form?.querySelector<HTMLButtonElement>("button[type=submit]");
       if (submit) submit.disabled = true;
@@ -169,6 +172,9 @@ const copy = locale === "zh" ? {
         const payload = await response.json();
         if (typeof payload.run_id !== "string" || !payload.run_id) throw new Error("run_id_missing");
         rememberQueryOwner(payload.run_id, payload.session_id);
+        if (handoff?.question && query === handoff.question.trim()) {
+          void attachHandoff(panel.dataset.apiBase || "",handoff,payload.run_id);
+        }
         const destinationParams = new URLSearchParams({ run: String(payload.run_id) });
         if (payload.session_id) destinationParams.set("session", String(payload.session_id));
         if (workflowDraft && gap) {

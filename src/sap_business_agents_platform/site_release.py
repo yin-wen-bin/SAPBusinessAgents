@@ -30,7 +30,8 @@ class SiteReleaseManager:
     """
 
     def __init__(self, repository_root: Path, data_root: Path, *,
-                 site_origins: tuple[str, ...] | None = None) -> None:
+                 site_origins: tuple[str, ...] | None = None, publication_root: Path | None = None) -> None:
+        self.publication_root = publication_root
         self.site_origins = site_origins if site_origins is not None else ("http://127.0.0.1:4321",)
         self.repository_root = repository_root.resolve()
         self.data_root = data_root.resolve()
@@ -50,6 +51,21 @@ class SiteReleaseManager:
         value = self._read_json(pointer).get("fingerprint")
         return str(value) if value else None
 
+    def verify_serving_base(self, expected: str) -> None:
+        from http.client import HTTPConnection, HTTPException
+        conn = HTTPConnection("127.0.0.1", self._site_port(), timeout=2)
+        try:
+            conn.request("GET", "/sapba-build.json")
+            response = conn.getresponse()
+            raw = response.read(16385)
+            if response.status != 200 or len(raw) > 16384 or json.loads(raw).get("fingerprint") != expected:
+                raise ValueError("unconfirmed site marker")
+        except (OSError, HTTPException, ValueError, AttributeError) as exc:
+            raise SiteReleaseError("The running frontend does not match the approved build.",
+                                   code="site_publication_base_changed", phase="checking_site") from exc
+        finally:
+            conn.close()
+
     def prepare(
         self,
         source_root: Path,
@@ -60,6 +76,15 @@ class SiteReleaseManager:
         catalog_module: str,
         expected_state: str = "active",
     ) -> dict[str, Any]:
+        if self.publication_root is not None:
+            from .publication_site import prepare_bound
+            return prepare_bound(self, source_root, operation_id=operation_id, agent_id=agent_id,
+                                 version=version, catalog_module=catalog_module, expected_state=expected_state)
+        return self._prepare(source_root, operation_id=operation_id, agent_id=agent_id, version=version,
+                             catalog_module=catalog_module, expected_state=expected_state)
+
+    def _prepare(self, source_root, *, operation_id, agent_id, version, catalog_module, expected_state,
+                   ui_digest=None, documentation_root=None, modules=None):
         if expected_state not in {"active", "inactive"}:
             raise SiteReleaseError("Unknown expected lifecycle state.", code="site_lifecycle_state_invalid", phase="checking_site")
         source_root = source_root.resolve()
@@ -78,9 +103,11 @@ class SiteReleaseManager:
                 code="site_build_tool_unavailable",
                 phase="building_site",
             )
-        linked_modules = self._ensure_node_modules(site_root)
+        linked_modules = self._ensure_node_modules(site_root, modules) if modules else self._ensure_node_modules(site_root)
         node_version = self._run_capture([node, "--version"], source_root, 15).strip()
         fingerprint = self.fingerprint(source_root, node_version=node_version)
+        if ui_digest:
+            fingerprint = hashlib.sha256((fingerprint + "|" + ui_digest).encode()).hexdigest()
         final_root = self._within_build_root(self.build_root / fingerprint)
         final_dist = final_root / "dist"
         marker = final_dist / "sapba-build.json"
@@ -89,7 +116,7 @@ class SiteReleaseManager:
             if cached.get("fingerprint") == fingerprint and cached.get("lifecycle_state", "active") == expected_state:
                 operation_logs = self.log_root / operation_id
                 operation_logs.mkdir(parents=True, exist_ok=True)
-                astro = self.repository_root / "site" / "node_modules" / "astro" / "bin" / "astro.mjs"
+                astro = (modules or self.repository_root / "site/node_modules") / "astro/bin/astro.mjs"
                 self._verify_candidate(
                     site_root,
                     final_dist,
@@ -126,8 +153,8 @@ class SiteReleaseManager:
         }
         try:
             self._run_logged(
-                [sys.executable, str(source_root / "scripts" / "documentation.py"), "--check"],
-                source_root,
+                [sys.executable, "-B", str((documentation_root or source_root) / "scripts" / "documentation.py"), "--check"],
+                documentation_root or source_root,
                 operation_logs / "documentation.log",
                 120,
                 env,
@@ -144,7 +171,7 @@ class SiteReleaseManager:
                 operation_logs / "catalog-generation.log", 180, env,
                 "site_catalog_generation_failed", "building_site",
             )
-            astro = self.repository_root / "site" / "node_modules" / "astro" / "bin" / "astro.mjs"
+            astro = (modules or self.repository_root / "site/node_modules") / "astro/bin/astro.mjs"
             if not astro.is_file():
                 raise SiteReleaseError(
                     "Astro is unavailable.", code="site_build_tool_unavailable", phase="building_site"
@@ -244,6 +271,11 @@ class SiteReleaseManager:
             "-SitePort", str(self._site_port()),
             "-ExpectedLifecycleState", expected_state,
         ]
+        if self.publication_root is not None:
+            if not build.get("base_site") or not build.get("official_commit"):
+                raise SiteReleaseError("The reviewed site binding is missing.", code="site_publication_base_changed", phase="checking_site")
+            command.extend(["-ExpectedBaseFingerprint", build["base_site"], "-PublicationRoot", str(self.publication_root),
+                            "-ExpectedPublicationCommit", build["official_commit"]])
         try:
             # A long-lived Windows preview can inherit pipe handles even
             # after PowerShell exits. A real log file keeps timeout/reaping
@@ -277,7 +309,8 @@ class SiteReleaseManager:
                 "status": "failed",
                 "failure_code": str(result.get("failure_code") or "site_refresh_failed"),
             }
-        self._remove_old_builds(str(build["fingerprint"]))
+        if self.publication_root is None:
+            self._remove_old_builds(str(build["fingerprint"]))
         return result
 
     def fingerprint(self, source_root: Path, *, node_version: str) -> str:
@@ -315,8 +348,8 @@ class SiteReleaseManager:
         material.extend(f"node|{node_version}\napi|{self._api_url()}\nsite_base|/\n".encode())
         return hashlib.sha256(material).hexdigest()
 
-    def _ensure_node_modules(self, site_root: Path) -> bool:
-        target = self.repository_root / "site" / "node_modules"
+    def _ensure_node_modules(self, site_root: Path, target=None) -> bool:
+        target = target or self.repository_root / "site" / "node_modules"
         link = site_root / "node_modules"
         if link.exists():
             return False

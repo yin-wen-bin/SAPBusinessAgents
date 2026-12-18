@@ -92,7 +92,7 @@ def test_auto_discovery_runs_after_review_then_validates_real_array(tmp_path):
     provider=WorkflowSapProvider(); reviewer=CaptureReview(provider)
     with TestClient(create_app(_settings(tmp_path),planner=reviewer,embedded_provider=provider)) as client:
         draft=_draft(client)
-        response=client.post(f'/api/authoring/workflows/{draft}/validate',json={'autoDiscover':True,'input':{'purchase_orders':[]}})
+        response=client.post(f'/api/authoring/workflows/{draft}/validate',json={'aiReview':True,'autoDiscover':True,'input':{'purchase_orders':[]}})
         assert response.status_code==202,response.text
         result=_wait(client,response.json()['validation_run_id'])
         assert result['status']=='inconclusive'
@@ -105,7 +105,7 @@ def test_manual_supplied_array_keeps_its_scope_and_redacts_values(tmp_path):
     provider=WorkflowSapProvider(); reviewer=CaptureReview(provider)
     with TestClient(create_app(_settings(tmp_path),planner=reviewer,embedded_provider=provider)) as client:
         draft=_draft(client)
-        response=client.post(f'/api/authoring/workflows/{draft}/validate',json={'autoDiscover':False,
+        response=client.post(f'/api/authoring/workflows/{draft}/validate',json={'aiReview':True,'autoDiscover':False,
             'input':{'purchase_orders':['4500000002'],'as_of':'2026-08-17'}})
         assert response.status_code==202,response.text
         result=_wait(client,response.json()['validation_run_id'])
@@ -119,7 +119,7 @@ def test_invalid_manual_type_or_cardinality_is_still_rejected_without_sap(tmp_pa
     provider=WorkflowSapProvider(); reviewer=CaptureReview(provider)
     with TestClient(create_app(_settings(tmp_path),planner=reviewer,embedded_provider=provider)) as client:
         draft=_draft(client)
-        response=client.post(f'/api/authoring/workflows/{draft}/validate',json={'autoDiscover':False,
+        response=client.post(f'/api/authoring/workflows/{draft}/validate',json={'aiReview':True,'autoDiscover':False,
             'input':{'purchase_orders':orders,'as_of':'2026-08-17'}})
         assert response.status_code==409,response.text
         assert response.json()['detail']['code']=='agent_input_invalid'
@@ -132,8 +132,25 @@ def test_runtime_block_still_prevents_discovery_and_execution(tmp_path):
     provider=WorkflowSapProvider(); reviewer=CaptureReview(provider,block=True)
     with TestClient(create_app(_settings(tmp_path),planner=reviewer,embedded_provider=provider)) as client:
         draft=_draft(client)
-        response=client.post(f'/api/authoring/workflows/{draft}/validate',json={'autoDiscover':True,'input':{}})
+        response=client.post(f'/api/authoring/workflows/{draft}/validate',json={'aiReview':True,'autoDiscover':True,'input':{}})
         assert response.status_code==409,response.text
         assert response.json()['detail']['code']=='workflow_runtime_review_blocked'
         assert provider.execute_count==0
         assert client.get('/api/runs').json()==[]
+
+def test_default_validation_is_programmatic_and_request_bound(tmp_path):
+    provider = WorkflowSapProvider()
+    reviewer = CaptureReview(provider, block=True)
+    with TestClient(create_app(_settings(tmp_path), planner=reviewer, embedded_provider=provider)) as client:
+        draft = _draft(client)
+        url = f"/api/authoring/workflows/{draft}/validate"
+        body = {"autoDiscover":False, "requestId":"programmatic-one", "expectedRevision":1,
+                "input":{"purchase_orders":["4500000002"], "as_of":"2026-08-17"}}
+        first = client.post(url, json=body)
+        assert first.status_code == 202, first.text
+        run = first.json()["validation_run_id"]
+        assert first.json()["validation"]["preflight_review"]["verdict"] == "not_requested"
+        assert client.post(url, json=body).json()["validation_run_id"] == run
+        assert client.post(url, json={**body,"aiReview":True}).status_code == 409
+        _wait(client, run)
+        assert not reviewer.inputs

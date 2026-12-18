@@ -491,6 +491,12 @@ def test_legacy_candidate_without_acceptance_mode_uses_strict_three_stage_defaul
         started = jobs.start(draft["draft_id"], payload)
 
         assert started["acceptance_mode"] == "three_stage"
+        # A previous request stays reachable, but a new managed-publication
+        # request can no longer silently start a fresh three-stage campaign.
+        assert jobs.start(draft["draft_id"], payload, managed_publication=True)["campaign_id"] == started["campaign_id"]
+        with pytest.raises(Exception) as refused:
+            jobs.start(draft["draft_id"], payload.model_copy(update={"request_id":"new-legacy-request"}), managed_publication=True)
+        assert refused.value.code == "trial_review_replaces_campaign"
         await jobs.cancel(draft["draft_id"], started["campaign_id"])
 
     asyncio.run(scenario())

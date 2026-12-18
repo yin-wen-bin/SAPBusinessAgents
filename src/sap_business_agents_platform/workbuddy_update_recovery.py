@@ -18,34 +18,149 @@ from .workbuddy_sdk_update import source_binding
 SECONDS = 600
 
 
+def _missing(reason):
+    return failure('workbuddy_update_evidence_required', 'recovery_verification', reason=reason)
+
+
+def _candidate_proof(registry, parent, key):
+    """Check only this attempt's saved native result; never run a probe or an installer."""
+    from .workbuddy_record_io import read_record
+    from .workbuddy_model_protocol import CONTRACT, current
+    from .workbuddy_sdk_target_audit import target_model_origin
+    from .workbuddy_site import matches
+    from .workbuddy_identity import is_concrete_model
+    op = parent['operation_id']
+    if not isinstance(op, str) or not re.fullmatch(r'update_[0-9a-f]{32}', op):
+        raise _missing('workbuddy_recovery_evidence_unavailable')
+    source = parent['source_binding']
+    model = source['default_model_id']
+    task = 'model_check_' + digest(op)
+    folder = registry.repository_root / '.local-data/sdk-update-jobs/workbuddy' / op / 'candidate'
+    candidate = WorkBuddyEnvironment(folder)
+    candidate.release = lambda chosen=None: registry.workbuddy.environment.release(chosen or key)
+    path = candidate.root / 'jobs' / (digest(task) + '.json')
+    if (not key or key != parent.get('candidate_environment_digest') or folder.resolve() != folder
+            or path.resolve() != path or candidate.state_path.resolve() != candidate.state_path):
+        raise _missing('workbuddy_recovery_evidence_unavailable')
+    job = read_record(path)
+    if (job.get('task_id') != task or job.get('operation') != 'model_check'
+            or job.get('environment_digest') != key or job.get('runtime_model') != model
+            or job.get('authentication_revision') != source['authentication_revision'] or not matches(job, source)):
+        raise _missing('workbuddy_recovery_evidence_unavailable')
+    if job.get('cleanup_complete') is not True:
+        raise _missing('workbuddy_recovery_cleanup_unconfirmed')
+    result = job.get('result_metadata') or {}
+    if result.get('structured_terminal') is not True or result.get('output_format') != 'native_json_schema':
+        raise _missing('workbuddy_recovery_final_missing')
+    if job.get('status') != 'completed':
+        raise _missing('workbuddy_recovery_model_not_verified')
+    state = candidate.state()
+    submitted = state['model_check_requests'][op]
+    check = state['models'][model]
+    if (state.get('environment_digest') != key or state.get('default_model_id') != model
+            or submitted.get('status') != 'completed' or submitted.get('result') != check
+            or submitted.get('job_id') != task or check.get('source_job_id') != task
+            or check.get('environment_digest') != key or check.get('model_id') != model
+            or check.get('authentication_revision') != source['authentication_revision'] or not matches(check, source)):
+        raise _missing('workbuddy_recovery_evidence_unavailable')
+    if (check.get('status') != 'compatible' or check.get('compatible') is not True or check.get('identity_known') is not True
+            or check.get('model_identity_source') != 'assistant_message' or not is_concrete_model(check.get('actual_model'))):
+        raise _missing('workbuddy_recovery_model_not_verified')
+    proof = check.get('proof') or {}
+    # Old capability flags, a formatter input, or a terminal without this attempt's
+    # one echo receipt are not sufficient to recover an SDK upgrade.
+    def sha256(value):
+        return isinstance(value, str) and bool(re.fullmatch('[0-9a-f]{64}', value))
+    if check.get('probe_contract') != CONTRACT or not current(check):
+        raise _missing('workbuddy_recovery_protocol_changed')
+    if (type(proof.get('tool_calls')) is not int or proof['tool_calls'] != 1
+            or not all(sha256(proof.get(k)) for k in ('challenge_digest', 'receipt_digest'))
+            or not sha256(check.get('output_sha256')) or result.get('output_sha256') != check['output_sha256']):
+        raise _missing('workbuddy_recovery_receipt_invalid')
+    # The terminal's original echo values must corroborate the receipt. An
+    # isolated pair of 64-character strings cannot establish that on its own.
+    diagnostic = check.get('probe_diagnostics') or {}
+    fields = {f['path']: f for f in diagnostic.get('fields', [])}
+    if (diagnostic.get('output_matches') is not True or any(
+            fields.get('/'+k, {}).get('matches') is not True or
+            (fields['/'+k].get('actual') or {}).get('sha256') != proof[k+'_digest'] for k in ('challenge','receipt'))):
+        raise _missing('workbuddy_recovery_receipt_invalid')
+    if digest(job) != check.get('source_job_digest') or not target_model_origin(candidate, check, model):
+        raise _missing('workbuddy_recovery_receipt_invalid')
+    return candidate, state, check, path
+
+
 def recovery_offer(registry, record):
     parent = record.get('parent_operation_id') or record.get('operation_id')
     offer = {'available': False, 'parent_operation_id': parent,
              'target_version': record.get('target_version')}
-    if record.get('parent_operation_id'):
-        offer['operation_id'] = record['operation_id']
-        if record.get('status')=='rolled_back' and record.get('cleanup_complete') is True:
-            try:
-                from .workbuddy_update_switch import load_anchor
-                from .workbuddy_integration import manifest,INFRASTRUCTURE_FILES
-                root=registry.repository_root/'.local-data/sdk-update-jobs/workbuddy'
-                anchor=load_anchor(root,record)
-                changed=digest(manifest(INFRASTRUCTURE_FILES))!=digest(anchor['target_certificate']['binding']['infrastructure'])
-                if changed and source_binding(registry.workbuddy.environment.state())==record.get('source_binding'):
-                    offer.update(available=True,retry_of=record['operation_id'])
-            except Exception:
-                offer['blocked_reason']='workbuddy_update_recovery_unavailable'
+    child = bool(record.get('parent_operation_id'))
+    if child:
+        offer['operation_id'] = record.get('operation_id')
+    if record.get('status') not in ({'failed','rolled_back'} if child else {'failed'}):
         return offer
-    if record.get('status') != 'failed' or record.get('cleanup_complete') is not True or not record.get('candidate_environment_digest') or record.get('model_submitted') is not True:
+    if record.get('cleanup_complete') is not True:
+        return {**offer, 'blocked_reason':'workbuddy_recovery_cleanup_unconfirmed'}
+    if not child and not record.get('candidate_environment_digest'):
         return offer
+    from .sdk_manager import SDKManagerError
     try:
-        if source_binding(registry.workbuddy.environment.state()) != record.get('source_binding'):
-            offer['blocked_reason'] = 'sdk_update_binding_changed'
-        else:
-            offer['available'] = True
-    except Exception:
-        offer['blocked_reason'] = 'workbuddy_update_evidence_required'
+        root = registry.repository_root / '.local-data/sdk-update-jobs/workbuddy'
+        if not isinstance(parent,str) or not re.fullmatch(r'update_[0-9a-f]{32}',parent):
+            raise _missing('workbuddy_recovery_evidence_unavailable')
+        original, ref = read_bound(root/(parent+'.json'), root)
+        if (original.get('operation_id') != parent or original.get('parent_operation_id')
+                or original.get('status') != 'failed' or original.get('cleanup_complete') is not True
+                or not original.get('candidate_environment_digest') or (child and record.get('parent_digest') != ref['sha256'])
+                or original.get('source_environment_digest') != (original.get('source_binding') or {}).get('environment_digest')
+                or any(original.get(k) != record.get(k) for k in ('target_version','source_environment_digest','candidate_environment_digest','source_binding'))):
+            raise _missing('workbuddy_recovery_evidence_unavailable')
+        if original.get('model_submitted') is not True:
+            raise _missing('workbuddy_recovery_model_not_verified')
+        _candidate_proof(registry, original, original['candidate_environment_digest'])
+        if source_binding(registry.workbuddy.environment.state()) != original['source_binding']:
+            return {**offer, 'blocked_reason':'sdk_update_binding_changed'}
+        # Read only the small installation receipt here. Full package, environment
+        # and account verification is still performed independently at dispatch.
+        receipt, _ = read_bound(registry.repository_root/'.local-data/sdk-update-cache/workbuddy'/('candidate-'+parent)/'result.json', registry.repository_root)
+        if (receipt.get('operation_id') != parent or receipt.get('environment_digest') != original['candidate_environment_digest']
+                or receipt.get('sdk_version') != original['target_version'] or receipt.get('source_binding') != original['source_binding']
+                or receipt.get('activated') is not False or receipt.get('cleanup_complete') is not True):
+            raise _missing('workbuddy_recovery_evidence_unavailable')
+        if child:
+            if record['status'] != 'rolled_back':
+                return {**offer,'blocked_reason':'workbuddy_recovery_attempt_closed'}
+            from .workbuddy_update_switch import load_anchor
+            from .workbuddy_integration import manifest, INFRASTRUCTURE_FILES
+            anchor = load_anchor(root,record)
+            if digest(manifest(INFRASTRUCTURE_FILES)) == digest(anchor['target_certificate']['binding']['infrastructure']):
+                return {**offer,'blocked_reason':'workbuddy_recovery_attempt_closed'}
+            offer['retry_of'] = record['operation_id']
+        offer['available'] = True
+    except SDKManagerError as exc:
+        offer['blocked_reason'] = exc.detail.get('reason') if exc.code=='workbuddy_update_evidence_required' and exc.detail.get('reason') else 'workbuddy_recovery_evidence_unavailable'
+    except (KeyError, OSError, TypeError, ValueError, AttributeError):
+        offer['blocked_reason'] = 'workbuddy_recovery_evidence_unavailable'
     return offer
+
+
+def with_current_offer(registry, public):
+    """Refresh terminal actions on GET or replay; never trust an old persisted offer."""
+    if not public or public.get('status') not in {'failed','rolled_back'}:
+        return public
+    op = public.get('operation_id')
+    if not isinstance(op,str) or not re.fullmatch(r'(?:update|recovery)_[0-9a-f]{32}',op):
+        return {**public, 'recovery':{'available':False}}
+    from .sdk_manager import SDKManagerError
+    root = registry.repository_root/'.local-data/sdk-update-jobs/workbuddy'
+    try:
+        record, _ = read_bound(root/(op+'.json'),root)
+        if not isinstance(record,dict) or any(record.get(k)!=public.get(k) for k in ('operation_id','status','phase','target_version','updated_at')):
+            raise ValueError('receipt changed')
+        offer = recovery_offer(registry,record)
+    except (OSError,KeyError,TypeError,ValueError,SDKManagerError):
+        offer = {'available':False,'blocked_reason':'workbuddy_recovery_evidence_unavailable'}
+    return {**public, 'recovery':offer}
 
 
 def read_bound(path, root):
@@ -81,33 +196,14 @@ def load_parent(registry, parent_id, target):
         updater._verify_cli(next(directory / key for key,value in bundle['files'].items()
                                  if value['name'] == updater.package), bundle)
         updater._verify_prepared_receipt(receipt, bundle, request, parent['source_binding'])
-        candidate = WorkBuddyEnvironment(root / parent_id / 'candidate')
-        candidate.release = lambda key=None: registry.workbuddy.environment.release(key or receipt['environment_digest'])
-        state = candidate.state()
-        model = parent['source_binding']['default_model_id']
-        check = state['models'][model]
-        submitted = state['model_check_requests'][parent_id]
-        from .workbuddy_sdk_target_audit import target_model_origin
-        from .workbuddy_site import matches
-        if (state.get('environment_digest') != receipt['environment_digest']
-                or state.get('default_model_id') != model
-                or submitted.get('status') != 'completed' or submitted.get('result') != check
-                or submitted.get('job_id') != 'model_check_' + digest(parent_id)
-                or check.get('source_job_id') != submitted.get('job_id')
-                or check.get('compatible') is not True or check.get('identity_known') is not True
-                or check.get('environment_digest') != receipt['environment_digest']
-                or check.get('authentication_revision') != parent['source_binding']['authentication_revision']
-                or not matches(check, parent['source_binding'])
-                or not target_model_origin(candidate, check, model)):
-            raise failure('workbuddy_update_evidence_required', 'recovery_verification')
-        job = candidate.root / 'jobs' / (digest(check['source_job_id']) + '.json')
+        candidate, state, check, job = _candidate_proof(registry, parent, receipt['environment_digest'])
         refs = {'parent': parent_ref, 'request': request_ref, 'receipt': receipt_ref,
                 'candidate_state': {'path': str(candidate.state_path), 'sha256': file_hash(candidate.state_path)},
                 'job': {'path': str(job), 'sha256': file_hash(job)}}
         return {'parent': parent, 'receipt': receipt, 'state': state, 'check': check,
                 'candidate': candidate, 'references': refs, 'input_digest': digest(refs)}
-    except (OSError, ValueError, KeyError, StopIteration, TypeError) as exc:
-        raise failure('workbuddy_update_evidence_required', 'recovery_verification') from exc
+    except (OSError, ValueError, KeyError, StopIteration, TypeError, AttributeError) as exc:
+        raise _missing('workbuddy_recovery_evidence_unavailable') from exc
 
 
 def response(owner, definition, record):
@@ -118,7 +214,7 @@ def response(owner, definition, record):
         'observed_versions','model_submitted','model_check_limit','recovery','checkpoints','reconciliation','retry_of','primary_failure'}}
     return {'provider_id': 'workbuddy', 'sdk_id': definition.sdk_id, 'operation_id': record['operation_id'],
             'current_version': release['sdk_version'], 'cli_version': release['cli_version'],
-            'environment_digest': release['environment_digest'], 'update_status': public,
+            'environment_digest': release['environment_digest'], 'update_status': with_current_offer(owner.registry, public),
             'maintenance_kind': 'online_upgrade_recovery', 'restart_required': False,
             'activated': record.get('status') == 'completed'}
 
@@ -165,8 +261,9 @@ async def submit(owner, definition, parent_id, target, *, retry_of=None):
             raise failure('sdk_update_busy', 'recovery_verification')
         if prior is not None and not recovery_offer(owner.registry,prior)['available']:
             raise failure('workbuddy_update_recovery_unavailable','recovery_verification')
-        if not recovery_offer(owner.registry,parent)['available']:
-            raise failure('workbuddy_update_recovery_unavailable','recovery_verification')
+        offer = recovery_offer(owner.registry,parent)
+        if not offer['available']:
+            raise failure('workbuddy_update_recovery_unavailable','recovery_verification',reason=offer.get('blocked_reason'))
         if source_binding(owner.registry.workbuddy.environment.state()) != parent['source_binding']:
             raise failure('sdk_update_binding_changed', 'recovery_verification')
         now = time.time()
@@ -259,7 +356,13 @@ async def run(owner):
                   or isinstance(exc,(asyncio.CancelledError,TimeoutError)) else 'failed')
         code = getattr(exc,'code','sdk_update_deadline_exceeded' if isinstance(exc,TimeoutError) else
                        'sdk_update_interrupted' if isinstance(exc,asyncio.CancelledError) else 'sdk_update_failed')
-        owner.emit(status=status, cleanup_complete=clean, error={'code':code,'phase':phase})
+        error={'code':code,'phase':phase}
+        reason=(getattr(exc,'detail',None) or {}).get('reason')
+        if code=='workbuddy_update_evidence_required' and reason in {
+                'workbuddy_recovery_final_missing','workbuddy_recovery_cleanup_unconfirmed','workbuddy_recovery_model_not_verified',
+                'workbuddy_recovery_receipt_invalid','workbuddy_recovery_protocol_changed','workbuddy_recovery_evidence_unavailable'}:
+            error['reason']=reason
+        owner.emit(status=status, cleanup_complete=clean, error=error)
     finally:
         if backend:
             try:

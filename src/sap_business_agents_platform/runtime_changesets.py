@@ -31,6 +31,10 @@ class RuntimeChangeSets:
             raise RuntimeExecutionError("runtime_changeset_not_found")
         return self.root / (change_set_id + ".json")
 
+    @staticmethod
+    def _allowed_change(name):
+        return _allowed_source(name) and Path(name).name not in _PROTECTED
+
     def create(self, workspace: Any, *, source_id: str, candidate_digest: str = "") -> dict[str, Any] | None:
         changes = workspace.platform_changes()
         if not changes:
@@ -38,7 +42,7 @@ class RuntimeChangeSets:
         for change in changes:
             name = change["path"]
             safe_relative(name)
-            if not _allowed_source(name) or Path(name).name in _PROTECTED:
+            if not self._allowed_change(name):
                 raise RuntimeExecutionError("runtime_changeset_protected_path")
             if any(_KEY.search(str(change.get(key) or "")) for key in ("before", "after")):
                 raise RuntimeExecutionError("runtime_changeset_sensitive_content")

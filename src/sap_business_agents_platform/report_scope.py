@@ -101,7 +101,7 @@ def scope_for_run(broker,run_id):
     return run,answer,scope
 
 
-def assess_coverage(broker, run_id, presentation, prior_issues=()):
+def assess_coverage(broker, run_id, presentation, prior_issues=(), *, aggregations=()):
     run,answer,scope=scope_for_run(broker,run_id)
     used = refs_in_report(presentation)
     calls = broker.store.list_harness_tool_calls(run_id)
@@ -129,6 +129,13 @@ def assess_coverage(broker, run_id, presentation, prior_issues=()):
             issues.append({"code": "source_scope_incomplete", "evidence_ref": ref})
         contexts = fresh.get(ref, output.get("source_semantics") or [])
         plan = (c.get("safe_input") or {}).get("plan") or {}
+        from .numeric_aggregation import STOCK, identity, stock_decision
+        from .harness import _extract_rows
+        if (identity(plan) == STOCK and broker.store.get_harness_state(run_id).get("report_delivery_protocol")
+                and re.search(r"库存|\bstock\b|\binventory\b", run.query or "", re.I)):
+            if not stock_decision(run, broker.store.get_harness_state(run_id), _extract_rows(raw)):
+                issues.append({"code": "answer_scope_clarification_required", "evidence_ref": ref,
+                               "repair_action": "Confirm the stock categories to include. Do not assume all records."})
         if not contexts:
             from .source_semantics import assess, public_assessment
             from .harness import _extract_rows
@@ -204,6 +211,8 @@ def assess_coverage(broker, run_id, presentation, prior_issues=()):
                "binding": state["report_contract"]["digest"], "answer_scope": answer,
                "roles": roles, "covering_evidence_refs": sorted(covers), "evidence_digests": digests,
                "issues": issues}
+    if aggregations:
+        receipt["aggregations"] = aggregations
     receipt["receipt_ref"] = "scope_" + digest(receipt).split(":")[-1]
     dimension = VerificationDimension(status="needs_evidence" if issues else "verified" if used else "not_requested",
                                       verified_paths=["/answer_scope"] if used and not issues else [],

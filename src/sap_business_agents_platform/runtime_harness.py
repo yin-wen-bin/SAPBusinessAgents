@@ -35,15 +35,18 @@ def preflight(settings, state, *, thread_id=None, started=None):
             missing_evidence=["harness_turn_limit"])
     return None
 
-async def monitor_deadline(self, run_id: str, turn: Any) -> None:
+async def monitor_deadline(self, run_id: str, turn: Any) -> str | None:
     from .harness import _best_effort_interrupt
     previous_phase = "querying"
     while True:
         await asyncio.sleep(0.25)
-        from .runtime_input_control import pending
-        if pending(self.store, run_id):
+        current = self.store.get_harness_state(run_id)
+        if (current.get("input_control") or {}).get("status") in ("pending", "waiting"):
             await _best_effort_interrupt(turn)
             return
+        if current.get("report_delivery_protocol") and current.get("submitted_report"):
+            await _best_effort_interrupt(turn)
+            return "report_submitted"
         budget = self.broker.review_deadline(run_id)
         phase = str(budget["deadline_phase"])
         if phase == "finalizing" and previous_phase != "finalizing":
@@ -52,6 +55,8 @@ async def monitor_deadline(self, run_id: str, turn: Any) -> None:
                 "SAP GET, Skills, or other external tools. Use only already validated "
                 "evidence and finish the structured report now. If evidence is "
                 "insufficient, return an honest inconclusive conclusion."
+                + (" Submit the final report and gaps with the delivery argument to sap_final_report_validate."
+                   if current.get("report_delivery_protocol") else "")
             )
         if phase == "deadline_exceeded":
             self.store.fail_running_harness_tool_calls(
@@ -231,20 +236,34 @@ async def _run(
     resuming_thread = bool(thread_id)
     state = self.store.get_harness_state(run_id)
     turn_count = int(state.get("turn_count") or 0) + 1
+    if state.get("submitted_report"):
+        # Never start a replacement SDK turn to approve a previously committed callback.
+        from .runtime_contract import RuntimeContractError
+        raise RuntimeContractError("report_delivery_reconciliation_required")
     guarded = preflight(self.settings, state, thread_id=thread_id, started=run_started)
     if guarded:
         return guarded
     # A previous input-pause/turn's cleanup cannot certify this new SDK call.
-    self.store.update_harness_state(run_id, {"cleanup_confirmation": None})
+    self.store.update_harness_state(run_id, {"cleanup_confirmation": None, "runtime_failure": None})
     from .runtime_contract import RuntimeSession, RuntimeContractError
     if isinstance(thread_id, RuntimeSession):
         thread_id = thread_id.require_provider(driver.provider_id)
     elif driver.provider_id == "codex" and str(thread_id or "").startswith("workbuddy:"):
         raise RuntimeContractError("runtime_session_provider_mismatch")
     from .runtime_query_contract import ReadScope
+    from .runtime_report_contract import DELIVERY
+    from .runtime_report_delivery import ReportSubmitted, bound_payload
     if "terminal_protocol" not in state:
-        state = self.store.update_harness_state(run_id, {"terminal_protocol": 1 if state.get("execution_snapshot") else 2})
+        from .runtime_validation import current_scope
+        supervisor = getattr(getattr(self, "manager", None), "supervisor", None)
+        fresh_query = (not state.get("execution_snapshot") and not state.get("report_contract")
+                       and state.get("acceptance_spec") is None and not state.get("acceptance_direct_baseline")
+                       and not getattr(self.broker, "quality_frozen", False) and current_scope() is None
+                       and getattr(supervisor, "native_validation_active", False) is not True)
+        state = self.store.update_harness_state(run_id, {"terminal_protocol": 1 if state.get("execution_snapshot") else 2,
+            **({"report_delivery_protocol": DELIVERY} if fresh_query else {})})
     protocol = state["terminal_protocol"]
+    platform_delivery = state.get("report_delivery_protocol") == DELIVERY
     from .runtime_admission import measure, current_trace
     self.store.append_event(run_id, 'runtime_execution_preparing', {})
     from .runtime_harness_contract import terminal_schema
@@ -305,9 +324,10 @@ async def _run(
         from .runtime_tool_bridge import create as create_tool_bridge
         bridge_path, bridge_instructions = create_tool_bridge(self.settings, self.broker, run_id, capability)
     request = RuntimeRequest(driver.provider_id, operation, "harness", {"provider_id": driver.provider_id, **snapshot},
-        turn_prompt(query, continuing=resuming_thread or turn_count > 1, acceptance_spec=state.get("acceptance_spec"), version=protocol),
+        turn_prompt(query, continuing=resuming_thread or turn_count > 1, acceptance_spec=state.get("acceptance_spec"),
+                    version=protocol, platform_delivery=platform_delivery),
         terminal_schema(state.get("acceptance_spec"), version=protocol), cwd=str(workspace),
-        instructions=_developer_instructions(full_access=full_access, budget=budget) + bridge_instructions,
+        instructions=_developer_instructions(full_access=full_access, budget=budget, platform_delivery=platform_delivery) + bridge_instructions,
         permissions={"full_access": full_access, "acceptance_direct_baseline": direct_baseline},
         session=RuntimeSession(driver.provider_id, thread_id) if thread_id else None,
         deadline=time.monotonic() + remaining, tool_session={"run_id": run_id, "capability": capability},
@@ -318,6 +338,7 @@ async def _run(
     context["native_output_contract"] = native_contract
     from .runtime_input_control import InputPause, outcome as input_outcome
     final_response = ""
+    submitted = False
     try:
         from .runtime_contract import await_business
         trace = current_trace()
@@ -338,9 +359,17 @@ async def _run(
                 return outcome(self, run_id, context, turn_count, run_started)
         final_response = result.final_response
         result.session.require_provider(driver.provider_id)
+        if platform_delivery:
+            raise RuntimeContractError("report_final_submission_missing")
         if context.get("native_complete") is False:
             raise RuntimeError("runtime_structured_terminal_missing")
         self.store.update_harness_state(run_id, {"turn_count": turn_count, "thread_id": thread_id})
+    except ReportSubmitted:
+        if not platform_delivery or not self.store.get_harness_state(run_id).get("submitted_report"):
+            raise RuntimeContractError("report_delivery_binding_invalid") from None
+        request.remaining()
+        thread_id = context["thread_id"]
+        submitted = True
     except InputPause:
         return input_outcome(self, run_id, context, turn_count, run_started)
     except (TimeoutError, RuntimeContractError) as exc:
@@ -364,7 +393,7 @@ async def _run(
         web_search_count, discovered, activated = _persistent_harness_counts(
             self.store, run_id
         )
-        recovered = _latest_validated_presentation(raw_calls)
+        recovered = None if platform_delivery else _latest_validated_presentation(raw_calls)
         if recovered is not None and not state.get("acceptance_spec"):
             try:
                 partial_payload = json.loads(final_response)
@@ -555,11 +584,32 @@ async def _run(
                 time_exhausted = elapsed >= max(
                     1, deadline_budget["hard_limit_seconds"]
                 )
-                code = str(getattr(exc, "code", "") or f"{driver.provider_id}_harness_runtime_error")[:100]
+                from .runtime_harness_result import safe_runtime_failure, interruption_summary
+                from .harness_diagnostics import run_diagnostics
+                saved = self.store.get_harness_state(run_id)
+                resuming_input = (saved.get('input_control') or {}).get('status') == 'consumed'
+                raw_code = getattr(exc, 'code', None)
+                detail = getattr(exc, 'detail', None)
+                detail = detail if isinstance(detail, dict) else {}
+                failure = safe_runtime_failure({
+                    'code': 'harness_deadline_exceeded' if time_exhausted else raw_code,
+                    'provider_id': driver.provider_id,
+                    'phase': ('resume_dispatch' if resuming_input else 'dispatch')
+                        if raw_code == 'workbuddy_task_busy' else 'resume_dispatch'
+                        if isinstance(raw_code, str) and raw_code.startswith('workbuddy_resume_')
+                        else detail.get('phase', 'execution'),
+                })
+                source_diagnostic = run_diagnostics(self.store, run_id)
+                if (source_diagnostic.get('last_tool_http_status') == 401
+                        and any(item.get('code') == 'sap_read_http_error'
+                                for item in source_diagnostic.get('unresolved_issues', []))):
+                    failure['source_error'] = {'code': 'sap_read_http_error', 'http_status': 401,
+                                               'category': 'sap_authentication'}
+                self.store.update_harness_state(run_id, {'runtime_failure': failure})
                 self.store.append_event(
                     run_id,
                     "harness_runtime_degraded",
-                    {"code": code, "time_exhausted": time_exhausted},
+                    {**failure, "time_exhausted": time_exhausted},
                 )
                 web_search_count, discovered, activated = _persistent_harness_counts(
                     self.store, run_id
@@ -569,23 +619,9 @@ async def _run(
                     turn_count=turn_count,
                     status="inconclusive",
                     stop_reason="limit_reached" if time_exhausted else "capability_unavailable",
-                    summary={
-                        "zh": (
-                            "Harness 达到运行时间上限；已保留本次只读查询证据。"
-                            if time_exhausted
-                            else "Harness 运行时中断；已保留本次只读查询证据。"
-                        ),
-                        "en": (
-                            "The Harness reached its runtime limit; collected read-only evidence was preserved."
-                            if time_exhausted
-                            else "The Harness runtime was interrupted; collected read-only evidence was preserved."
-                        ),
-                    },
-                    missing_evidence=[
-                        "harness_deadline_exceeded"
-                        if time_exhausted
-                        else "harness_runtime_unavailable"
-                    ],
+                    summary=interruption_summary(failure, has_evidence=bool(evidence), time_exhausted=time_exhausted),
+                    missing_evidence=[failure['code']],
+                    runtime_failure=failure,
                     tool_calls=calls,
                     evidence=evidence,
                     web_search_count=web_search_count,
@@ -672,10 +708,21 @@ async def _run(
         )
     if cleanup_state.get("started") and cleanup_state.get("complete") is not True:
         raise RuntimeError("runtime_cleanup_incomplete")
-    try:
-        payload = json.loads(final_response)
-    except (json.JSONDecodeError, TypeError) as exc:
-        raise RuntimeError("Runtime Harness did not return its structured final result.") from exc
+    if submitted:
+        from .runtime_cancellation import cleanup_confirmed
+        from .runtime_input_control import pending
+        current = self.store.get_harness_state(run_id)
+        record = self.store.get_run(run_id)
+        if (current.get("cleanup_incomplete") or not cleanup_confirmed(record, current)
+                or record.cancel_requested or record.status not in {"running", "validating", "planning"}
+                or pending(self.store, run_id)):
+            raise RuntimeContractError("report_delivery_not_authorized")
+        final_response = json.dumps(bound_payload(self.broker, run_id), ensure_ascii=False)
+    else:
+        try:
+            json.loads(final_response)
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise RuntimeError("Runtime Harness did not return its structured final result.") from exc
     from .runtime_diagnostics import checked_output
     try:
         payload = checked_output(final_response, request.output_schema, operation=operation)
@@ -688,6 +735,10 @@ async def _run(
     from .runtime_harness_result import finalize
     outcome = finalize(self.settings, self.store, self.broker, run_id, payload,
         thread_id=thread_id, turn_count=turn_count, run_started=run_started)
+    if submitted:
+        self.store.append_event(run_id, "platform_report_bound", {
+            "provider_id": driver.provider_id, "validation_ref": payload["presentation"]["validation_ref"],
+            "call_id": current["submitted_report"]["call_id"], "business_status": outcome.status})
     self.store.update_harness_state(run_id, {"platform_clarification_question":
         outcome.clarification_question if outcome.status == "waiting_input" else None})
     return outcome
@@ -728,6 +779,13 @@ async def report_tool_completed(controller, run_id, turn):
             "code": failure.get("stop_code") or "acceptance_report_validation_failed",
             "validation_issues": failure.get("validation_issues") or [], "interrupt_error": interrupt_error})
         raise_if_stopped(controller.store.get_harness_state(run_id))
+    state = controller.store.get_harness_state(run_id)
+    if state.get("report_delivery_protocol"):
+        if state.get("submitted_report"):
+            from .runtime_report_delivery import ReportSubmitted
+            await _best_effort_interrupt(turn)
+            raise ReportSubmitted()
+        return None
     payload = _validated_payload_from_store(controller.store, run_id, controller.broker.snapshot(run_id)[1])
     if payload is not None:
         interrupt_error = await _best_effort_interrupt(turn)

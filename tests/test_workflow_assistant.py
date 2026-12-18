@@ -288,6 +288,10 @@ def test_http_v2_and_legacy_route_compatibility(tmp_path):
     app = create_app(settings=settings)
     author = Author()
     app.state.workflow_drafts.author = author
+    # This tests legacy/v2 HTTP routing and idempotency against a simulated
+    # author. An otherwise empty plugin installation has no business_agent.v1
+    # catalog; use the same offline catalog as the other assistant fixtures.
+    app.state.workflow_drafts.agents = AgentRepository(ROOT / "agents")
     with TestClient(app) as client:
         body = {"requestId": "minimal-1"}
         created = client.post("/api/authoring/workflows", json=body)

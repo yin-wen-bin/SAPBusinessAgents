@@ -64,11 +64,19 @@ test("unmapped and platform-maintained workflow controls have no annotation refe
   }
 });
 
-test("both hosts use the same overlay and heading annotation control, with no old buttons", async () => {
+test("both hosts use the same overlay; only the global composer starts draft annotations", async () => {
   for (const name of ["AgentDraftWorkspace", "WorkflowAssistant"]) {
     const source = await readFile(new URL(`../src/components/${name}.tsx`, import.meta.url), "utf8");
     assert.match(source, /useAssistantAnnotations/);
-    assert.match(source, /className="assistant-heading-tools"><h2>[\s\S]*?<AnnotationButton/);
+    if (name === "WorkflowAssistant") {
+      assert.match(source, /className="assistant-heading-tools"><h2>[\s\S]*?<AnnotationButton/);
+    } else {
+      assert.doesNotMatch(source, /<AnnotationButton|查看原助手记录|draft-assistant-toggle/);
+      assert.match(source, /finishLabel=\{tr\("完成标注"/);
+      const composer = await readFile(new URL("../src/components/WorkAssistant.tsx", import.meta.url), "utf8");
+      assert.match(composer, /className="work-pick-notes"/);
+      assert.match(composer, /currentDraftNotes\(\)\?\.start\(\)/);
+    }
     assert.match(source, /<AssistantAnnotationOverlay controller=/);
     assert.doesNotMatch(source, /标注控件|引用页面所选内容|setWorkbuddyTrusted/);
   }

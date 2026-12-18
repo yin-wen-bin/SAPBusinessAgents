@@ -140,13 +140,16 @@ test("fixed Agent lifecycle management is available in both languages", async ()
   const globalStyles = await readFile(path.join("src", "styles", "global.css"), "utf8");
   const draftStyles = await readFile(path.join("src", "styles", "agent-draft.css"), "utf8");
   assert.match(zh, /Agent 管理中心/);
-  assert.match(en, /Agent management center/);
+  assert.match(en, /<title>Agent management — SAP Business Agents<\/title>/);
   for (const [locale, html] of [["zh", zh], ["en", en]]) {
     assert.match(html, new RegExp(`class="header-link" href="/SAPBusinessAgents/${locale}/ask/"`));
-    assert.equal((html.match(/<select/g) || []).length, 3);
+    assert.match(html, /AgentManagementCenter\.[\w-]+\.js/);
+    assert.equal((html.match(/<select/g) || []).length, 0);
     assert.doesNotMatch(html, /agent-tabs|agent-create-form/);
   }
-  assert.match(component, /className="agent-create-link" href=\{askPath\}/);
+  assert.match(component, /onClick=\{\(\) => setShowCreate\(\(value\) => !value\)\}/);
+  assert.match(component, /showCreate && <section className="agent-panel agent-create-panel"/);
+  assert.match(component, /<select value=\{createSource\}/);
   assert.match(component, /\/catalog-module/);
   assert.match(component, /expectedCatalogRevision/);
   assert.match(workbench, /保存所属模块/);
@@ -160,9 +163,13 @@ test("fixed Agent lifecycle management is available in both languages", async ()
   assert.match(component, /expectedAgentHash/);
   assert.match(workbench, /validationReportDigest/);
   assert.match(workbench, /详细变更信息/);
-  assert.match(draftStyles, /\.agent-steps\.draft-wizard-nav button\.active\s*\{[^}]*color: var\(--color-text\);/);
-  assert.match(workbench, /输入问题或修改要求/);
-  assert.match(workbench, /draft-assistant-actions/);
+  assert.match(draftStyles, /\.agent-steps\.draft-wizard-nav button\.active\s*\{[^}]*color: var\(--color-primary\);/);
+  const assistant = await readFile(path.join("src", "components", "WorkAssistant.tsx"), "utf8");
+  assert.match(zh, /data-open-work-assistant/);
+  assert.match(en, /data-open-work-assistant/);
+  assert.match(assistant, /id="work-assistant-message"/);
+  assert.match(assistant, /className="work-pick-notes"/);
+  assert.doesNotMatch(workbench, /draft-assistant-toggle|查看原助手记录/);
   assert.doesNotMatch(workbench, /draft-assistant-modes/);
   assert.match(workbench, /sampleConfirmed/);
   assert.match(component, /agent-management-list/);
@@ -491,7 +498,13 @@ test("workflow builder is rendered and consistently localized", async () => {
   assert.match(builderSource, /aria-required=\{required\}/);
   assert.match(builderSource, /workflow-spinner--button/);
   assert.match(builderSource, /workflow-validation-feedback is-/);
-  assert.match(builderSource, /Agent Runtime 真机验证/);
+  assert.match(builderSource, /validate: "开始只读验证"/);
+  assert.match(builderSource, /validate: "Run read-only validation"/);
+  assert.match(builderSource, /额外请 AI 预审设计（可选）/);
+  assert.match(builderSource, /Request AI design review \(optional\)/);
+  assert.match(builderSource, /\[aiReview,\s*setAiReview\]\s*=\s*useState\(false\)/);
+  assert.match(builderSource, /checked=\{aiReview\}/);
+  assert.match(builderSource, /aiReview,\s*expectedRevision: current\.revision,\s*requestId/);
   assert.match(builderSource, /草稿已生成/);
   assert.match(builderSource, /下一步：检查工作流/);
   assert.match(builderSource, /平台已清理非业务终态输出/);

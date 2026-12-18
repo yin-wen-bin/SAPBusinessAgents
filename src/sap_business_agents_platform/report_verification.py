@@ -126,10 +126,72 @@ def projection_null_cells(broker, run_id, presentation):
     return result
 
 
-def verify(broker, run_id, presentation, *, required):
-    """Mutate only the candidate's canonical rendered text; return host proof."""
+def _preview_calculations(broker, run_id, presentation):
+    """A preview reference is scoped to this run. Trust neither client totals nor receipts."""
+    from .harness import _validated_presentation_snapshot
+    calls = broker.store.list_harness_tool_calls(run_id)
+    ref = presentation.validation_ref
+    if not ref:
+        # Some clients return the preview blocks but omit all server metadata.
+        # Resolve only an exact match, never a similar-looking or cross-run report.
+        candidates = {o["validation_ref"] for c in calls if c.get("tool_name") == "sap_final_report_validate"
+                      and (o := c.get("output") or {}).get("validation_ref")
+                      and (o.get("_validated_report") or {}).get("blocks") ==
+                      [b.model_dump(mode="json") for b in presentation.blocks]}
+        if len(candidates) != 1:
+            return None
+        ref = candidates.pop()
+    original = _validated_presentation_snapshot(ref, calls)
+    if original is None:
+        raise ValueError("aggregate_preview_unknown")
+    proofs = original.verification.scope_receipt.get("aggregations", []) if original.verification else []
+    if not proofs:
+        return None
+    if (original.title != presentation.title or original.blocks != presentation.blocks
+            or original.schema_version != presentation.schema_version):
+        raise ValueError("aggregate_preview_changed")
+    return original
+
+
+def verify(broker, run_id, presentation, *, required, aggregations=None):
+    """Render host-owned blocks at submission; independently replay them at handoff."""
     result = ReportVerification()
     errors = []
+    from .numeric_aggregation import render
+    replay = aggregations is None
+    preview = None
+    if (not replay and (presentation.validation_ref or
+                        (not aggregations and presentation.blocks and presentation.blocks[0].type == "key_value"))
+            and broker.store.get_harness_state(run_id).get("report_delivery_protocol")):
+        try:
+            preview = _preview_calculations(broker, run_id, presentation)
+        except ValueError as exc:
+            errors.append({**problem(str(exc), "/validation_ref"),
+                           "repair_action": "Resubmit the original detail report with aggregations and delivery together."})
+        if preview:
+            requests = [item["request"] for item in preview.verification.scope_receipt["aggregations"]]
+            if aggregations and aggregations != requests:
+                errors.append(problem("aggregate_preview_changed", "/aggregations"))
+            aggregations = requests
+            replay = True
+    if replay and presentation.verification and not preview:
+        saved = presentation.verification.scope_receipt.get("aggregations", [])
+        aggregations = [item["request"] for item in saved]
+    receipts = []
+    if aggregations:
+        try:
+            generated, receipts = render(broker, run_id, aggregations)
+            if not replay:
+                presentation.blocks[:0] = generated
+            elif presentation.blocks[:len(generated)] != generated:
+                errors.append(problem("aggregate_display_changed", "/blocks"))
+        except ValueError as exc:
+            code = str(exc)
+            errors.append({**problem(code, "/aggregations"), "repair_action":
+                "Ask the user to confirm the mixed stock scope using request_query_clarification."
+                if code == "aggregate_stock_scope_clarification_required" else
+                "Use the complete owned read, authorized dimensions and exact unit pair. "
+                "Do not invent values, drop rows or change scope. If unsupported report the specific gap."})
     calculations = broker.store.get_harness_state(run_id).get("money_calculations") or {}
     for ref in {m.calculation_ref for b in presentation.blocks for m in b.metrics if m.calculation_ref}:
         record = calculations.get(ref)
@@ -142,6 +204,10 @@ def verify(broker, run_id, presentation, *, required):
     summary = result.summary_amounts
     for bi, block in enumerate(presentation.blocks):
         path = f"/blocks/{bi}"
+        if bi < len(receipts):
+            result.business_facts.verified_paths.append(path)
+            result.business_facts.evidence_refs.extend(block.evidence_refs)
+            continue
         refs = set(block.evidence_refs)
         # Model-supplied labels and missing references cannot exempt content.
         customer = block.type != 'metrics'
@@ -279,7 +345,25 @@ def verify(broker, run_id, presentation, *, required):
         summary.status = "needs_evidence"
         summary.issues.append(problem("money_proof_required", "/"))
     from .report_scope import assess_coverage
-    result.coverage, result.scope_receipt = assess_coverage(broker, run_id, presentation, result.coverage.issues)
+    result.coverage, result.scope_receipt = assess_coverage(broker, run_id, presentation, result.coverage.issues,
+                                                           aggregations=receipts)
+    if preview and result.scope_receipt != preview.verification.scope_receipt:
+        errors.append(problem("aggregate_preview_stale", "/validation_ref"))
+    # A row count (or a table alone) cannot substitute for the requested
+    # stock quantity. This is a claim gap, not a failure to read all pages.
+    if (broker.store.get_harness_state(run_id).get("report_delivery_protocol")
+            and result.business_facts.status != "needs_evidence"):
+        from .numeric_aggregation import STOCK, identity
+        question = (broker.store.get_run(run_id).query or "").split("\nAdditional user information", 1)[0]
+        if re.search(r"库存.{0,12}(?:多少(?!条|行)|总量|合计)|how much (?:stock|inventory)|total (?:stock|inventory)",
+                     question, re.I):
+            sums = {p["request"]["evidence_ref"] for p in receipts if p["request"]["operation"] == "sum"}
+            if any(c["tool_name"] == "sap_query_execute" and c.get("evidence_ref") not in sums
+                   and result.scope_receipt["roles"].get(c.get("evidence_ref")) == "final"
+                   and identity((c.get("safe_input") or {}).get("plan", {})) == STOCK
+                   for c in broker.store.list_harness_tool_calls(run_id)):
+                result.business_facts.status = "needs_evidence"
+                result.business_facts.issues.append(problem("stock_quantity_proof_required", "/aggregations"))
     monetary = (summary, result.detail_amounts)
     legacy = ("unverified" if any(d.status in {"needs_evidence", "failed"} for d in monetary) else
               "verified_metrics_only" if summary.status == "verified" else "not_requested")

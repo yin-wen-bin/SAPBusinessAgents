@@ -125,8 +125,18 @@ def test_import_rejects_external_attachment(tmp_path: Path) -> None:
     external.write_text("not imported", encoding="utf-8")
     try:
         (Path(source.path) / "external.txt").symlink_to(external)
-    except OSError:
-        pytest.skip("Symlinks unavailable on this host")
+    except OSError as exc:
+        # Ordinary Windows users cannot always create file symlinks. Exercise the
+        # same pre-read escape check with a real, unprivileged directory junction.
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        import _winapi
+        outside_dir = tmp_path / "outside-dir"
+        outside_dir.mkdir()
+        (outside_dir / "attachment.txt").write_text("not imported", encoding="utf-8")
+        junction = Path(source.path) / "external-dir"
+        _winapi.CreateJunction(str(outside_dir), str(junction))
+        assert junction.is_junction() and junction.resolve() == outside_dir.resolve()
     with pytest.raises(AgentLifecycleError, match="external file link"):
         service.import_source_draft(source.draft_id)
 

@@ -56,7 +56,7 @@ class AgentIdentityMixin:
 
     def _registered_agent_ids(self) -> set[str]:
         # Include residual directories and inactive/version-only packages, not just runnable catalog entries.
-        root = self.settings.repository_root / "agents"
+        root = self.settings.catalog_root / "agents"
         return {path.name for path in root.glob("*/*") if path.is_dir()}
 
     def technical_identity(self, draft: dict[str, Any]) -> dict[str, Any]:

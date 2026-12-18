@@ -55,7 +55,8 @@ def test_reference_additions_preserve_exact_old_fingerprint():
     for reference in legacy['references']:
         for field in ('comment', 'objectId', 'objectKind'):
             reference.pop(field)
-    expected = {k: v for k, v in legacy.items() if k != 'allowedChangePaths' or v is not None}
+    expected = {k: v for k, v in legacy.items()
+                if k not in {'allowedChangePaths', 'clarificationDisposition'} or v is not None}
     assert fingerprint(old) == hashlib.sha256(json.dumps(expected, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     changed = deepcopy(old)
     changed['references'][0]['comment'] = 'Change the title'

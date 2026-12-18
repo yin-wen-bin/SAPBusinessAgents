@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -293,7 +294,7 @@ def create_app(
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     store = RunStore(settings.database_path)
-    agents = AgentRepository(settings.repository_root / "agents")
+    agents = AgentRepository(settings.catalog_root / "agents", publication_store=store if settings.publication_root else None)
     skill_registry = SkillRegistry(
         settings.skillhub_root, settings.repository_root / "config" / "skills.json"
     )
@@ -351,7 +352,7 @@ def create_app(
     agent_runtime = AgentRuntimeCapability(plugin_manager)
     business_agents = BusinessAgentCapability(plugin_manager)
     workflows = WorkflowRepository(
-        settings.repository_root / "workflows", business_agents, store
+        settings.catalog_root / "workflows", business_agents, store, official=settings.publication_root is not None
     )
     from .status_projection import CatalogHealthProjection, sdk_display_projection
     health_catalog = CatalogHealthProjection(agents, workflows, skill_registry)
@@ -392,7 +393,7 @@ def create_app(
         integrations=integrations,
     )
     workflow_management = WorkflowManagementService(
-        repository_root=settings.repository_root,
+        repository_root=settings.catalog_root,
         repository=workflows,
         store=store,
         drafts=workflow_drafts,
@@ -459,42 +460,55 @@ def create_app(
     sdk_display = sdk_display_projection(sdk_registry) if hasattr(sdk_registry, "definitions") else None
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        from .startup_control import startup_phase
-        if hasattr(sdk_registry, "workbuddy"):
-            try:
-                sdk_registry.workbuddy.supervisor.reconcile()
-                if callable(getattr(sdk_registry, "migrate_workbuddy_site", None)):
-                    sdk_registry.migrate_workbuddy_site(only_existing=True)
-            except (SDKManagerError, OSError, ValueError, TypeError):
-                # Leave WorkBuddy blocked for an explicit recheck, not the API
-                # or the independent Codex lifecycle. Never reset owned jobs.
-                import logging
-                logging.getLogger(__name__).warning("WorkBuddy cleanup requires an explicit recheck.")
+        from .startup_control import has_startup_dispatch_work, startup_phase
+        with startup_phase("workbuddy_recovery"):
+            if hasattr(sdk_registry, "workbuddy"):
+                try:
+                    sdk_registry.workbuddy.supervisor.reconcile()
+                    if callable(getattr(sdk_registry, "migrate_workbuddy_site", None)):
+                        sdk_registry.migrate_workbuddy_site(only_existing=True)
+                except (SDKManagerError, OSError, ValueError, TypeError):
+                    # Leave WorkBuddy blocked for an explicit recheck, not the API
+                    # or the independent Codex lifecycle. Never reset owned jobs.
+                    logging.getLogger(__name__).warning("WorkBuddy cleanup requires an explicit recheck.")
         with startup_phase("operation_recovery"):
             store.recover_agent_operations()
             store.recover_draft_creations()
+            work_assistant.records.recover()
         with startup_phase("publication_reconciliation"):
             agent_lifecycle.reconcile_publications()
+            from .workflow_publication import recover as recover_workflow_publications
+            recover_workflow_publications(workflow_drafts)
         with startup_phase("plugin_start"):
-            await plugin_manager.start()
-        health_catalog.view()  # background metadata only; never delay liveness
-        agent_catalog.get()  # display-only catalog prewarm; never authorize execution
-        if sdk_display:
-            for provider_id in provider_ids:
-                sdk_display.get(provider_id)
+            def may_defer_catalog_health():
+                with startup_phase("startup_dispatch_work_check"):
+                    return not has_startup_dispatch_work(settings.database_path)
+
+            await plugin_manager.start(startup=True, defer_catalog_health=may_defer_catalog_health)
+        with startup_phase("display_prewarm"):
+            health_catalog.view()  # background metadata only; never delay liveness
+            agent_catalog.get()  # display-only catalog prewarm; never authorize execution
+            if sdk_display:
+                for provider_id in provider_ids:
+                    sdk_display.get(provider_id)
         with startup_phase("coordinator_start"):
             await coordinator.start()
+            from .agent_trial_review import resume as resume_confirmed_trial_reviews
+            resume_confirmed_trial_reviews(agent_lifecycle)
         with startup_phase("history_start"):
             await query_history.start()
         with startup_phase("role_matching_start"):
             await role_matching.start()
         with startup_phase("workflow_recovery"):
             workflow_drafts.assistant.recover()
-        await agent_lifecycle.start_feedback_image_cleanup()
-        authentication.start_external_sync()
+        with startup_phase("local_maintenance_start"):
+            await agent_lifecycle.start_feedback_image_cleanup()
+            authentication.start_external_sync()
         try:
             yield
         finally:
+            await drafts.stop_creations()
+            await work_assistant.stop()
             health_catalog.close()
             agent_catalog.close()
             if sdk_display:
@@ -551,12 +565,18 @@ def create_app(
     app.state.sdk_manager = sdk_registry
     app.state.runtime_authentication = authentication
     app.state.integrations = integrations
+    from .work_assistant import Assistant as WorkAssistant, router as work_assistant_router
+    work_assistant = WorkAssistant(app.state)
+    app.state.work_assistant = work_assistant
+    app.include_router(work_assistant_router(work_assistant))
 
     from .startup_control import install_barrier
     install_barrier(app, settings)
 
     @app.middleware("http")
     async def trace_runtime_admission(request: Request, call_next):
+        if request.method in {"POST", "PUT"} and request.url.path.startswith("/api/authoring/workflows"):
+            await plugin_manager.wait_for_startup_health("business-agent-catalog")
         if request.method != 'POST' or request.url.path != '/api/runs':
             return await call_next(request)
         from .runtime_admission import tracing, measure
@@ -1032,9 +1052,10 @@ def create_app(
             raise HTTPException(404, str(exc)) from exc
 
     @app.get("/api/agents")
-    def list_agents(executable: bool = False) -> list[dict[str, Any]]:
+    async def list_agents(executable: bool = False) -> list[dict[str, Any]]:
+        await plugin_manager.wait_for_startup_health("business-agent-catalog")
         try:
-            return business_agents.executable() if executable else business_agents.list()
+            return await run_in_threadpool(business_agents.executable if executable else business_agents.list)
         except PluginError as exc:
             raise HTTPException(503, {"code": exc.code, "message": str(exc)}) from exc
 
@@ -1117,14 +1138,15 @@ def create_app(
             raise _agent_lifecycle_http_error(exc) from exc
 
     @app.get("/api/agents/{agent_id}")
-    def get_agent(agent_id: str, view: str = Query("manifest", pattern="^(manifest|management)$")) -> dict[str, Any]:
+    async def get_agent(agent_id: str, view: str = Query("manifest", pattern="^(manifest|management)$")) -> dict[str, Any]:
         try:
             if view == "management":
-                values = management_catalog(agent_lifecycle, agent_id=agent_id)
+                values = await run_in_threadpool(management_catalog, agent_lifecycle, agent_id=agent_id)
                 if not values:
                     raise KeyError(agent_id)
                 return values[0]
-            return business_agents.get(agent_id)
+            await plugin_manager.wait_for_startup_health("business-agent-catalog")
+            return await run_in_threadpool(business_agents.get, agent_id)
         except CatalogSourceChanged as exc:
             raise HTTPException(409, {"code": "agent_catalog_source_changed"}) from exc
         except AgentLifecycleError as exc:
@@ -1526,6 +1548,9 @@ def create_app(
             latest = next((i for i in result["iterations"] if i["iteration"] == result["current_iteration"]), None)
             if latest:
                 result.update(drafts.source_projection(latest["run_id"], session_id))
+                creation = store.creation_for_run(latest["run_id"])
+                if creation:
+                    result["draft_creation"] = creation
             else:
                 result.update(can_create_draft=False, draft_blocker="invalid_execution_plan",
                               draft_creation_mode=None, draft_warnings=[])
@@ -1708,8 +1733,16 @@ def create_app(
     @app.post("/api/free-query-sessions/{session_id}/agent-draft", status_code=201)
     async def create_free_query_session_agent_draft(
         session_id: str, payload: DraftCreate | None = None,
+        background: bool = False, retry: str | None = None,
     ) -> dict[str, Any]:
         try:
+            if background:
+                result = await drafts.start_creation(session_id, payload, attach_management_draft, retry)
+                if "source_draft_id" in result and "draft_id" not in result:
+                    return JSONResponse(result, status_code=202)
+                return result
+            if retry is not None:
+                raise DraftError("Retry requires a bound background request.", code="draft_creation_changed")
             draft = await drafts.create_from_session(
                 session_id, module=payload.module if payload else None,
                 expected_iteration=payload.expected_iteration if payload else None,
@@ -1754,6 +1787,16 @@ def create_app(
         if display is not None:
             payload["result"] = display["result"]
         lifecycle_state = store.get_harness_state(run_id)
+        if record.mode == "free_query":
+            from .runtime_input_control import choice_groups
+            from .numeric_aggregation import review_control
+            question = lifecycle_state.get('input_control') or {}
+            if (record.status == 'waiting_input' and question.get('status') == 'waiting'
+                    and question.get('tool') == 'request_query_clarification'):
+                payload['input_choices'] = choice_groups(question['question'])
+            review = review_control(record, lifecycle_state)
+            if review:
+                payload['saved_review_request'] = review['id']
         payload['page_lease'] = {'enabled': False}  # Legacy clients; no page lifetime control.
         payload['cancellation'] = lifecycle_state.get('cancellation')
         payload['cleanup_pending'] = lifecycle_state.get('cleanup_incomplete') is True
@@ -2180,8 +2223,11 @@ def create_app(
         )
 
     @app.post("/api/runs/{run_id}/input", status_code=202)
-    async def provide_input(run_id: str, payload: RunInput) -> dict[str, str]:
+    async def provide_input(run_id: str, payload: RunInput, request: Request) -> dict[str, Any]:
         try:
+            if payload.clarification_disposition == 'review_saved':
+                authentication_request(request)
+                return await coordinator.review_saved_quantity(run_id, payload.input_request_id, harness_broker)
             mode = await coordinator.provide_input(
                 run_id, payload.input, payload.sensitive_inputs, input_request_id=payload.input_request_id,
                 **({"clarification_disposition": payload.clarification_disposition} if payload.clarification_disposition else {})
@@ -2189,6 +2235,10 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(404, "Run not found") from exc
         except RunExecutionError as exc:
+            if (exc.code.startswith(('runtime_authentication_', 'workbuddy_', 'saved_review_'))
+                    or exc.code in ('input_choice_ambiguous','runtime_cleanup_incomplete','sdk_maintenance_active')):
+                raise HTTPException(409, {"code": exc.code, "phase": (exc.detail or {}).get("phase")
+                    if isinstance(exc.detail, dict) else None}) from exc
             raise HTTPException(409, str(exc)) from exc
         return {"run_id": run_id, "status": "accepted", "mode": mode}
 
@@ -2258,9 +2308,10 @@ def create_app(
             raise HTTPException(503, {"code": exc.code, "message": str(exc)}) from exc
 
     @app.get("/api/tools/skills")
-    def skill_tools() -> list[dict[str, Any]]:
+    async def skill_tools() -> list[dict[str, Any]]:
+        await plugin_manager.wait_for_startup_health("sapskillhub")
         try:
-            return skills.list_all_approved_skills()
+            return await run_in_threadpool(skills.list_all_approved_skills)
         except PluginError as exc:
             raise HTTPException(503, {"code": exc.code, "message": str(exc)}) from exc
 
@@ -2362,6 +2413,16 @@ def create_app(
         except (AgentLifecycleError, KeyError, DraftError) as exc:
             raise _agent_lifecycle_http_error(exc) from exc
 
+    @app.delete("/api/authoring/draft-creations/{draft_id}")
+    def dismiss_creation(draft_id: str, expected: str) -> dict[str, str]:
+        import re
+        if not re.fullmatch(r"draft_[0-9a-f]{12}", draft_id):
+            raise HTTPException(404, "Unknown creation")
+        if ((settings.draft_root / draft_id).exists() or
+                not store.dismiss_failed_creation(draft_id, expected)):
+            raise HTTPException(409, {"code": "draft_creation_changed"})
+        return {"status": "dismissed", "source_draft_id": draft_id}
+
     @app.get("/api/authoring/agents")
     def list_managed_agent_drafts(
         state: str = Query(default="all", pattern="^(all|unpublished)$"),
@@ -2380,6 +2441,10 @@ def create_app(
                 value = {"draft_id": draft["draft_id"], "revision": draft["revision"]}
             else:
                 value = agent_lifecycle.get_draft(draft_id)
+                if value.get("trial_review"):
+                    # This page reviews persisted material. Opening or polling it must
+                    # not resolve the unrelated default provider or probe a reviewer.
+                    return value
             try:
                 from .acceptance_runtime import resolve_acceptance_runtime, acceptance_runtime_digest
                 runtime = resolve_acceptance_runtime(sdk_registry)
@@ -2525,7 +2590,7 @@ def create_app(
     ) -> dict[str, Any]:
         try:
             return await agent_lifecycle.live_validate(
-                draft_id,
+                draft_id, purpose=payload.purpose, confirm_debug=payload.confirm_debug, fixture=payload.fixture,
                 input_value=payload.input,
                 auto_discover=payload.auto_discover,
                 expected_revision=payload.expected_revision,
@@ -2572,7 +2637,7 @@ def create_app(
         draft_id: str, payload: AgentAcceptanceCampaignRequest,
     ) -> dict[str, Any]:
         try:
-            return acceptance_campaigns.start(draft_id, payload)
+            return acceptance_campaigns.start(draft_id, payload, managed_publication=True)
         except (AgentLifecycleError, RunExecutionError, KeyError, ValueError) as exc:
             raise _agent_lifecycle_http_error(exc) from exc
 
@@ -2717,9 +2782,13 @@ def create_app(
             ) from exc
 
     @app.get("/api/authoring/workflows/{draft_id}")
-    def get_workflow_draft(draft_id: str) -> dict[str, Any]:
+    def get_workflow_draft(draft_id: str, publicationRequestId: str | None = None) -> dict[str, Any]:
         try:
-            return workflow_drafts.get(draft_id).model_dump(mode="json")
+            result = workflow_drafts.get(draft_id).model_dump(mode="json")
+            if publicationRequestId and workflow_drafts.settings.publication_root is not None:
+                from .workflow_publication import status
+                result["publicationOperation"] = status(workflow_drafts, draft_id, publicationRequestId)
+            return result
         except KeyError as exc:
             raise HTTPException(404, "Workflow draft not found") from exc
 
@@ -2914,9 +2983,9 @@ def create_app(
             ) from exc
 
     @app.post("/api/authoring/workflows/{draft_id}/reconcile", status_code=202)
-    async def reconcile_workflow_draft(draft_id: str) -> dict[str, Any]:
+    async def reconcile_workflow_draft(draft_id: str, confirmation: str | None = None) -> dict[str, Any]:
         try:
-            return (await workflow_drafts.reconcile(draft_id)).model_dump(mode="json")
+            return (await workflow_drafts.reconcile(draft_id, confirmation=confirmation)).model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(404, "Workflow draft not found") from exc
         except (WorkflowDraftError, PluginError) as exc:
@@ -2944,8 +3013,8 @@ def create_app(
     ) -> dict[str, Any]:
         try:
             draft = await workflow_drafts.validate_live(
-                draft_id,
-                payload.input,
+                draft_id, payload.input, ai_review=payload.ai_review,
+                expected_revision=payload.expected_revision, request_id=payload.request_id,
                 auto_discover=payload.auto_discover,
                 expectations=[
                     item.model_dump(mode="json") for item in payload.expectations
@@ -2975,6 +3044,8 @@ def create_app(
                 validation_run_id=payload.validation_run_id,
                 validation_report_digest=payload.validation_report_digest,
                 accepted_gap_codes=payload.accepted_gap_codes,
+                request_id=payload.request_id,
+                expected_revision=payload.expected_revision,
             ).model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(404, "Workflow draft not found") from exc
@@ -3353,11 +3424,14 @@ def create_app(
         x_sapba_action: str | None = Header(default=None),
         retry_of: str | None = Query(default=None, alias='retryOf', max_length=64),
         expected_target_version: str | None = Query(default=None, alias='expectedTargetVersion', max_length=64),
+        action: Literal['continue','verify_once','keep_current'] = 'continue',
+        request_id: str | None = Query(default=None, alias='requestId', max_length=128),
     ) -> dict[str, Any]:
         if x_sapba_action != "sdk-update":
             raise HTTPException(403, "SDK recovery confirmation header is required")
         try:
             item = await sdk_registry.recover_update(sdk_id, operation_id, expected_target_version=expected_target_version,
+                **({'action':action,'request_id':request_id} if action!='continue' or request_id is not None else {}),
                 **({'retry_of':retry_of} if retry_of is not None else {}))
         except SDKManagerError as exc:
             raise HTTPException(404 if exc.code == 'sdk_not_found' else 409,

@@ -164,7 +164,7 @@ def test_bootstrap_has_only_stdlib_imports_and_no_checkout_imports():
 def test_python_mcp_children_explicitly_disable_bytecode():
     root=Path(__file__).parents[1]/'src/sap_business_agents_platform'
     for name in ('codex_planner.py','harness.py'):
-        source=(root/name).read_text()
+        source=(root/name).read_text(encoding='utf-8')
         assert "['-B', '-m', 'sap_business_agents_platform.mcp_server'" in source or '["-B", "-m", "sap_business_agents_platform.mcp_server"' in source
 
 

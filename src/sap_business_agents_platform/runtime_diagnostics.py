@@ -24,7 +24,7 @@ def safe_upstream_diagnostic(error):
         if type(status) is int and 400 <= status <= 599:
             result['upstream_http_status'] = status
         categories = {'rate_limit_exceeded': 'rate_limited', 'rateLimitExceeded': 'rate_limited',
-            'contextWindowExceeded': 'context_limit', 'serverOverloaded': 'service_unavailable',
+            'contextWindowExceeded': 'context_limit', 'context_length_exceeded': 'context_limit', 'serverOverloaded': 'service_unavailable',
             'model_not_found': 'model_unavailable', 'unauthorized': 'authentication',
             'invalid_api_key': 'authentication', 'insufficient_quota': 'quota_exceeded',
             'httpConnectionFailed': 'transport', 'responseStreamDisconnected': 'transport'}
@@ -174,6 +174,10 @@ def schema_issues(raw, schema):
 
 
 _STAGE_CODES = frozenset({
+    "report_final_submission_missing", "report_delivery_binding_invalid", "report_delivery_call_mismatch",
+    "report_delivery_reconciliation_required",
+    "report_delivery_snapshot_invalid", "report_delivery_read_receipt_missing", "report_delivery_read_receipt_invalid",
+    "report_delivery_evidence_mismatch", "report_delivery_not_authorized", "report_delivery_tools_pending",
     "workbuddy_authentication_required", "workbuddy_authentication_refresh_failed",
     "runtime_deadline_exceeded", "workbuddy_deadline_exceeded", "runtime_cleanup_incomplete",
     "runtime_report_validation_failed", "runtime_report_json_invalid", "runtime_context_too_large",

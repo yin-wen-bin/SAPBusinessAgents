@@ -52,13 +52,13 @@ try {
     });
     await page.goto("http://127.0.0.1:4339/");
     await page.locator('[data-runtime-tab="workbuddy"]').waitFor({state:'attached'});
-    if(width<=820) await page.locator('[data-runtime-picker]').selectOption('workbuddy');
-    else await page.locator('[data-runtime-tab="workbuddy"]').click();
-    const wb = page.locator(".sdk-card").filter({has: page.getByRole("heading", {name: "WorkBuddy", exact: true})});
+    const toggle = page.locator('[data-runtime-tab="workbuddy"]');
+    if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
+    const wb = page.locator('[data-provider-panel="workbuddy"]');
     const picker = wb.getByRole("combobox", {name: locale === "zh" ? "WorkBuddy · 选择模型" : "WorkBuddy · Choose model", exact: true});
     await picker.waitFor();
     await wb.locator('.settings-maintenance > summary').click();
-    const details = wb.locator(".settings-maintenance > .sdk-technical-details").last();
+    const details = wb.locator(".settings-maintenance-diagnostics .sdk-technical-details").last();
     await details.locator("summary").focus(); await page.keyboard.press("Enter");
     assert.match(await details.textContent(), /deepseek-v4\.1-flash/);
     assert.match(await details.textContent(), /1\/15/);

@@ -90,7 +90,8 @@ def compile_workflow_proposal(
         stage_id = _unique_stage_id(str(raw.get("id") or f"stage_{index}"), used_ids)
         agent_id = str(raw.get("agent_id") or "")
         confidence = str(raw.get("confidence") or "low").lower()
-        selected = agent_id in eligible and confidence == "high"
+        # Confidence is explanatory. Explicit design confirmation binds the user's choice.
+        selected = agent_id in eligible
         runtime_requested_outputs = _deduplicate(
             [str(item) for item in raw.get("requested_outputs") or []]
         )
@@ -118,7 +119,7 @@ def compile_workflow_proposal(
             "required_inputs": _sanitize_port_specs(raw.get("required_inputs")),
             "required_outputs": _sanitize_port_specs(raw.get("required_outputs")),
             "guardrails": _localized_list(raw.get("guardrails")),
-            "acceptance": _localized(raw.get("acceptance"), fallback="Must pass repository review and three-stage live acceptance."),
+            "acceptance": _localized(raw.get("acceptance"), fallback="Requires an approved, executable Agent with matching inputs and outputs."),
             "status": "open",
             "agent_draft_id": None,
         }
@@ -295,6 +296,16 @@ def compile_workflow_proposal(
         effective_requested: list[str] = []
         for port in _deduplicate(requested):
             if port not in available:
+                if port not in runtime_requested:
+                    continue
+                gaps.append({
+                    "gap_id": f"output-{stage['id']}-{port}",
+                    "gap_type": "output_missing", "resolution_target": "design",
+                    "stage_id": stage["id"], "port": port, "agent_id": stage["agent_id"],
+                    "title": {"zh": f"缺少输出：{port}", "en": f"Missing output: {port}"},
+                    "description": {"zh": "请核对所选 Agent 或调整输出要求。", "en": "Check the selected Agent or revise the output request."},
+                    "status": "open",
+                })
                 continue
             if (
                 stage["id"] in guarded_stage_ids

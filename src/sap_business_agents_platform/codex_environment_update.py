@@ -8,17 +8,29 @@ from pathlib import Path
 import shutil
 import time
 import tomllib
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 from urllib.request import url2pathname
 import zipfile
 
 from packaging.requirements import Requirement
-from packaging.utils import canonicalize_name, parse_wheel_filename
-from packaging.version import Version
+from packaging.utils import canonicalize_name
+from packaging.version import InvalidVersion, Version
 
 from . import runtime_environment as environments
+from .codex_dependency_sources import locked_file_error, stage_wheels, verify_codex_base
 from .sdk_update import CodexPackageUpdate, OwnedPip, failure, sha
 from .startup_control import atomic
+
+
+def stable_target(value):
+    try:
+        version = Version(value)
+    except (TypeError, InvalidVersion):
+        version = None
+    if (version is None or version.is_prerelease or version.is_devrelease or version.local
+            or str(version) != value):
+        raise failure('sdk_stable_release_required', 'preparing')
+    return version
 
 
 class CodexEnvironmentUpdate:
@@ -38,9 +50,7 @@ class CodexEnvironmentUpdate:
         # Frozen platform declarations, never the possibly edited checkout.
         archive = Path(self.base['archive'])
         project = tomllib.loads((archive/'source/pyproject.toml').read_text(encoding='utf-8'))
-        support = project.get('tool', {}).get('sapba', {}).get('codex', {}).get('reviewed_versions', [])
-        if versions.get('openai-codex') not in support:
-            raise failure('sdk_target_evidence_required', 'awaiting_review')
+        stable_target(versions.get('openai-codex'))
         for text in project['project']['dependencies']:
             requirement = Requirement(text)
             if requirement.marker and not requirement.marker.evaluate():
@@ -56,7 +66,7 @@ class CodexEnvironmentUpdate:
         return remaining
 
     def prepare(self, target, progress):
-        environments.verify(self.base['environment'])
+        reviewed = verify_codex_base(self.base['environment'])
         self._constraints({**self.base['environment']['packages'], 'openai-codex':target})
         self.area.mkdir(parents=True, exist_ok=True)
         started = self.clock()
@@ -71,6 +81,7 @@ class CodexEnvironmentUpdate:
         # The platform is loaded from frozen source, never reinstalled from a
         # workstation editable package. Developer tools need not become runtime.
         versions.pop('sap-business-agents-platform', None)
+        exact_plan = {}
         try:
             planned = json.loads(report.read_bytes())['install']
             for item in planned:
@@ -80,43 +91,24 @@ class CodexEnvironmentUpdate:
                 value = bundle['files'].get(path.name)
                 if (url.scheme != 'file' or url.netloc not in {'','localhost'}
                         or path.parent != Path(bundle['directory']).resolve() or not value
-                        or value['name'] != package or value['version'] != item['metadata']['version']
+                        or package in exact_plan or value['name'] != package or value['version'] != item['metadata']['version']
                         or value['sha256'] != item['download_info']['archive_info']['hashes']['sha256']):
                     raise ValueError('resolution_binding')
                 versions[package] = value['version']
+                exact_plan[package] = (path, value['sha256'])
             if versions.get('openai-codex') != target or versions.get('openai-codex-cli-bin') != bundle['cli_version']:
                 raise ValueError('target')
         except (OSError, ValueError, KeyError, TypeError):
             raise failure('sdk_update_plan_invalid', 'local_resolution') from None
         self._constraints(versions)
         self._validate_closure(bundle, versions)
-        directory = self.area/'wheels'; directory.mkdir(exist_ok=False)
-        requirements = self.area/'resolved.txt'
-        requirements.write_text(''.join(f'{name}=={version}\n' for name,version in sorted(versions.items())),encoding='utf-8')
-        self.pipeline.run(['download','--disable-pip-version-check','--no-cache-dir','--index-url','https://pypi.org/simple',
-            '--only-binary=:all:','--no-deps','--progress-bar','raw','--timeout','15','--retries','0',
-            '--resume-retries','0','--dest',str(directory),'-r',str(requirements)],phase='downloading',
-            seconds=self._remaining(started,self.pipeline.download_seconds,'downloading'),
-            idle_seconds=self.pipeline.idle_seconds,progress=progress)
-        files = {}
-        with self.pipeline.client_factory() as client:
-            for path in directory.iterdir():
-                self._remaining(started,self.pipeline.download_seconds,'downloading')
-                name,version,_,_ = parse_wheel_filename(path.name)
-                if path.is_symlink() or name in files or versions.get(name) != str(version):
-                    raise failure('sdk_download_integrity_failed','verification')
-                response=client.get(f'https://pypi.org/pypi/{quote(name,safe="")}/{version}/json');response.raise_for_status()
-                remote=next((v for v in response.json()['urls'] if v['filename']==path.name),None)
-                if not remote or remote.get('yanked') or remote['size']!=path.stat().st_size or remote['digests']['sha256']!=sha(path):
-                    raise failure('sdk_download_integrity_failed','verification')
-                files[name]={'version':str(version),'filename':path.name,'sha256':sha(path),'size':path.stat().st_size}
-        if set(files) != set(versions):
-            raise failure('sdk_download_integrity_failed','verification')
+        files = stage_wheels(self.area, versions, reviewed, exact_plan, self.pipeline,
+                             lambda: self._remaining(started, self.pipeline.download_seconds, 'downloading'), progress)
         lock={'version':1,'packages':files,'base_environment_digest':self.base['environment']['digest'],
               'target_version':target,'cli_version':bundle['cli_version']}
         lock['digest']=environments.digest(lock)
+        verify_codex_base(self.base['environment'])
         atomic(self.area/'dependency-lock.json',lock)
-        environments.verify(self.base['environment'])
         return lock
 
     def _validate_closure(self, bundle, versions):
@@ -147,23 +139,31 @@ class CodexEnvironmentUpdate:
                 continue  # Old provenance cannot authorize a changed dependency.
             if record['sha256']!=source['sha256']:
                 raise failure('sdk_download_integrity_failed','version_confirmation')
-            proofs.append(environments.prove_official_artifact(binding,wheels/record['filename']))
+            proof = environments.prove_official_artifact(binding,wheels/record['filename'])
+            # The copied bytes prove the installation; keep the already bound original
+            # as its durable reference. The candidate's final deep verify checks it again.
+            proofs.append({**proof, 'path': source['path']})
         return proofs
 
     def install(self, lock, progress):
-        environments.verify(self.base['environment'])
+        verify_codex_base(self.base['environment'])
         if (lock != json.loads((self.area/'dependency-lock.json').read_bytes())
+                or lock.get('base_environment_digest') != self.base['environment']['digest']
                 or environments.digest({k:v for k,v in lock.items() if k!='digest'})!=lock['digest']):
             raise failure('sdk_update_plan_invalid','installation')
         wheels=self.area/'wheels'
         expected={v['filename'] for v in lock['packages'].values()}
-        if {p.name for p in wheels.iterdir()}!=expected:
+        if not wheels.is_dir() or wheels.resolve()!=wheels or {p.name for p in wheels.iterdir()}-expected:
             raise failure('sdk_download_integrity_failed','installation')
         expanded=0
-        for record in lock['packages'].values():
+        for name,record in lock['packages'].items():
             path=wheels/record['filename']
-            if path.is_symlink() or sha(path)!=record['sha256']:
-                raise failure('sdk_download_integrity_failed','installation')
+            if path.resolve()!=path or path.parent!=wheels or path.is_symlink():
+                raise locked_file_error(name,record,'integrity_mismatch')
+            if not path.is_file():
+                raise locked_file_error(name,record,'not_found')
+            if path.stat().st_size!=record['size'] or sha(path)!=record['sha256']:
+                raise locked_file_error(name,record,'integrity_mismatch')
             with zipfile.ZipFile(path) as archive:expanded+=sum(i.file_size for i in archive.infolist())
         if shutil.disk_usage(self.root).free < expanded*2 + sum(v['size'] for v in lock['packages'].values()):
             raise failure('sdk_update_disk_space_insufficient','preparing')
@@ -184,12 +184,9 @@ class CodexEnvironmentUpdate:
             phase='installation',seconds=self._remaining(started,budget,'installation'),progress=progress)
         runner.run(['check'],phase='version_confirmation',seconds=self._remaining(started,budget,'installation'),progress=progress)
         # Discover origins without importing/starting SDK clients or the CLI.
-        inspect = ('import importlib.util,sysconfig;from pathlib import Path;'
-                   'site=Path(sysconfig.get_path("purelib")).resolve();'
-                   'specs=[importlib.util.find_spec(n) for n in ("openai_codex","codex_cli_bin")];'
-                   'assert all(s and s.origin and Path(s.origin).resolve().is_relative_to(site) for s in specs)')
+        checker = Path(self.base['archive'])/'source/scripts/verify-codex-update.py'
         runner.run([],phase='version_confirmation',seconds=self._remaining(started,budget,'installation'),progress=progress,
-            command=[str(python),'-I','-B','-c',inspect])
+            command=[str(python),'-I','-B',str(checker),'--origins'])
         binding=self.capture(self.environment)
         proofs=self._carry_artifact_proofs(binding,lock,wheels)
         if proofs:binding['artifact_proofs']=proofs
@@ -201,7 +198,7 @@ class CodexEnvironmentUpdate:
         if set(binding['packages'])-set(lock['packages'])-{'pip','setuptools'}:
             raise failure('sdk_update_not_applied','version_confirmation')
         environments.verify(binding,deep=True)
-        environments.verify(self.base['environment'])
+        verify_codex_base(self.base['environment'])
         self._remaining(started,budget,'installation')
         receipt={'environment':binding,'lock_digest':lock['digest'],'target_version':lock['target_version'],
                  'cli_version':lock['cli_version'],'cleanup_complete':True,'activated':False}

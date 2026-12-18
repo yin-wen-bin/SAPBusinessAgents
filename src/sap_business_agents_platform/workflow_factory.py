@@ -31,6 +31,7 @@ from .workflows import (
     WORKFLOW_REVIEW_POLICY_VERSION,
     WorkflowError,
     agent_digest,
+    bound_agent,
     normalize_workflow,
     validate_workflow,
     workflow_review_contract,
@@ -63,8 +64,10 @@ def _draft_status_for_gaps(composition: dict[str, Any]) -> str:
     gaps = [item for item in composition.get("gaps") or [] if isinstance(item, dict)]
     if any(str(item.get("gap_type") or "agent_missing") == "agent_missing" for item in gaps):
         return "needs_agents"
-    if gaps:
+    if any(item.get("gap_type") != "output_missing" for item in gaps):
         return "needs_integrations"
+    if gaps:
+        return "needs_review"
     return "draft"
 
 
@@ -239,7 +242,7 @@ class WorkflowDraftService:
             "accepted_design": deepcopy_json(state.get("accepted_design")),
             "accepted_validation": deepcopy_json(state.get("accepted_validation")),
             "runtime_snapshot": deepcopy_json(state.get("runtime_snapshot") or {}),
-            "turn_limit": int(self.settings.max_workflow_conversation_turns),
+            "turn_limit": None,
             "turns": turns,
         }
 
@@ -329,17 +332,7 @@ class WorkflowDraftService:
                 draft, kind="initial", status="completed", requires_design_acceptance=True
             )
         turns = self.store.list_workflow_conversation_turns(draft.draft_id)
-        runtime_turns = sum(
-            1 for item in turns
-            if item["kind"] in {"initial", "clarification", "feedback", "validation_feedback"}
-        )
-        if kind in {"clarification", "feedback", "validation_feedback"} and runtime_turns >= int(
-            self.settings.max_workflow_conversation_turns
-        ):
-            raise WorkflowDraftError(
-                "The workflow conversation turn limit has been reached.",
-                code="workflow_conversation_turn_limit",
-            )
+        # History is context, not a lifetime quota for this draft.
         turn = int(state.get("current_turn") or 0) + 1
         state["current_turn"] = turn
         state["status"] = "composing" if status == "planning" else "reviewing"
@@ -616,6 +609,7 @@ class WorkflowDraftService:
     async def _process_feedback(self, draft_id: str, turn: int) -> None:
         draft = self.store.get_workflow_draft(draft_id)
         state = self._conversation_state(draft)
+        starting_revision = draft.revision
         pending = deepcopy_json(state.get("pending_feedback") or {})
         try:
             integration_catalog = await self._workflow_integration_catalog()
@@ -658,6 +652,8 @@ class WorkflowDraftService:
                 )
             decision = _validated_workflow_feedback(raw)
             draft = self.store.get_workflow_draft(draft_id)
+            if draft.revision != starting_revision:
+                raise WorkflowDraftError("Draft edited while feedback was running.", code="workflow_revision_conflict")
             draft.thread_id = str(raw.get("thread_id") or draft.thread_id or "") or None
             action = str(decision["action"])
             if action == "clarify":
@@ -693,28 +689,13 @@ class WorkflowDraftService:
                 self.store.save_workflow_draft(draft)
                 return
             if action == "rerun_validation":
-                report = validation_report or self.validation_report(draft_id)
-                validation_input = dict(report.get("normalized_input") or {})
-                validation_input.update(dict(decision.get("validation_input_patch") or {}))
-                expectations = list(
-                    decision.get("candidate_expectations")
-                    or draft.validation.get("expectations")
-                    or []
-                )
                 state = self._conversation_state(draft)
                 state["pending_feedback"] = None
-                state["status"] = "validating"
+                # A suggestion is not consent to run or change validation criteria.
+                state["status"] = "validation_review"
                 draft.composition["conversation"] = state
-                draft.status = "validated" if report.get("verdict") == "pass" else "inconclusive"
                 self._complete_turn(draft, turn, action=action, decision=decision)
                 self.store.save_workflow_draft(draft)
-                await self.validate_live(
-                    draft_id,
-                    validation_input,
-                    auto_discover=False,
-                    expectations=expectations,
-                    conversation_kind="validation",
-                )
                 return
             if action != "revise_workflow":
                 raise WorkflowDraftError(
@@ -786,7 +767,7 @@ class WorkflowDraftService:
                 "The workflow changed before design confirmation.",
                 code="workflow_design_confirmation_conflict",
             )
-        if draft.status in {
+        if draft.composition.get("gaps") or draft.status in {
             "planning",
             "waiting_input",
             "needs_agents",
@@ -797,6 +778,9 @@ class WorkflowDraftService:
                 "The current workflow design cannot be confirmed.",
                 code="workflow_design_not_ready",
             )
+        accepted = state.get("accepted_design") or {}
+        if accepted.get("revision") == revision and accepted.get("workflow_hash") == workflow_hash:
+            return draft
         state["accepted_design"] = {
             "turn": base_turn,
             "revision": revision,
@@ -928,17 +912,13 @@ class WorkflowDraftService:
             raise KeyError(run_id)
         return json.loads(path.read_text(encoding="utf-8"))
 
-    async def reconcile(self, draft_id: str) -> WorkflowDraftRecord:
+    async def reconcile(self, draft_id: str, *, confirmation: str | None = None) -> WorkflowDraftRecord:
         draft = self.store.get_workflow_draft(draft_id)
         self._assert_assistant_idle(draft)
         integration_catalog = await self._workflow_integration_catalog()
-        previous_revision = draft.revision
-        migrated = self._ensure_current_compiler(
-            draft, integration_catalog=integration_catalog
-        )
-        if migrated.revision != previous_revision:
-            return migrated
-        draft = migrated
+        if self.store.get_workflow_draft(draft_id) != draft:
+            raise WorkflowDraftError("Reload the changed draft.", code="workflow_revision_conflict")
+        # Reconciliation is explicit. Never regenerate from an old proposal on read/validation.
         if draft.status == "needs_review" and isinstance(
             draft.composition.get("error"), dict
         ):
@@ -957,7 +937,7 @@ class WorkflowDraftService:
             if isinstance(proposal, dict) and isinstance(proposal.get("stages"), list):
                 return self._apply_compiled_proposal(
                     draft,
-                    proposal=proposal,
+                    proposal=proposal, confirm_replacement=confirmation or "",
                     catalog=compact_agent_catalog(self.agents),
                     provider_id=str(
                         draft.composition.get("runtime_provider_id") or "codex"
@@ -993,7 +973,7 @@ class WorkflowDraftService:
         if isinstance(proposal, dict) and isinstance(proposal.get("stages"), list):
             return self._apply_compiled_proposal(
                 draft,
-                proposal=proposal,
+                proposal=proposal, confirm_replacement=confirmation or "",
                 catalog=current_catalog,
                 provider_id=str(
                     draft.composition.get("runtime_provider_id") or "codex"
@@ -1071,6 +1051,35 @@ class WorkflowDraftService:
         self.store.save_workflow_draft(draft)
         return draft
 
+    def _replace_design(self, draft, workflow):
+        def without_positions(value):
+            return {**value, "nodes": [{k:v for k,v in n.items() if k != "position"} for n in value["nodes"]]}
+        if draft.validation.get("phase") in {"queued","running"} or draft.validation.get("dispatch_pending") or self._conversation_state(draft).get("active_validation_turn"):
+            raise WorkflowDraftError("A validation is already active.", code="workflow_validation_active")
+        old = draft.workflow
+        draft.workflow = workflow
+        draft.revision += 1
+        if without_positions(old) == without_positions(workflow):
+            old_hash, new_hash = workflow_digest(old), workflow_digest(workflow)
+            accepted = self._conversation_state(draft).get("accepted_design") or {}
+            if accepted.get("workflow_hash") == old_hash and accepted.get("revision") == draft.revision - 1:
+                accepted.update(revision=draft.revision, workflow_hash=new_hash)
+            if draft.validation.get("workflow_hash") == old_hash:
+                draft.validation.setdefault("original_workflow_hash", old_hash)
+                draft.validation["workflow_hash"] = new_hash
+            return
+        if draft.composition.get("gaps"):
+            ports = {(src.get("nodeId"), src.get("port")) for item in workflow.get("outputs") or []
+                     if isinstance(item,dict) and isinstance((src := item.get("source")),dict)
+                     and src.get("scope") == "node_output"}
+            draft.composition["gaps"] = [gap for gap in draft.composition["gaps"]
+                if gap.get("gap_type") != "output_missing" or (gap.get("stage_id"), gap.get("port")) not in ports]
+        draft.status = _draft_status_for_gaps(draft.composition)
+        draft.validation_run_id = None
+        draft.validation = {"valid": False, "phase": "not_started", "verdict": "pending",
+                            "issues": ["Draft changed after validation."]}
+        self._invalidate_acceptance(draft, design=True)
+
     def update(
         self, draft_id: str, expected_revision: int, workflow: dict[str, Any]
     ) -> WorkflowDraftRecord:
@@ -1089,17 +1098,7 @@ class WorkflowDraftService:
         diff = _json_diff(current.workflow, normalized)
         if not diff:
             return current
-        current.workflow = normalized
-        current.revision += 1
-        current.status = _draft_status_for_gaps(current.composition)
-        current.validation_run_id = None
-        current.validation = {
-            "valid": False,
-            "issues": ["Draft changed after validation."],
-            "phase": "not_started",
-            "verdict": "pending",
-        }
-        self._invalidate_acceptance(current, design=True)
+        self._replace_design(current, normalized)
         turn = self._next_turn(
             current,
             kind="manual_edit",
@@ -1109,8 +1108,10 @@ class WorkflowDraftService:
             base_revision=expected_revision,
         )
         current.updated_at = utc_now()
-        self._write_draft(current)
         self.store.save_workflow_draft(current, diff=diff)
+        # A legacy editor may race an explicit assistant save. A rejected
+        # database write must never leave its stale candidate in the file mirror.
+        self.assistant.sync_projection(draft_id)
         self._complete_turn(
             current,
             turn,
@@ -1165,14 +1166,29 @@ class WorkflowDraftService:
         auto_discover: bool,
         expectations: list[dict[str, Any]] | None = None,
         conversation_kind: str = "validation",
+        ai_review: bool = False,
+        expected_revision: int | None = None,
+        request_id: str | None = None,
     ) -> WorkflowDraftRecord:
         current = self.store.get_workflow_draft(draft_id)
         self._assert_assistant_idle(current)
-        current = self._ensure_current_compiler(current)
+        if expected_revision is not None and current.revision != expected_revision:
+            raise WorkflowDraftError("Reload the current revision.", code="workflow_revision_conflict")
+        fingerprint = workflow_digest({"revision":current.revision, "input":supplied_input,
+            "discover":auto_discover, "review":ai_review, "expectations":expectations or []})
+        requests = current.composition.get("validation_requests", {})
+        if request_id and request_id in requests:
+            if requests[request_id] != fingerprint:
+                raise WorkflowDraftError("Validation request changed.", code="workflow_request_conflict")
+            if current.validation.get("request_id") != request_id:
+                raise WorkflowDraftError("A newer validation superseded this request.", code="workflow_request_superseded")
+            return current
+        if current.validation.get("phase") in {"queued", "running"} or current.validation.get("dispatch_pending") or self._conversation_state(current).get("active_validation_turn"):
+            raise WorkflowDraftError("A validation is already active.", code="workflow_validation_active")
         gaps = list(current.composition.get("gaps") or [])
         if gaps:
             raise WorkflowDraftError(
-                "Workflow validation is blocked until all missing Agents are available.",
+                "Resolve outstanding Agent, output or integration gaps before validation.",
                 code="workflow_gaps_unresolved",
                 detail={"gaps": [str(item.get("gap_id") or "") for item in gaps]},
             )
@@ -1207,6 +1223,13 @@ class WorkflowDraftService:
                 code="workflow_validation_failed",
                 detail=draft.validation,
             )
+        if draft.revision != current.revision or draft.workflow != current.workflow:
+            raise WorkflowDraftError("Reload the changed draft.", code="workflow_revision_conflict")
+        draft.validation_run_id = None
+        draft.validation.update(dispatch_pending=True, request_id=request_id)
+        if request_id:
+            draft.composition.setdefault("validation_requests", {})[request_id] = fingerprint
+        self.store.save_workflow_draft(draft)
         turn: int | None = None
         state = self._conversation_state(draft)
         if state:
@@ -1230,86 +1253,90 @@ class WorkflowDraftService:
             str(item) for item in draft.workflow.get("inputSchema", {}).get("required") or []
             if str(item) not in integration_owned_inputs
         ]
-        review_contract = workflow_review_contract(draft.workflow, self.agents)
-        validation_input_shape = validation_input_metadata(
-            draft.workflow.get("inputSchema", {}), supplied_input, required_inputs,
-            auto_discover=auto_discover,
-        )
-        review_workflow = getattr(self.author, "review_workflow", None)
-        if not callable(review_workflow):
-            self._fail_runtime_review(
-                draft,
-                code="workflow_runtime_review_unavailable",
-                message="The selected Agent Runtime does not support workflow review.",
-                error_type="UnsupportedCapability",
+        if ai_review:
+            review_contract = workflow_review_contract(draft.workflow, self.agents)
+            validation_input_shape = validation_input_metadata(
+                draft.workflow.get("inputSchema", {}), supplied_input, required_inputs,
+                auto_discover=auto_discover,
             )
-        try:
-            provider_id, model_id, reasoning_effort = self._runtime_binding(draft)
-            pin = getattr(self.author, "pin", None)
-            context = pin(provider_id, model_id, reasoning_effort) if callable(pin) else nullcontext()
-            if provider_id == "workbuddy":
-                context = self.author.pin_snapshot(self._conversation_state(draft)["runtime_snapshot"])
-            with context:
-                raw_review = await asyncio.wait_for(
-                    review_workflow(
-                        workflow=draft.workflow,
-                        agent_contracts=self._agent_contracts(draft.workflow),
-                        validation_input=validation_input_shape,
-                        review_contract=review_contract,
-                        thread_id=draft.thread_id,
-                    ),
-                    timeout=min(180.0, max(1.0, float(self.settings.max_run_seconds))),
-                )
-            review = _reconcile_runtime_review(
-                _validated_runtime_review(raw_review),
-                review_contract=review_contract,
-                workflow=draft.workflow,
-            )
-        except Exception as exc:
-            self._fail_runtime_review(
-                draft,
-                code="workflow_runtime_review_unavailable",
-                message="Agent Runtime review was unavailable or returned an invalid contract.",
-                error_type=type(exc).__name__,
-            )
-        draft.thread_id = str(raw_review.get("thread_id") or draft.thread_id or "") or None
-        draft.validation["runtime_review"] = review
-        draft.validation["preflight_review"] = review
-        draft.validation["review_contract"] = review_contract
-        draft.validation["review_policy_version"] = WORKFLOW_REVIEW_POLICY_VERSION
-        if review["verdict"] == "block":
-            draft.status = "needs_review"
-            draft.validation_run_id = None
-            draft.validation.update(
-                {
-                    "valid": True,
-                    "live_status": "blocked",
-                    "phase": "completed",
-                    "verdict": "blocked",
-                    "issues": review["issues"],
-                    "workflow_hash": workflow_digest(draft.workflow),
-                }
-            )
-            draft.updated_at = utc_now()
-            if turn is not None:
-                self._complete_turn(
+            review_workflow = getattr(self.author, "review_workflow", None)
+            if not callable(review_workflow):
+                self._fail_runtime_review(
                     draft,
-                    turn,
-                    status="blocked",
-                    action="validate",
-                    decision={"preflight_review": review},
+                    code="workflow_runtime_review_unavailable",
+                    message="The selected Agent Runtime does not support workflow review.",
+                    error_type="UnsupportedCapability",
                 )
-                state = self._conversation_state(draft)
-                state["status"] = "reviewing"
-                state.pop("active_validation_turn", None)
-                draft.composition["conversation"] = state
-            self._write_draft(draft)
-            self.store.save_workflow_draft(draft)
-            raise WorkflowDraftError(
-                "Agent Runtime blocked live validation. Resolve the reported workflow issues first.",
-                code="workflow_runtime_review_blocked",
-                detail={"review": review},
-            )
+            try:
+                provider_id, model_id, reasoning_effort = self._runtime_binding(draft)
+                pin = getattr(self.author, "pin", None)
+                context = pin(provider_id, model_id, reasoning_effort) if callable(pin) else nullcontext()
+                if provider_id == "workbuddy":
+                    context = self.author.pin_snapshot(self._conversation_state(draft)["runtime_snapshot"])
+                with context:
+                    raw_review = await asyncio.wait_for(
+                        review_workflow(
+                            workflow=draft.workflow,
+                            agent_contracts=self._agent_contracts(draft.workflow),
+                            validation_input=validation_input_shape,
+                            review_contract=review_contract,
+                            thread_id=draft.thread_id,
+                        ),
+                        timeout=min(180.0, max(1.0, float(self.settings.max_run_seconds))),
+                    )
+                review = _reconcile_runtime_review(
+                    _validated_runtime_review(raw_review),
+                    review_contract=review_contract,
+                    workflow=draft.workflow,
+                )
+            except Exception as exc:
+                self._fail_runtime_review(
+                    draft,
+                    code="workflow_runtime_review_unavailable",
+                    message="Agent Runtime review was unavailable or returned an invalid contract.",
+                    error_type=type(exc).__name__,
+                )
+            draft.thread_id = str(raw_review.get("thread_id") or draft.thread_id or "") or None
+            draft.validation["runtime_review"] = review
+            draft.validation["preflight_review"] = review
+            draft.validation["review_contract"] = review_contract
+            draft.validation["review_policy_version"] = WORKFLOW_REVIEW_POLICY_VERSION
+            if review["verdict"] == "block":
+                draft.validation.pop("dispatch_pending", None)
+                draft.status = "needs_review"
+                draft.validation_run_id = None
+                draft.validation.update(
+                    {
+                        "valid": True,
+                        "live_status": "blocked",
+                        "phase": "completed",
+                        "verdict": "blocked",
+                        "issues": review["issues"],
+                        "workflow_hash": workflow_digest(draft.workflow),
+                    }
+                )
+                draft.updated_at = utc_now()
+                if turn is not None:
+                    self._complete_turn(
+                        draft,
+                        turn,
+                        status="blocked",
+                        action="validate",
+                        decision={"preflight_review": review},
+                    )
+                    state = self._conversation_state(draft)
+                    state["status"] = "reviewing"
+                    state.pop("active_validation_turn", None)
+                    draft.composition["conversation"] = state
+                self._write_draft(draft)
+                self.store.save_workflow_draft(draft)
+                raise WorkflowDraftError(
+                    "Agent Runtime blocked live validation. Resolve the reported workflow issues first.",
+                    code="workflow_runtime_review_blocked",
+                    detail={"review": review},
+                )
+        else:
+            draft.validation["preflight_review"] = {"verdict": "not_requested", "issues": []}
         validation_input = dict(supplied_input)
         discovery_used = auto_discover and any(
             _validation_input_is_missing(validation_input.get(name)) for name in required_inputs
@@ -1317,6 +1344,15 @@ class WorkflowDraftService:
         try:
             if auto_discover:
                 validation_input = await self._discover_missing_inputs(draft, validation_input)
+            latest = self.store.get_workflow_draft(draft_id)
+            if latest.revision != draft.revision or latest.workflow != draft.workflow:
+                raise WorkflowDraftError("Draft changed before dispatch.", code="workflow_revision_conflict")
+            # Persist the exact criteria before a run can become visible, including
+            # to a reconnecting browser. A recovered run never loses its checks.
+            draft.validation.update(expectations=validated_expectations,
+                                    sample_source="auto_discovered" if discovery_used else "user",
+                                    validated_revision=draft.revision)
+            self.store.save_workflow_draft(draft)
             run_id = await self.coordinator.submit_workflow_snapshot(
                 draft.workflow,
                 validation_input,
@@ -1324,8 +1360,14 @@ class WorkflowDraftService:
                 revision=draft.revision,
             )
         except Exception as exc:
+            latest = self.store.get_workflow_draft(draft_id)
+            if latest.revision != draft.revision or latest.validation_run_id:
+                # A scheduler exception after durable handoff is not proof of no run.
+                raise WorkflowDraftError("Check the original request before retrying.",
+                                         code="workflow_validation_result_unknown") from exc
             draft.status = "needs_review"
             draft.validation_run_id = None
+            draft.validation.pop("dispatch_pending", None)
             draft.validation.update(
                 {
                     "valid": True,
@@ -1371,6 +1413,9 @@ class WorkflowDraftService:
                     str(exc), code=exc.code, detail=exc.detail,
                 ) from exc
             raise
+        latest = self.store.get_workflow_draft(draft_id)
+        if latest.validation_run_id == run_id and latest.validation.get("phase") == "completed":
+            return latest
         self.store.append_event(
             run_id,
             "candidate_discovery_completed",
@@ -1378,6 +1423,7 @@ class WorkflowDraftService:
         )
         draft.status = "needs_review"
         draft.validation_run_id = run_id
+        draft.validation.pop("dispatch_pending", None)
         draft.validation.update(
             {
                 "valid": True,
@@ -1440,6 +1486,7 @@ class WorkflowDraftService:
         }
         draft.status = "needs_review"
         draft.validation_run_id = None
+        draft.validation.pop("dispatch_pending", None)
         draft.validation.update(
             {
                 "valid": True,
@@ -1506,6 +1553,7 @@ class WorkflowDraftService:
                 user_message=str(draft.composition.get("requirement") or ""),
                 requires_design_acceptance=True,
             )
+        starting_revision = draft.revision
         requirement = str(draft.composition.get("requirement") or "").strip()
         locale = str(draft.composition.get("locale") or "zh")
         try:
@@ -1535,6 +1583,8 @@ class WorkflowDraftService:
                     integration_catalog=integration_catalog,
                 )
             draft = self.store.get_workflow_draft(draft_id)
+            if draft.revision != starting_revision:
+                raise WorkflowDraftError("Draft edited during composition.", code="workflow_revision_conflict")
             draft.thread_id = str(result.get("thread_id") or draft.thread_id or "") or None
             if result.get("needs_clarification"):
                 question = str(result.get("clarification_question") or "").strip()
@@ -1632,10 +1682,11 @@ class WorkflowDraftService:
         catalog: dict[str, Any],
         provider_id: str,
         integration_catalog: dict[str, Any] | None = None,
+        confirm_replacement: str | None = None,
     ) -> WorkflowDraftRecord:
         preserved = {
             key: deepcopy_json(draft.composition.get(key))
-            for key in ("conversation", "version_origin", "runtime_snapshot")
+            for key in ("conversation", "version_origin", "runtime_snapshot", "assistant_v2", "creation_request", "work_assistant_saves", "validation_requests")
             if draft.composition.get(key) is not None
         }
         workflow, composition = compile_workflow_proposal(
@@ -1667,6 +1718,13 @@ class WorkflowDraftService:
         composition["proposal_snapshot"] = deepcopy_json(proposal)
         composition.update(preserved)
         diff = _json_diff(draft.workflow, workflow)
+        if confirm_replacement is not None and diff and draft.workflow.get("nodes"):
+            binding = workflow_digest({"draft": draft.draft_id, "revision": draft.revision,
+                                       "previous": draft.workflow, "proposed": workflow})
+            if confirm_replacement != binding:
+                raise WorkflowDraftError("Review the proposed design changes before replacing the current graph.",
+                    code="workflow_reconcile_confirmation_required",
+                    detail={"confirmation": binding, "paths": [x["path"] for x in diff]})
         draft.workflow = workflow
         if diff:
             draft.revision += 1
@@ -1689,8 +1747,8 @@ class WorkflowDraftService:
         }
         self._invalidate_acceptance(draft, design=True)
         draft.updated_at = utc_now()
-        self._write_draft(draft)
         self.store.save_workflow_draft(draft, diff=diff if diff else None)
+        self._write_draft(draft)
         return draft
 
     async def _workflow_integration_catalog(self) -> dict[str, Any]:
@@ -1713,115 +1771,6 @@ class WorkflowDraftService:
             }
         return value if isinstance(value, dict) else {"digest": "", "items": [], "bindings": []}
 
-    def _ensure_current_compiler(
-        self,
-        draft: WorkflowDraftRecord,
-        *,
-        integration_catalog: dict[str, Any] | None = None,
-    ) -> WorkflowDraftRecord:
-        if draft.status == "published":
-            return draft
-        stages = draft.composition.get("stages")
-        requirement = str(draft.composition.get("requirement") or "").strip()
-        if not isinstance(stages, list) or not stages or not requirement:
-            return draft
-        catalog = compact_agent_catalog(self.agents)
-        if (
-            int(draft.composition.get("compiler_version") or 0) >= WORKFLOW_COMPILER_VERSION
-            and draft.composition.get("catalog_digest") == catalog["digest"]
-        ):
-            return draft
-        proposal = {
-            "intent": deepcopy_json(draft.composition.get("intent") or {}),
-            "title": deepcopy_json(draft.workflow.get("title") or {}),
-            "description": deepcopy_json(draft.workflow.get("description") or {}),
-            "validation_defaults": deepcopy_json(
-                draft.composition.get("validation_defaults") or {}
-            ),
-            "stages": deepcopy_json(stages),
-            "integration_inputs": deepcopy_json(
-                (draft.composition.get("proposal_snapshot") or {}).get(
-                    "integration_inputs"
-                )
-                or []
-            ),
-            "output_actions": deepcopy_json(
-                (draft.composition.get("proposal_snapshot") or {}).get(
-                    "output_actions"
-                )
-                or []
-            ),
-            "integration_gaps": deepcopy_json(
-                (draft.composition.get("proposal_snapshot") or {}).get(
-                    "integration_gaps"
-                )
-                or []
-            ),
-        }
-        try:
-            preserved = {
-                key: deepcopy_json(draft.composition.get(key))
-                for key in ("conversation", "version_origin", "runtime_snapshot")
-                if draft.composition.get(key) is not None
-            }
-            workflow, composition = compile_workflow_proposal(
-                workflow_id=str(draft.workflow["id"]),
-                requirement=requirement,
-                locale=str(draft.composition.get("locale") or "zh"),
-                proposal=proposal,
-                catalog=catalog,
-                agents=self.agents,
-                integration_catalog=(
-                    integration_catalog
-                    if integration_catalog is not None
-                    else _workflow_binding_catalog(draft.workflow)
-                ),
-            )
-        except WorkflowCompositionError as exc:
-            raise WorkflowDraftError(
-                str(exc),
-                code=getattr(exc, "code", "workflow_recompile_failed"),
-                detail=getattr(exc, "detail", None),
-            ) from exc
-        previous_gaps = {
-            str(item.get("gap_id") or ""): item
-            for item in draft.composition.get("gaps") or []
-            if isinstance(item, dict)
-        }
-        for gap in composition.get("gaps") or []:
-            prior = previous_gaps.get(str(gap.get("gap_id") or "")) or {}
-            if prior.get("agent_draft_id"):
-                gap["agent_draft_id"] = prior["agent_draft_id"]
-                gap["status"] = prior.get("status") or "agent_draft_created"
-        composition["clarification_history"] = deepcopy_json(
-            draft.composition.get("clarification_history") or []
-        )
-        composition["runtime_provider_id"] = str(
-            draft.composition.get("runtime_provider_id") or "codex"
-        )
-        composition["reconciling"] = False
-        composition["proposal_snapshot"] = deepcopy_json(proposal)
-        composition.update(preserved)
-        diff = _json_diff(draft.workflow, workflow)
-        draft.workflow = workflow
-        draft.composition = composition
-        if diff:
-            draft.revision += 1
-        draft.status = _draft_status_for_gaps(composition)
-        draft.validation_run_id = None
-        draft.validation = {
-            "valid": False,
-            "issues": [
-                f"Workflow was recompiled with compiler version {WORKFLOW_COMPILER_VERSION} and must be validated."
-            ],
-            "phase": "not_started",
-            "verdict": "pending",
-        }
-        self._invalidate_acceptance(draft, design=True)
-        draft.updated_at = utc_now()
-        self._write_draft(draft)
-        self.store.save_workflow_draft(draft, diff=diff if diff else None)
-        return draft
 
     def validation_report(self, draft_id: str) -> dict[str, Any]:
         draft = self.store.get_workflow_draft(draft_id)
@@ -1835,7 +1784,8 @@ class WorkflowDraftService:
         if (
             isinstance(existing, dict)
             and existing.get("run_id") == run_id
-            and existing.get("workflow_hash") == workflow_digest(draft.workflow)
+            and draft.validation.get("workflow_hash") == workflow_digest(draft.workflow)
+            and existing.get("workflow_hash") == draft.validation.get("original_workflow_hash", draft.validation["workflow_hash"])
         ):
             return existing
         record = self.store.get_run(run_id)
@@ -1883,10 +1833,23 @@ class WorkflowDraftService:
         validation_run_id: str | None,
         validation_report_digest: str | None,
         accepted_gap_codes: list[str],
+        expected_revision: int | None = None,
+        request_id: str | None = None,
     ) -> WorkflowDraftRecord:
-        draft = self.store.get_workflow_draft(draft_id)
+        inputs = dict(acknowledge_inconclusive=acknowledge_inconclusive, validation_run_id=validation_run_id,
+                      validation_report_digest=validation_report_digest, accepted_gap_codes=accepted_gap_codes)
+        if self.settings.publication_root is not None:
+            from .workflow_publication import publish
+            return publish(self, draft_id, inputs, request_id, expected_revision)
+        if expected_revision is not None and self.store.get_workflow_draft(draft_id).revision != expected_revision:
+            raise WorkflowDraftError("The draft revision changed.", code="workflow_revision_conflict")
+        return self._publish_at(draft_id, **inputs)
+
+    def _publication_validation(self, draft, acknowledge_inconclusive, validation_run_id,
+                                validation_report_digest, accepted_gap_codes):
+        draft_id = draft.draft_id
         self._assert_assistant_idle(draft)
-        if draft.status not in {"validated", "inconclusive"}:
+        if draft.composition.get("gaps") or draft.status not in {"validated", "inconclusive"}:
             raise WorkflowDraftError("Only a live-validated workflow can be published.")
         if draft.validation.get("workflow_hash") != workflow_digest(draft.workflow):
             raise WorkflowDraftError("Workflow changed after validation.", code="workflow_changed_after_validation")
@@ -1940,15 +1903,20 @@ class WorkflowDraftService:
                 "acknowledged_at": utc_now(),
             }
         validate_workflow(draft.workflow, self.agents, require_pins=True)
-        status = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=self.settings.repository_root,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        if status.stdout.strip():
-            raise WorkflowDraftError("Publish requires a clean Git worktree.", code="git_worktree_dirty")
+        return report, acknowledgement
+
+    def _publish_at(self, draft_id, *, stage_root=None, stage_branch=None, **inputs):
+        draft = self.store.get_workflow_draft(draft_id)
+        report, acknowledgement = self._publication_validation(draft, **inputs)
+        state = self._conversation_state(draft)
+        verdict = str(report["verdict"])
+        gap_codes = sorted({str(item["code"]) for item in report.get("evidence_gaps", [])
+                            if isinstance(item, dict) and item.get("code")})
+        if stage_root is None:
+            status = subprocess.run(["git", "status", "--porcelain"], cwd=self.settings.repository_root,
+                                    check=True, capture_output=True, text=True)
+            if status.stdout.strip():
+                raise WorkflowDraftError("Publish requires a clean Git worktree.", code="git_worktree_dirty")
         version_origin = draft.composition.get("version_origin")
         version_origin = version_origin if isinstance(version_origin, dict) else None
         workflow = json.loads(json.dumps(draft.workflow))
@@ -1968,8 +1936,10 @@ class WorkflowDraftService:
             "validated_at": draft.validation.get("completed_at"),
         }
         branch_version = re.sub(r"[^0-9A-Za-z._-]", "-", workflow["version"])
-        branch = f"codex/workflow-{workflow['id']}-v{branch_version}"
-        target = self.settings.repository_root / "workflows" / "Common" / str(workflow["id"])
+        branch = stage_branch or f"codex/workflow-{workflow['id']}-v{branch_version}"
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", str(workflow["id"])):
+            raise WorkflowDraftError("Invalid workflow ID.", code="workflow_invalid")
+        target = (stage_root or self.settings.catalog_root) / "workflows" / "Common" / str(workflow["id"])
         current_workflow: dict[str, Any] | None = None
         current_lifecycle: dict[str, Any] | None = None
         if target.exists() and not version_origin:
@@ -2023,13 +1993,9 @@ class WorkflowDraftService:
                         f"Cannot load workflow publication metadata: {exc}",
                         code="workflow_publication_invalid",
                     ) from exc
-        subprocess.run(
-            ["git", "switch", "-c", branch],
-            cwd=self.settings.repository_root,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+        if stage_root is None:
+            subprocess.run(["git", "switch", "-c", branch], cwd=self.settings.repository_root,
+                           check=True, capture_output=True, text=True)
         lifecycle_state = str((current_lifecycle or {}).get("state") or "active")
         publication = {
             "schemaVersion": 1,
@@ -2061,7 +2027,10 @@ class WorkflowDraftService:
                 target / "workflow.json",
                 json.dumps(workflow, ensure_ascii=False, indent=2) + "\n",
             )
-            _atomic_write_text(target / "README.md", _workflow_readme(workflow))
+            readme = _workflow_readme(workflow)
+            if stage_root is not None:
+                readme += "\n<!-- generated:workflow:start -->\n<!-- generated:workflow:end -->\n"
+            _atomic_write_text(target / "README.md", readme)
             _atomic_write_text(
                 target / "validation.json",
                 json.dumps(workflow["validation"], ensure_ascii=False, indent=2) + "\n",
@@ -2099,7 +2068,7 @@ class WorkflowDraftService:
         draft.validation.update(
             {
                 "branch": branch,
-                "target": str(target),
+                "target": str(self.settings.catalog_root / "workflows" / "Common" / str(workflow["id"])),
                 "acknowledged_inconclusive": acknowledgement is not None,
                 "acknowledgement": acknowledgement,
                 "published_from_revision": published_from_revision,
@@ -2109,24 +2078,41 @@ class WorkflowDraftService:
             }
         )
         draft.updated_at = utc_now()
+        if stage_root is not None:
+            return draft  # Isolated preparation only: never save or advertise unmerged contents.
+        self._record_published_workflow(draft, publish_diff)
+        return draft
+
+    def _record_published_workflow(self, draft, publish_diff):
         self._write_draft(draft)
         self.store.save_workflow_draft(draft, diff=publish_diff)
+        self._record_workflow_version_event(draft)
+        return draft
+
+    def _record_workflow_version_event(self, draft):
+        workflow = draft.workflow
+        version_origin = draft.composition.get("version_origin")
         if version_origin:
+            sha = draft.validation.get("commit_sha")
+            event_id = "workflow_publish_" + sha if sha else f"workflow_event_{uuid.uuid4().hex[:16]}"
+            if sha and any(e["event_id"] == event_id for e in self.store.list_workflow_management_events(workflow["id"])):
+                return
             self.store.append_workflow_management_event(
-                event_id=f"workflow_event_{uuid.uuid4().hex[:16]}",
+                event_id=event_id,
                 workflow_id=str(workflow["id"]),
                 action="version_published",
                 from_version=str(version_origin.get("source_version") or ""),
                 to_version=str(workflow["version"]),
                 workflow_hash=workflow_digest(workflow),
-                branch=branch,
-                detail={"draft_id": draft.draft_id, "state": lifecycle_state},
+                branch=draft.validation["branch"],
+                detail={"draft_id": draft.draft_id, "state": draft.validation["publication_state"],
+                        "commit_sha": draft.validation.get("commit_sha")},
             )
-        return draft
 
     def _finalize_validation_report(
         self, draft: WorkflowDraftRecord, record: Any
     ) -> dict[str, Any]:
+        draft.validation.pop("dispatch_pending", None)
         report = _build_validation_report(
             draft=draft,
             record=record,
@@ -2211,91 +2197,12 @@ class WorkflowDraftService:
         draft = self.store.get_workflow_draft(draft_id)
         if draft.validation_run_id != run_id:
             return
-        if record.status in {RunStatus.completed, RunStatus.inconclusive}:
-            draft.validation["repair_attempts"] = repair_attempt
-            self._finalize_validation_report(draft, record)
+        # Only a new user instruction can request a repair or another live run.
+        if (draft.validation.get("validation_report") or {}).get("run_id") == run_id:
             return
-        repair = getattr(self.author, "repair_workflow", None)
-        if repair_attempt >= 2 or not callable(repair):
-            draft.validation.update(
-                {
-                    "error": record.error,
-                    "repair_attempts": repair_attempt,
-                }
-            )
-            self._finalize_validation_report(draft, record)
-            return
-        try:
-            provider_id, model_id, reasoning_effort = self._runtime_binding(draft)
-            pin = getattr(self.author, "pin", None)
-            context = pin(provider_id, model_id, reasoning_effort) if callable(pin) else nullcontext()
-            if provider_id == "workbuddy":
-                context = self.author.pin_snapshot(self._conversation_state(draft)["runtime_snapshot"])
-            with context:
-                proposal = await repair(
-                    workflow=draft.workflow,
-                    agent_contracts=self._agent_contracts(draft.workflow),
-                    error=record.error or {},
-                    thread_id=draft.thread_id,
-                )
-            connections = proposal.get("connections")
-            if not isinstance(connections, list):
-                raise WorkflowDraftError("Agent Runtime repair did not return a connection list.")
-            before_nodes = draft.workflow.get("nodes")
-            repaired = json.loads(json.dumps(draft.workflow))
-            repaired["connections"] = connections
-            if repaired.get("nodes") != before_nodes:
-                raise WorkflowDraftError("Agent Runtime repair attempted to change workflow nodes.")
-            repaired = normalize_workflow(repaired, self.agents)
-            validate_workflow(repaired, self.agents, require_pins=True)
-        except Exception as exc:
-            draft.validation.update(
-                {
-                    "repair_error": type(exc).__name__,
-                    "repair_attempts": repair_attempt,
-                }
-            )
-            self._finalize_validation_report(draft, record)
-            return
-        diff = _json_diff(draft.workflow, repaired)
-        draft.workflow = repaired
-        draft.revision += 1
-        draft.thread_id = str(proposal.get("thread_id") or draft.thread_id or "") or None
-        draft.validation["repair_attempts"] = repair_attempt + 1
-        draft.validation.setdefault("repair_diffs", []).append(
-            {"revision": draft.revision, "diff": diff, "reason": proposal.get("reason")}
-        )
-        draft.updated_at = utc_now()
-        self._write_draft(draft)
-        self.store.save_workflow_draft(draft, diff=diff)
-        next_run = await self.coordinator.submit_workflow_snapshot(
-            repaired,
-            validation_input,
-            draft_id=draft_id,
-            revision=draft.revision,
-        )
-        self.store.append_event(
-            next_run,
-            "codex_repair_applied",
-            {"draft_id": draft_id, "revision": draft.revision, "attempt": repair_attempt + 1},
-        )
-        draft.validation_run_id = next_run
-        draft.validation.update(
-            {
-                "workflow_hash": workflow_digest(repaired),
-                "phase": "queued",
-                "verdict": "pending",
-                "progress": {"state": "queued"},
-                "validation_report": None,
-            }
-        )
-        self.store.save_workflow_draft(draft)
-        await self._monitor_validation(
-            draft_id,
-            next_run,
-            validation_input,
-            repair_attempt=repair_attempt + 1,
-        )
+        if record.status in {RunStatus.failed, RunStatus.cancelled}:
+            draft.validation["error"] = record.error
+        self._finalize_validation_report(draft, record)
 
     async def _discover_missing_inputs(
         self, draft: WorkflowDraftRecord, supplied: dict[str, Any]
@@ -2402,7 +2309,7 @@ class WorkflowDraftService:
     def _agent_contracts(self, workflow: dict[str, Any]) -> list[dict[str, Any]]:
         contracts: list[dict[str, Any]] = []
         for node in workflow.get("nodes") or []:
-            agent = self.agents.get(str(node["agentId"]))
+            agent = bound_agent(self.agents, node)
             contracts.append(
                 {
                     "node_id": node["id"],
@@ -2694,6 +2601,10 @@ def _build_validation_report(
             "工作流结构、输入映射和固定Agent契约有效。",
             "Workflow structure, input mappings, and pinned Agent contracts are valid.",
         ),
+        _validation_check(
+            "runtime_preflight", "preflight", "not_requested",
+            "未请求 AI 预审。", "AI preflight was not requested.",
+        ) if runtime_review.get("verdict") == "not_requested" else
         _validation_check(
             "runtime_preflight",
             "preflight",

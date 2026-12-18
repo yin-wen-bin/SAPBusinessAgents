@@ -25,6 +25,56 @@ FRAME_LIMIT = 1024 * 1024
 OUTPUT_LIMIT = 8 * FRAME_LIMIT
 
 
+from .runtime_terminal_contract import TerminalChecks
+
+
+class StructuredDataTransport(TerminalChecks):
+    """Format for the verified data-only CLI, independent of the business contract."""
+    operations = frozenset({
+        "author_draft", "review_agent_feedback", "review_workflow_feedback",
+        "compose_workflow", "review_workflow", "repair_workflow", "review_free_query_feedback",
+        "revise_free_query_presentation", "analyze_role_matching", "review_role_matching_feedback",
+    })
+    instruction = ('Use StructuredOutput with exactly one root key "data". Its value must be '
+                   'the complete requested JSON object, not a string. No sibling keys, extra '
+                   'wrapper or invented fields. Finish with that same native structured result.')
+
+    def __init__(self, schema):
+        self.business = copy.deepcopy(schema)
+        inner = copy.deepcopy(schema)
+        wire = {"type": "object", "properties": {"data": inner},
+                "additionalProperties": False, "required": ["data"]}
+        # Local definition references resolve from the document root.
+        for key in ("$defs", "definitions"):
+            if key in inner:
+                wire[key] = inner.pop(key)
+        super().__init__(wire)
+
+    def prepare(self, payload):
+        return {**payload, "output_schema": self.schema,
+                "prompt": payload["prompt"] + "\n" + self.instruction}
+
+    def check(self, value, *, submission_id, origin, phase):
+        reply = super().check(value, submission_id=submission_id, origin=origin, phase=phase)
+        feedback = reply["repair_feedback"]
+        feedback["instruction"] = self.instruction
+        if not feedback["terminal_validated"]:
+            if not isinstance(value, dict) or set(value) != {"data"} or not isinstance(value["data"], dict):
+                feedback["instruction"] = "Invalid outer object. " + self.instruction
+            else:
+                feedback["instruction"] = "Correct the listed fields inside data. " + self.instruction
+        return reply
+
+    def result(self, answer):
+        from .runtime_diagnostics import schema_issues
+        if answer.get("output_format") != "native_json_schema" or not self.accepts_native_result(answer.get("text")):
+            raise WorkBuddyError("workbuddy_structured_output_missing")
+        inner = json.loads(answer["text"])["data"]
+        if schema_issues(inner, self.business):
+            raise WorkBuddyError("workbuddy_structured_output_invalid")
+        return {**answer, "text": json.dumps(inner, ensure_ascii=False, separators=(",", ":"))}
+
+
 class WorkBuddySupervisor:
     def __init__(self, environment: WorkBuddyEnvironment):
         self.environment = environment
@@ -66,6 +116,10 @@ class WorkBuddySupervisor:
             finally:
                 reservation['active'] = False
                 self._reserved.reset(token)
+
+    @property
+    def native_validation_active(self) -> bool:
+        return self._verification.get() is not None
 
     @contextmanager
     def verification(self, snapshot: dict, operations: set[str]):
@@ -248,11 +302,13 @@ class WorkBuddySupervisor:
     async def run(self, *, task_id: str | None, snapshot: dict, operation: str,
                   payload: dict, seconds: float, mode: str = "bounded", probe: bool = False,
                   tool_handler: Any = None, emit: Any = None, deadline: float | None = None,
-                  process_cwd: str | None = None) -> dict:
+                  process_cwd: str | None = None, input_resume: dict | None = None) -> dict:
         from .runtime_validation import check_native_call, current_scope
         check_native_call(snapshot, operation, mode, tools=bool(tool_handler or payload.get("tools")))
         validation_scope = current_scope()
         task_id = task_id or uuid.uuid4().hex
+        if input_resume is not None and (operation != 'free_query' or probe):
+            raise WorkBuddyError('workbuddy_resume_not_authorized')
         from .workbuddy_model_protocol import probe_scope
         memory_probe = probe_scope(operation, payload, tool_handler)
         if probe and (operation not in {"authentication", "model_check", "models"} or mode != "bounded"
@@ -283,7 +339,12 @@ class WorkBuddySupervisor:
             deadline = min(deadline, inherited) if deadline is not None and inherited is not None else deadline if deadline is not None else inherited
             deadline = deadline if deadline is not None else time.monotonic() + seconds
             payload = copy.deepcopy(payload)
+            platform_delivery = payload.get("platform_report_delivery") is True
+            if platform_delivery and (operation != "free_query" or probe or validating or validation_scope is not None):
+                raise WorkBuddyError("workbuddy_terminal_protocol_invalid")
             terminal_checks = None
+            probe_transport = None
+            data_transport = None
             if payload.get("terminal_contract") is not None:
                 from .runtime_terminal_contract import VERSION as terminal_version, TerminalChecks
                 if payload["terminal_contract"] != terminal_version or operation not in {"free_query", "acceptance_baseline", "acceptance_free_query"}:
@@ -300,6 +361,21 @@ class WorkBuddySupervisor:
                 service_site, release, qualification_binding, host_digest = await prepare(self,
                     snapshot=snapshot, operation=operation, mode=mode, probe=probe,
                     validating=validating, validation_scope=validation_scope, task_id=task_id, deadline=deadline)
+                if probe and memory_probe:
+                    from .workbuddy_model_probe import DataEnvelopeProbe
+                    if DataEnvelopeProbe.matches(release):
+                        from .runtime_terminal_contract import VERSION as terminal_version
+                        terminal_checks = probe_transport = DataEnvelopeProbe(tool_handler.__self__)
+                        payload = probe_transport.prepare(payload)
+                elif (not probe and terminal_checks is None and operation in StructuredDataTransport.operations
+                      and isinstance(payload.get("output_schema"), dict)):
+                    from .workbuddy_model_probe import DataEnvelopeProbe
+                    if DataEnvelopeProbe.matches(release):
+                        from .runtime_terminal_contract import VERSION as terminal_version
+                        terminal_checks = data_transport = StructuredDataTransport(payload["output_schema"])
+                        payload = data_transport.prepare(payload)
+                if task_id in self.cancelled:
+                    raise WorkBuddyError('workbuddy_cancelled')
                 if task_id in self.active:
                     raise WorkBuddyError("workbuddy_task_busy")
                 self.closed.discard(task_id)
@@ -329,8 +405,11 @@ class WorkBuddySupervisor:
                 env.update(PYTHONUTF8="1", CODEBUDDY_CODE_PATH=release["cli_path"])
                 from .workbuddy_job_index import claim, spawning, owned
                 job = WindowsJob()
+                claimed = False
+                continuation = None
                 try:
-                    claim(self.environment.root, binding, deadline=deadline)
+                    continuation = claim(self.environment.root, binding, deadline=deadline, input_resume=input_resume)
+                    claimed = True
                     spawning(self.environment.root, binding, deadline=deadline)
                     worker = Path(release["directory"]) / release["worker"]
                     if release["worker"] not in release["files"]:
@@ -346,9 +425,10 @@ class WorkBuddySupervisor:
                     self._dispatching.pop(task_id, None)
                     job.close()
                     from .workbuddy_job_index import enabled
-                    if enabled(self.environment.root) and 'process' not in locals():
+                    if claimed and enabled(self.environment.root) and 'process' not in locals():
                         atomic_json(self.environment.root / 'jobs' / (digest(task_id) + '.json'),
-                                    {**binding, 'status': 'interrupted', 'cleanup_complete': True})
+                                    {**binding, **({'input_resume': continuation} if continuation else {}),
+                                     'status': 'interrupted', 'cleanup_complete': True})
                     raise WorkBuddyError("workbuddy_deadline_exceeded") from None
                 except BaseException:
                     self._dispatching.pop(task_id, None)
@@ -357,18 +437,27 @@ class WorkBuddySupervisor:
                         process.kill()
                         await process.wait()
                     from .workbuddy_job_index import enabled
-                    if enabled(self.environment.root) and ('process' not in locals() or process.returncode is not None):
+                    if claimed and enabled(self.environment.root) and ('process' not in locals() or process.returncode is not None):
                         atomic_json(self.environment.root / 'jobs' / (digest(task_id) + '.json'),
-                                    {**binding, 'status': 'interrupted', 'cleanup_complete': True})
+                                    {**binding, **({'input_resume': continuation} if continuation else {}),
+                                     'status': 'interrupted', 'cleanup_complete': True})
                     raise
                 record = {**binding, **service_site, "pid": process.pid, "process_identity": process_identity(process.pid),
                           "status": "running", "cleanup_complete": False, "permission_mode": mode,
                           "validation_job": validating, "authentication_revision": snapshot.get("authentication_revision", 0),
                           "runtime_model": snapshot.get("model"), "management_digest": host_digest}
+                if continuation is not None:
+                    record['input_resume'] = continuation
                 if process_cwd is not None:
                     record['process_cwd_policy'] = 'isolated_authentication'
                 if qualification_binding:
                     record["qualification_binding"] = qualification_binding
+                if probe_transport is not None:
+                    record["probe_wire_contract"] = probe_transport.version
+                    record["probe_semantic_schema_sha256"] = digest(probe_transport.schema["properties"]["data"])
+                if data_transport is not None:
+                    record["structured_wire_contract"] = "data/1"
+                    record["semantic_schema_sha256"] = digest(data_transport.business)
                 if validation_scope:
                     from .workbuddy_validation import case_bindings
                     record["validation_case_binding"] = case_bindings(snapshot, release)[validation_scope["case"].id]
@@ -422,6 +511,8 @@ class WorkBuddySupervisor:
 
             def failure_context():
                 detail = {**record.get("last_progress", {}), **record.get("stage", {}), **protocol_progress}
+                if probe_transport is not None and probe_transport.reason:
+                    detail["probe_output_reason"] = probe_transport.reason
                 if record.get("last_output_check"):
                     detail["last_output_check"] = record["last_output_check"]
                     detail["last_schema_valid"] = record["last_output_check"]["schema_valid"]
@@ -482,6 +573,10 @@ class WorkBuddySupervisor:
 
             try:
                 async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                    # Cancellation can arrive while CreateProcess is awaited.
+                    # The owned process still needs cleanup, but must never see an SDK request.
+                    if task_id in self.cancelled:
+                        raise WorkBuddyError('workbuddy_cancelled')
                     # The process is already owned. Initial record I/O must be
                     # inside the same failure/cleanup boundary as protocol I/O.
                     atomic_json(record_path, record, deadline=deadline)
@@ -525,18 +620,36 @@ class WorkBuddySupervisor:
                             else:
                                 value = await tool_handler(str(message.get("tool") or ""), arguments)
                             protocol_progress["tool_callback_phase"] = "returned"
-                            if terminal_checks is not None and payload.get("terminal_v2") and message.get("tool") == "sap_final_report_validate" and value.get("ok") is True:
+                            if terminal_checks is not None and not platform_delivery and payload.get("terminal_v2") and message.get("tool") == "sap_final_report_validate" and value.get("ok") is True:
                                 try:
                                     terminal_checks.report_ready(deadline, payload.get("terminal_finalization_seconds", 300),
                                         validated_report=value.get('native_validated_report', value.get('validated_report')))
                                 except ValueError:
                                     raise WorkBuddyError('workbuddy_validated_report_schema_mismatch') from None
+                            if (platform_delivery and message.get("tool") == "sap_final_report_validate"
+                                    and value.get("ok") is True and value.get("control") == "report_submitted"
+                                    and value.get("_workbuddy_stop_after_response") is True
+                                    and value.get("_runtime_report_stop_code") == "platform_report_submitted"):
+                                if time.monotonic() >= deadline:
+                                    raise TimeoutError
+                                if task_id in self.cancelled or item.get("failure"):
+                                    raise WorkBuddyError(item.get("failure") or "workbuddy_cancelled")
+                                assert_binding(self.environment.state(), snapshot)
+                                status = "interrupted"  # End the owned worker, not a native SDK result.
+                                record["control_event"] = "report_submitted"
+                                return {"host_control": "report_submitted", "validation_ref": value["validation_ref"]}
                             response = {"kind": "tool_result", "call_id": message["call_id"], "result": value}
                             protocol_progress["protocol_phase"] = "tool_reply_write"
                             process.stdin.write(self._encode(response))
                             protocol_progress["protocol_phase"] = "tool_reply_drain"
                             await process.stdin.drain()
                             if value.get("_workbuddy_stop_after_response"):
+                                if value.get('_runtime_report_stop_code') == 'runtime_input_requested':
+                                    # An old generic interruption is not an input-pause proof.
+                                    # Bind this exact committed question before releasing its worker.
+                                    request_id = value.get('input_request_id')
+                                    if isinstance(request_id, str) and re.fullmatch(r'input_[a-f0-9]{32}', request_id):
+                                        record['input_request_id'] = request_id
                                 raise WorkBuddyError(value.get("_runtime_report_stop_code") or "acceptance_report_validation_failed")
                         elif kind == "schema_check":
                             protocol_progress["protocol_phase"] = "schema_validation"
@@ -621,9 +734,17 @@ class WorkBuddySupervisor:
                             if time.monotonic() >= deadline:
                                 raise TimeoutError
                             answer = message["result"]
+                            if platform_delivery:
+                                raise WorkBuddyError("report_final_submission_missing")
                             if terminal_checks is not None and (answer.get("output_format") != "native_json_schema"
                                     or not terminal_checks.accepts_native_result(answer.get("text"))):
                                 raise WorkBuddyError("workbuddy_structured_output_missing")
+                            if probe_transport is not None:
+                                wire_digest = digest(answer["text"])
+                                answer = probe_transport.result(answer)
+                            elif data_transport is not None:
+                                wire_digest = digest(answer["text"])
+                                answer = data_transport.result(answer)
                             reported_model = answer.get("actual_model")
                             if not isinstance(reported_model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", reported_model):
                                 reported_model = None
@@ -634,6 +755,8 @@ class WorkBuddySupervisor:
                                 "output_format": "native_json_schema" if answer.get("output_format") == "native_json_schema" else None,
                                 "output_sha256": digest(answer.get("text")),
                                 "authenticated": answer.get("authenticated") is True}
+                            if probe_transport is not None or data_transport is not None:
+                                record["result_metadata"]["native_wire_output_sha256"] = wire_digest
                             if operation in {"acceptance_baseline", "acceptance_free_query"}:
                                 actual = message["result"].get("actual_model")
                                 from .workbuddy_identity import checked_identity, is_concrete_model
@@ -645,7 +768,7 @@ class WorkBuddySupervisor:
                                     raise WorkBuddyError("workbuddy_model_identity_changed")
                             assert_binding(self.environment.state(), snapshot)
                             status = "completed"
-                            return message["result"]
+                            return answer
                         elif kind == "error":
                             # Only bounded error codes cross the worker boundary.
                             code = str(message.get("code") or "workbuddy_execution_failed")

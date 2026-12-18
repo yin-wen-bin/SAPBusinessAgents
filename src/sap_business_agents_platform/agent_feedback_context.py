@@ -10,8 +10,29 @@ from typing import Any
 from .runtime_clarification import reply_state
 
 
-def safe_context(value: Any, *, limit: int = 12_000, restricted: bool = False, depth: int = 0) -> Any:
-    if depth > 12:
+def public_context_diagnostic(code: str | None, data: Any) -> dict[str, Any]:
+    """Only disclose typed counters for the terminal error (never prompts or SDK text)."""
+    from .draft_prompt_material import SECTIONS, STAGES
+    if not isinstance(code, str) or code not in STAGES or not isinstance(data, dict):
+        return {}
+    result: dict[str, Any] = {"stage": STAGES[code]}
+    # Keep integers representable exactly by browser clients.
+    def count(value: Any) -> bool:
+        return type(value) is int and 0 <= value <= 2**53 - 1
+    for key in ("window_tokens", "exact_input_tokens", "reserved_output_tokens"):
+        if count(data.get(key)) and (key != "window_tokens" or data[key] > 0):
+            result[key] = data[key]
+    sections = data.get("section_chars")
+    if isinstance(sections, dict):
+        sizes = {key: sections[key] for key in sorted(SECTIONS) if count(sections.get(key))}
+        if sizes:
+            result["section_chars"] = sizes
+    return result
+
+
+def safe_context(value: Any, *, limit: int | None = 12_000, restricted: bool = False, depth: int = 0,
+                 collection_limit: int | None = 200, schema_keys: bool = False, max_depth: int | None = 12) -> Any:
+    if max_depth is not None and depth > max_depth:
         return None
     if isinstance(value, str):
         text = value[:limit]
@@ -24,16 +45,18 @@ def safe_context(value: Any, *, limit: int = 12_000, restricted: bool = False, d
     if isinstance(value, dict):
         restricted = restricted or value.get("restricted") is True or value.get("raw_rows_restricted") is True
         blocked = ("password", "secret", "credential", "authorization", "token", "api_key", "apikey",
-                   "raw_rows", "source_rows", "encrypted", "sealed", "protected", "input")
+                   "raw_rows", "source_rows", "encrypted", "sealed", "protected") + (() if schema_keys else ("input",))
         return {
-            str(key): safe_context(item, limit=limit, restricted=restricted, depth=depth + 1)
-            for key, item in list(value.items())[:200]
+            str(key): safe_context(item, limit=limit, restricted=restricted, depth=depth + 1,
+                                   collection_limit=collection_limit, schema_keys=schema_keys, max_depth=max_depth)
+            for key, item in list(value.items())[:collection_limit]
             if not any(token in str(key).lower() for token in blocked)
             and not (restricted and str(key).lower() in {"rows", "records", "values", "items", "data", "dataset"})
         }
     if isinstance(value, list):
         # Inherited restrictions apply to nested row arrays, not just their parent.
-        return [] if restricted else [safe_context(item, limit=limit, depth=depth + 1) for item in value[:200]]
+        return [] if restricted else [safe_context(item, limit=limit, depth=depth + 1,
+                                                  collection_limit=collection_limit, schema_keys=schema_keys, max_depth=max_depth) for item in value[:collection_limit]]
     return value if isinstance(value, (int, float, bool)) or value is None else None
 
 

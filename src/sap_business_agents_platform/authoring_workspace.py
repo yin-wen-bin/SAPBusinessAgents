@@ -50,6 +50,14 @@ def _allowed_source(value: str) -> bool:
 
 
 class AuthoringWorkspace:
+    # Defaults remain the draft authoring policy. Only private review copies specialize it.
+    allowed_source = staticmethod(_allowed_source)
+    file_budget = 2 * 1024 * 1024
+
+    @staticmethod
+    def editable_source(name):
+        return _allowed_source(name) and Path(name).name not in _PROTECTED
+
     def __init__(self, repository: Path, root: Path):
         self.repository, self.root = repository.resolve(), root.resolve()
         self.source = self.root / "source"
@@ -66,7 +74,7 @@ class AuthoringWorkspace:
         self.base_commit = self._git("rev-parse", "HEAD").decode().strip()
         entries = self._git("ls-tree", "-r", "-z", self.base_commit).split(b"\0")
         selected_roots = sorted({entry.split(b"\t", 1)[1].decode("utf-8").split("/")[0]
-                                 for entry in entries if entry and _allowed_source(entry.split(b"\t", 1)[1].decode("utf-8"))})
+                                 for entry in entries if entry and self.allowed_source(entry.split(b"\t", 1)[1].decode("utf-8"))})
         if not selected_roots:
             raise AuthoringHarnessError("agent_harness_source_unavailable")
         archive_data = self._git("archive", "--format=zip", self.base_commit, "--", *selected_roots)
@@ -78,16 +86,16 @@ class AuthoringWorkspace:
             descriptor, raw_name = entry.split(b"\t", 1)
             mode, kind, object_id = descriptor.decode().split()
             name = raw_name.decode("utf-8")
-            if not _allowed_source(name):
+            if not self.allowed_source(name):
                 continue
             if mode not in {"100644", "100755"} or kind != "blob":
                 raise AuthoringHarnessError("agent_harness_source_link_rejected")
             target = self.source / safe_relative(name)
-            if archive.getinfo(name).file_size > 2 * 1024 * 1024:
+            if archive.getinfo(name).file_size > self.file_budget:
                 raise AuthoringHarnessError("agent_harness_source_too_large")
             data = archive.read(name)
             total += len(data)
-            if total > 50 * 1024 * 1024 or len(data) > 2 * 1024 * 1024:
+            if total > 50 * 1024 * 1024 or len(data) > self.file_budget:
                 raise AuthoringHarnessError("agent_harness_source_too_large")
             text = data.decode("utf-8")
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -143,15 +151,17 @@ class AuthoringWorkspace:
                     path.unlink()
         self.agent.mkdir(exist_ok=True)
         (self.agent / "manifest.json").write_text(json.dumps(package["manifest"], ensure_ascii=False, indent=2), encoding="utf-8")
-        (self.agent / "README.md").write_text(package.get("readme") or "", encoding="utf-8")
+        # Draft text is frozen data: do not translate CRLF (or mixed endings)
+        # on either side of a file-backed turn and invent a candidate change.
+        (self.agent / "README.md").write_text(package.get("readme") or "", encoding="utf-8", newline="")
         if package.get("rules") is not None:
-            (self.agent / "rules.py").write_text(package["rules"], encoding="utf-8")
+            (self.agent / "rules.py").write_text(package["rules"], encoding="utf-8", newline="")
         for name, content in (package.get("files") or {}).items():
             target = self.agent / "files" / safe_relative(name)
             if not isinstance(content, str):
                 raise AuthoringHarnessError("agent_harness_binary_file_unsupported")
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+            target.write_text(content, encoding="utf-8", newline="")
 
     def read_package(self, *, exclude_test_artifacts: bool = False) -> dict[str, Any]:
         self._check_links_and_size()
@@ -163,10 +173,10 @@ class AuthoringWorkspace:
             else:
                 # Preserve the existing Codex readback path. WorkBuddy opts in
                 # explicitly after receiving a valid native terminal result.
-                files = {p.relative_to(folder).as_posix(): p.read_text(encoding="utf-8") for p in folder.rglob("*") if p.is_file()}
+                files = {p.relative_to(folder).as_posix(): p.read_bytes().decode("utf-8") for p in folder.rglob("*") if p.is_file()}
         return {"manifest": json.loads((self.agent / "manifest.json").read_text(encoding="utf-8")),
-                "readme": (self.agent / "README.md").read_text(encoding="utf-8"),
-                "rules": (self.agent / "rules.py").read_text(encoding="utf-8") if (self.agent / "rules.py").exists() else None,
+                "readme": (self.agent / "README.md").read_bytes().decode("utf-8"),
+                "rules": (self.agent / "rules.py").read_bytes().decode("utf-8") if (self.agent / "rules.py").exists() else None,
                 "files": files}
 
     def _read_package_files_without_test_artifacts(self, folder: Path) -> dict[str, str]:
@@ -191,7 +201,7 @@ class AuthoringWorkspace:
                 if any(part in {"__pycache__", ".pytest_cache"} for part in relative.parts) or path.suffix in {".pyc", ".pyo"}:
                     continue
                 try:
-                    files[relative.as_posix()] = path.read_text(encoding="utf-8")
+                    files[relative.as_posix()] = path.read_bytes().decode("utf-8")
                 except UnicodeDecodeError:
                     raise AuthoringHarnessError("agent_harness_binary_file_unsupported") from None
         return files
@@ -207,7 +217,9 @@ class AuthoringWorkspace:
                 if p.is_file() and p.suffix not in {".pyc", ".pyo"}:
                     stat = p.stat()
                     total += stat.st_size
-                    if stat.st_nlink > 1 or stat.st_size > 2 * 1024 * 1024 or total > 50 * 1024 * 1024:
+                    if stat.st_nlink > 1:
+                        raise AuthoringHarnessError("agent_harness_source_link_rejected")
+                    if stat.st_size > self.file_budget or total > 50 * 1024 * 1024:
                         raise AuthoringHarnessError("agent_harness_source_too_large")
             dirs[:] = [name for name in dirs if name not in _CACHES]
 
@@ -229,7 +241,7 @@ class AuthoringWorkspace:
             after = current[name].read_bytes().decode("utf-8") if name in current else None
             if before == after:
                 continue
-            if not _allowed_source(name) or Path(name).name in _PROTECTED:
+            if not self.editable_source(name):
                 raise AuthoringHarnessError("agent_harness_protected_file_changed")
             changes.append({"path": name, "before": before, "after": after})
         return changes

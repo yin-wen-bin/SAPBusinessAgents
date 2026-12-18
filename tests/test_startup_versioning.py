@@ -65,7 +65,7 @@ def test_launcher_settings_do_not_eagerly_import_the_api(tmp_path):
     subprocess.run([sys.executable,'-I','-B','-c',code,str(ROOT/'scripts/service-startup.py'),str(ROOT)],cwd=tmp_path,check=True,timeout=10)
 
 
-def test_frozen_runtime_includes_its_native_presentation_validator(tmp_path):
+def test_frozen_runtime_includes_its_native_presentation_validator(tmp_path, monkeypatch):
     import subprocess
     import sys
     # Preserve the production release store even when running the complete suite.
@@ -75,6 +75,11 @@ def test_frozen_runtime_includes_its_native_presentation_validator(tmp_path):
     for name in original['files']:
         destination=isolated/name;destination.parent.mkdir(parents=True,exist_ok=True)
         shutil.copyfile(ROOT/name,destination)
+    # The copied fixture is not the development Git worktree. settings_for(ROOT)
+    # can load its local .env into this process; never bind the fixture to live main.
+    monkeypatch.delenv('SAPBA_PUBLICATION_ROOT', raising=False)
+    monkeypatch.setenv('SAPBA_DATA_ROOT', str(isolated/'.local-data'))
+    monkeypatch.setenv('SAPBA_RUNTIME_STATE_ROOT', str(isolated/'.local-data/sdk-runtimes'))
     manifest=launcher.source_manifest(isolated)
     archive=launcher.freeze(isolated,manifest)
     assert set(launcher.SOURCE_RESOURCES)<=manifest['files'].keys()

@@ -175,7 +175,22 @@ class WorkBuddyPlanner(SharedPlanner):
                 payload["tools"] = _AUTHORING_TOOLS
                 async def tool_handler(name, arguments):
                     return await self.tool_broker.handle(session["operation_id"], session["capability"], name, arguments)
-            if authoring:
+            if authoring.get("native_work") is not None:
+                if session or self._operation.get() != "review_agent_feedback" or authoring.get("mode") != "bounded":
+                    raise RuntimeContractError("work_assistant_context_invalid")
+                native = authoring["native_work"]
+                # Measure the dispatched prompt, including the native schema suffix, once.
+                native.sizes["promptBytes"] = len(prompt.encode("utf-8"))
+                payload.update(tools=native.specs, max_turns=None)
+                from .work_assistant_workbuddy import worker_tool
+                async def tool_handler(name, arguments):
+                    return await worker_tool(native, name, arguments)
+                payload["work_options"] = {
+                    "research":"native_search" in native.features,
+                    "resume":native.resume if "resume" in native.features else None,
+                    "persist":"resume" in native.features,
+                    "images":authoring.get("work_images") or []}
+            elif authoring:
                 payload["max_turns"] = 50
             from .runtime_contract import current_execution_owner
             query_owner = current_execution_owner()
@@ -194,12 +209,22 @@ class WorkBuddyPlanner(SharedPlanner):
                 self._emit("workbuddy_request_prepared", {"operation": self._operation.get(),
                     "input_length": len(encoded_prompt), "input_sha256": hashlib.sha256(encoded_prompt).hexdigest(),
                     "budget_ms": int(seconds * 1000)})
+            event_sink = self._event_sink.get()
+            if authoring.get("native_work") is not None:
+                upstream = event_sink
+                def event_sink(event, data):
+                    phase = {"agent_runtime_connected":"connected","agent_runtime_query_submitted":"waiting",
+                             "agent_runtime_tool_started":"tool","agent_runtime_turn_completed":"reply"}.get(event)
+                    if phase:
+                        native.notify(phase)
+                    if upstream:
+                        upstream(event, data)
             try:
                 result = await self.supervisor.run(task_id=task_id,
                     snapshot=snapshot, operation=self._operation.get(), payload=payload,
                     seconds=seconds, deadline=deadline,
                     mode=authoring.get("mode", "bounded"), tool_handler=tool_handler,
-                    emit=self._event_sink.get())
+                    emit=event_sink)
             except WorkBuddyError as exc:
                 try:
                     self._emit("workbuddy_execution_failed", {"operation": self._operation.get(),

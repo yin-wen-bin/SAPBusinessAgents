@@ -26,9 +26,10 @@ def wheel(name,version='1.1.0',requires=()):
 
 
 @pytest.fixture
-def pipeline(tmp_path):
-    names=[wheel('openai_codex',requires=['openai-codex-cli-bin==1.1.0']),
-           wheel('openai_codex_cli_bin'),wheel('existing_dependency','9.0.0')]
+def pipeline(tmp_path,request):
+    target=getattr(request,'param','1.1.0')
+    names=[wheel('openai_codex',target,requires=['openai-codex-cli-bin=='+target]),
+           wheel('openai_codex_cli_bin',target),wheel('existing_dependency','9.0.0')]
     contents=dict(names); calls=[]; network=[]
     def request(req):
         network.append(str(req.url))
@@ -40,7 +41,10 @@ def pipeline(tmp_path):
         calls.append((arguments,kwargs))
         if arguments[0]=='download':
             directory=Path(arguments[arguments.index('--dest')+1])
-            for name,data in contents.items(): (directory/name).write_bytes(data)
+            pins=None if '-r' not in arguments else {v.split()[0] for v in Path(arguments[arguments.index('-r')+1]).read_text().splitlines()}
+            for name,data in contents.items():
+                pkg,ver=name.split('-')[:2]
+                if pins is None or f"{pkg.replace('_','-')}=={ver}" in pins:(directory/name).write_bytes(data)
             kwargs['progress'](phase='downloading',filename=names[1][0],downloaded_bytes=50,total_bytes=100)
         elif '--dry-run' in arguments:
             directory=Path(arguments[arguments.index('--find-links')+1])
@@ -49,7 +53,7 @@ def pipeline(tmp_path):
             items=[]
             for name,data in names[:2]:
                 items.append({'download_info':{'url':(directory/name).as_uri(),'archive_info':{'hashes':{'sha256':hashlib.sha256(data).hexdigest()}}},
-                              'metadata':{'name':name.split('-')[0],'version':'1.1.0'}})
+                              'metadata':{'name':name.split('-')[0],'version':target}})
             Path(arguments[arguments.index('--report')+1]).write_text(json.dumps({'install':items}))
     instance=CodexPackageUpdate(tmp_path/'cache with spaces',run=run,
         client_factory=lambda:httpx.Client(transport=httpx.MockTransport(request)))
@@ -312,7 +316,7 @@ def test_summary_overlays_live_update_without_full_runtime_checks(tmp_path):
     from sap_business_agents_platform.config import Settings
     from tests.test_sdk_manager import FakeSDKManager,HealthyEmbeddedProvider
     sdk=FakeSDKManager();sdk.maintenance_status=lambda provider:{'status':'running','phase':'downloading','downloaded_bytes':55,'total_bytes':100}
-    settings=Settings(repository_root=Path(__file__).parents[1],data_root=tmp_path/'data',draft_root=tmp_path/'draft',skillhub_root=tmp_path/'skills')
+    settings=Settings(repository_root=tmp_path,data_root=tmp_path/'data',draft_root=tmp_path/'draft',skillhub_root=tmp_path/'skills')
     app=create_app(settings,planner=object(),embedded_provider=HealthyEmbeddedProvider(),sdk_manager=sdk)
     with TestClient(app) as client:
         item=client.get('/api/system/sdk-runtimes?view=summary').json()['items'][0]

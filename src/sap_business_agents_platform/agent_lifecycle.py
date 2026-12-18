@@ -26,6 +26,7 @@ from .manifests import (
 )
 from .models import RunStatus, TERMINAL_STATUSES, utc_now
 from .acceptance import agent_execution_digest
+from . import trial_review
 from .agent_authoring import AgentAuthoringMixin, package_changes
 from .agent_feedback_context import pending_questions
 from .agent_identity import AgentIdentityMixin, draft_identity_kind
@@ -77,13 +78,15 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
         self._import_lock = RLock()
         self.store.register_published_agent_identities(self._registered_agent_ids())
         self._feedback_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._review_rechecks: dict[str, asyncio.Task[Any]] = {}
         self._publication_tasks: dict[str, asyncio.Task[Any]] = {}
         self.feedback_timeout_seconds = settings.agent_feedback_budget_seconds
         self._publication_workspace = AgentPublicationWorkspace(
-            settings.repository_root, settings.data_root
+            settings.catalog_root, settings.data_root, development=settings.repository_root if settings.publication_root else None
         )
         self._site_release = SiteReleaseManager(
-            settings.repository_root, settings.data_root, site_origins=settings.local_ui_origins
+            settings.repository_root, settings.data_root, site_origins=settings.local_ui_origins,
+            publication_root=settings.publication_root,
         )
 
     @staticmethod
@@ -114,11 +117,13 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
         effective_trial_revision = effective_trial.get("revision") or effective_trial.get("draft_revision") or -1
         trial_current = (
             int(effective_trial_revision) == int(draft["revision"])
+            and effective_trial.get("verdict") in {"PASS", "INCONCLUSIVE"}
             and effective_trial.get("business_output_available") is True
             and effective_trial.get("output_schema_valid") is True
             and effective_trial.get("read_only_audit") is True
         )
         trial_status = "running" if running and active_kind in {"trial", "sample_discovery"} else (
+            "inconclusive" if trial_current and effective_trial.get("verdict") == "INCONCLUSIVE" else
             "completed" if trial_current else "needs_action" if latest_trial else "available"
         )
         acceptance_verdict = str(acceptance.get("verdict") or "NOT_TESTED").upper()
@@ -162,13 +167,27 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
         if self.skills is None:
             return []
         try:
-            return validate_agent_skill_dependencies(manifest, self.skills)
+            dependencies = validate_agent_skill_dependencies(manifest, self.skills)
+            for step in manifest["execution"]["steps"]:
+                if step.get("executor") == "skill" and step.get("sourceContractDigest"):
+                    from .query_conversion import skill_matches
+                    if not skill_matches(step, self.skills.get(step["skillId"])):
+                        raise AgentLifecycleError("来源 Skill 契约已变化，请重新核对参数和公开输出。",
+                                                  code="conversion_skill_contract_changed")
+            return dependencies
         except (SkillError, PluginError) as exc:
             raise AgentLifecycleError(
                 str(exc),
                 code=str(getattr(exc, "code", "agent_skill_dependency_unavailable")),
                 detail=getattr(exc, "detail", None),
             ) from exc
+
+    def _guard_publication_site(self, build, commit):
+        if build is not None and self.settings.publication_root is not None:
+            if not build.get("base_site") or self._site_release.current_fingerprint() != build["base_site"]:
+                raise AgentLifecycleError("The serving site changed. Prepare again.", code="site_publication_base_changed")
+            self._site_release.verify_serving_base(build["base_site"])
+            build["official_commit"] = commit
 
     def catalog(self, state: str = "all") -> list[dict[str, Any]]:
         from .agent_catalog import management_catalog
@@ -177,6 +196,8 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
 
     def _catalog_from_context(self, state: str = "all") -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
+        from .publication_evidence import agent_receipts, agent_status
+        receipts = agent_receipts(self.store) if self.settings.publication_root else None
         published_drafts = [
             draft for draft in self.store.list_agent_authoring_drafts()
             if draft.get("status") == "published"
@@ -196,6 +217,9 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
             items.append(
                 {
                     "id": agent_id,
+                    **({"publication_evidence": agent_status(self.settings.catalog_root,
+                        self.agents._path(agent_id).relative_to(self.settings.catalog_root), agent, receipts)}
+                       if receipts is not None else {}),
                     "module": catalog_module,
                     "catalog_module": catalog_module,
                     "catalog_revision": catalog_revision,
@@ -350,6 +374,31 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
         )
         agent_hash = agent_digest(current)
         directory = self.agents._path(agent_id).parent
+        if self.settings.publication_root is not None:
+            relative = directory.relative_to(self.settings.catalog_root)
+            def recheck():
+                self._assert_expected(agent_id, current["version"], agent_hash)
+                if self.agents.lifecycle(agent_id) != lifecycle:
+                    raise AgentLifecycleError("Agent catalog changed.", code="agent_catalog_module_conflict")
+            def edit(work, dest):
+                self._write_json(dest / "publication.json", {**lifecycle, "catalog_module":module,
+                                 "catalog_revision":current_revision+1, "catalog_updated_at":utc_now()})
+                self._refresh_catalog_documentation_at(work)
+                rebuilt = AgentRepository(work / "agents").package(agent_id)
+                if (agent_digest(rebuilt["manifest"]) != agent_hash or
+                        _execution_digest(rebuilt["manifest"], rebuilt.get("rules_source")) != execution_digest):
+                    raise AgentLifecycleError("Immutable package changed.", code="agent_catalog_module_execution_changed")
+            try:
+                branch, commit = self._publication_workspace.change(relative, "catalog", current["version"],
+                                      edit, recheck, writer=self.agents.write_transaction)
+            except PublicationInfrastructureError as exc:
+                raise AgentLifecycleError(str(exc), code=exc.code) from exc
+            self._audit(agent_id, "catalog_module_changed", current["version"], current["version"], agent_hash,
+                        branch, commit, {"previous_catalog_module":previous_module, "catalog_module":module})
+            return {"agent_id":agent_id, "catalog_module":module, "catalog_revision":current_revision+1,
+                    "repository_module":relative.parent.name, "changed":True, "branch":branch, "commit_sha":commit,
+                    "pushed":False, "reload_required":True, "reload_scheduled":False, "acceptance_reused":True,
+                    "digests":{"execution":execution_digest,"rules":rules_digest,"acceptance_contract":acceptance_digest}}
         branch = self._prepare_branch(
             agent_id, "catalog-module", str(current.get("version") or "0.0.0")
         )
@@ -543,7 +592,7 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
             "draft_id": draft_id,
             "agent_id": str(package["manifest"]["slug"]),
             "source_type": source,
-            "status": "draft",
+            "status": "needs_review" if source == "free_query" else "draft",
             "revision": 1,
             "path": str(path),
             "thread_id": None,
@@ -552,10 +601,11 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
             "target_version": str(package["manifest"].get("version") or "0.1.0"),
             "risk_class": "behavior_change",
             "validation_run_id": None,
-            "validation": {},
+            "validation": _not_tested_validation() if source == "free_query" else {},
             "metadata": {
                 "identity": {"kind": "new_agent"},
                 "origin": {
+                    **(copy.deepcopy(generated.origin) if source == "free_query" else {}),
                     "sourceAgentId": payload.source_agent_id,
                     "runId": payload.run_id,
                     "workflowDraftId": payload.workflow_draft_id,
@@ -651,7 +701,8 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
                                      if source_run and source_run.runtime
                                      else self._new_runtime_snapshot()
                                  ),
-                                 "source_evidence_refs": (list(source.origin["pending_review"]["evidence_refs"])
+                                 "source_evidence_refs": (list(source.origin["conversion_refs"])
+                                     if "conversion_refs" in source.origin else list(source.origin["pending_review"]["evidence_refs"])
                                      if source.origin.get("pending_review") else sorted({
                                      str(item["evidence_ref"]) for item in source_result.evidence
                                      if isinstance(item, dict) and item.get("evidence_ref")
@@ -729,9 +780,12 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
         return self.get_draft(draft_id)
 
     def get_draft(self, draft_id: str) -> dict[str, Any]:
+        from .agent_trial_review import view as review_view
         draft = self.store.get_agent_authoring_draft(draft_id)
         revision = self.store.get_agent_authoring_revision(draft_id, int(draft["revision"]))
+        debug = self._debug_status(draft)
         assessment = self._validation_summary(draft, revision["package"])
+        assessment["debug"] = debug
         catalog_module, catalog_revision, repository_module = self._draft_catalog_metadata(
             draft, revision["package"]
         )
@@ -785,6 +839,7 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
                                                        "digest": self._feedback_digest(self._limited_feedback_report(campaign.get("report")))}
             except KeyError:
                 pass
+        turns = self.store.list_agent_conversation_turns(draft_id)
         return {
             **draft,
             "technical_identity": identity,
@@ -798,9 +853,10 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
             "presentation": inspect_agent_presentation(revision["package"]["manifest"]),
             "diff": revision["diff"],
             "revisions": self.store.list_agent_authoring_revisions(draft_id),
-            "conversation": [self._public_feedback_turn(turn) for turn in self.store.list_agent_conversation_turns(draft_id)],
+            "conversation": [self._public_feedback_turn(turn) for turn in turns],
+            "trial_review": review_view(draft, revision["package"], turns, assessment["acceptance"]),
             "conversation_event_sequence": self.store.latest_agent_conversation_event_sequence(draft_id),
-            "pending_clarifications": pending_questions(self.store.list_agent_conversation_turns(draft_id), int(draft["revision"]),
+            "pending_clarifications": pending_questions(turns, int(draft["revision"]),
                 agent_execution_digest(revision["package"]["manifest"], revision["package"].get("rules"))),
             "assistant_capabilities": self._assistant_capabilities((draft.get("metadata") or {}).get("runtime_snapshot") or {}),
             "feedback_sources": feedback_sources,
@@ -873,6 +929,7 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
                 continue
             pending = creation["payload"]
             creating = creation["status"] in {"creating", "generated"}
+            session = self.store.get_free_query_session_by_run(pending["source_run_id"])
             items.append({
                 "draft_id": managed_id, "agent_id": pending["agent_id"],
                 "source_type": "free_query", "status": "creating" if creating else "creation_failed",
@@ -881,7 +938,8 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
                 "catalog_module": pending["module"], "creation_pending": True,
                 "created_at": creation["created_at"], "updated_at": creation["updated_at"],
                 "validation": {"verdict": "NOT_TESTED", "executable": False},
-                "metadata": {"source_run_id": pending["source_run_id"], "source_draft_id": source_id},
+                "metadata": {"source_run_id": pending["source_run_id"], "source_draft_id": source_id,
+                             "source_session_id": session["session_id"] if session else None},
                 "technical_identity": {"confirmed": False, "locked": True, "can_rename": False},
                 "management": {"can_delete": False, "delete_blockers": ["agent_draft_creation_pending"]},
                 "creation": {"phase": pending["phase"], "error_code": pending.get("error_code")},
@@ -1139,6 +1197,11 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
             self._assert_manageable(manifest)
             validate_execution(manifest, f"agent-draft:{draft_id}")
             checks.append({"code": "agent_schema_valid", "status": "pass"})
+            conversion = (manifest.get("authoring") or {}).get("conversion")
+            if conversion:
+                gaps = conversion.get("gaps") or []
+                checks.append({"code": "free_query_conversion", "status": "fail" if gaps else "pass"})
+                errors.extend(copy.deepcopy(gaps))
             from .authoring_checks import (
                 candidate_business_output_issues,
                 candidate_input_issues,
@@ -1180,6 +1243,14 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
         presentation = inspect_agent_presentation(manifest)
         report["presentation_contract"] = presentation
         report["acceptance_readiness"] = self._acceptance_readiness(draft, package)
+        readiness_check = report["acceptance_readiness"]
+        if ((manifest.get("authoring") or {}).get("conversion") or {}).get("status") == "converted":
+            checks.append({"code": "agent_acceptance_contract",
+                           "status": "pass" if readiness_check["definition_ready"] else "fail"})
+            if not readiness_check["definition_ready"]:
+                errors.extend(copy.deepcopy(readiness_check["issues"]))
+        elif not readiness_check["definition_ready"]:
+            checks.append({"code": "agent_acceptance_contract", "status": "needs_input"})
         checks.append({
             "code": "agent_presentation_contract",
             "status": "pass" if presentation.get("status") == "ready" else "needs_input",
@@ -1214,13 +1285,80 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
             draft.update(status=status, risk_class=risk, validation=report, updated_at=utc_now())
         self.store.save_agent_authoring_draft(draft, expected_revision=int(draft["revision"]), operation_id=operation_id)
         return self.get_draft(draft_id)
+    def _debug_status(self, draft):
+        op = self.store.latest_agent_operation(draft["draft_id"], "trial")
+        info = ((op or {}).get("detail") or {}).get("debug")
+        if not info or info.get("revision") != draft["revision"]:
+            return None
+        if op["status"] in {"queued","running","cancelling"} and info.get("run_id"):
+            run = self.store.get_run(info["run_id"])
+            info["status"] = run.status.value
+            if run.status in TERMINAL_STATUSES:
+                self.store.update_agent_operation(draft["draft_id"], op["operation_id"], detail={"debug":info})
+                self._finish_operation(draft["draft_id"], op["operation_id"])
+        return info
 
-    async def live_validate(self, draft_id: str, *, input_value: dict[str, Any], auto_discover: bool = False, expected_revision: int | None = None, sensitive_inputs: dict[str, Any] | None = None, request_id: str | None = None) -> dict[str, Any]:
+    async def _debug(self, draft_id, revision, operation_id, purpose, input_value, sensitive_inputs, fixture):
+        from .authoring_checks import candidate_input_issues, check_storage_boundary
+        from .managed_rules import execute_managed_rule
+        from .security import sensitive_input_properties
+        package = self.store.get_agent_authoring_revision(draft_id, revision)["package"]
+        manifest = package["manifest"]
+        execution = manifest["execution"]
+        info = {"type":"debug", "purpose":purpose, "revision":revision,
+                "verdict":"NOT_TESTED", "status":"completed", "eligible_for_review":False}
+        try:
+            self._assert_manageable(manifest)
+            check_storage_boundary(package, package)
+            if package.get("rules"):
+                validate_managed_rule(package["rules"], expected_digest=(manifest.get("managedRule") or {}).get("sha256"))
+            if purpose == "offline":
+                schema = execution.get("inputSchema") or {}
+                if sensitive_inputs or set(input_value) & set(sensitive_input_properties(schema)):
+                    raise AgentLifecycleError("Use synthetic inputs only.", code="agent_debug_sensitive_input")
+                validate_value(input_value, schema, label="Debug input")
+                info["checked"] = ["input"]
+                info["issues"] = candidate_input_issues(manifest)
+                if fixture is not None:
+                    if not package.get("rules"):
+                        raise AgentLifecycleError("No local rule.", code="agent_debug_no_rule")
+                    # Only the existing isolated rule executor receives synthetic data.
+                    result = await asyncio.to_thread(execute_managed_rule, package["rules"], fixture,
+                        expected_digest=(manifest.get("managedRule") or {}).get("sha256"),
+                        timeout_seconds=min(30, self.settings.deterministic_run_seconds))
+                    from .agent_feedback_context import safe_context
+                    info["result"] = safe_context(result)
+                    info["checked"].append("rule_fixture")
+                self.store.update_agent_operation(draft_id, operation_id, detail={"debug":info})
+                self._finish_operation(draft_id, operation_id)
+                return info
+            validate_execution(manifest, f"agent-draft:{draft_id}")
+            self._require_skill_dependencies(manifest)
+            if candidate_input_issues(manifest):
+                raise AgentLifecycleError("Fix input bindings first.", code="agent_input_contract")
+        except (ManifestError, ManagedRuleError, WorkflowError) as exc:
+            raise AgentLifecycleError(str(exc), code="agent_debug_invalid") from exc
+        self._assert_operation(draft_id, operation_id, revision)
+        run_id = await self.coordinator.submit_agent_snapshot(manifest, copy.deepcopy(input_value),
+            rules_source=package.get("rules"), draft_id=draft_id, revision=revision, sensitive_inputs=sensitive_inputs or {})
+        info.update(run_id=run_id, status="running")
+        # Deliberately no validation_run_id, effective_trial or acceptance attempt.
+        self.store.update_agent_operation(draft_id, operation_id, detail={"debug":info})
+        return info
+
+    async def live_validate(self, draft_id: str, *, input_value: dict[str, Any], auto_discover: bool = False,
+                            expected_revision: int | None = None, sensitive_inputs: dict[str, Any] | None = None,
+                            request_id: str | None = None, purpose="trial", confirm_debug=False, fixture=None) -> dict[str, Any]:
         if auto_discover:
             raise AgentLifecycleError("Find and confirm a real sample before trial execution.", code="agent_sample_confirmation_required")
+        if (purpose not in {"trial","debug","offline"} or purpose == "debug" and not confirm_debug
+                or fixture is not None and purpose != "offline"):
+            raise AgentLifecycleError("Confirm the debug scope first.", code="agent_debug_confirmation_required")
         draft = self.store.get_agent_authoring_draft(draft_id)
         revision = int(expected_revision if expected_revision is not None else draft["revision"])
-        self.require_technical_identity(draft)
+        self._assert_editable(draft)
+        if purpose == "trial" or self.technical_identity(draft)["kind"] == "unknown":
+            self.require_technical_identity(draft)
         secret_fingerprints: dict[str, Any] = {}
         if sensitive_inputs:
             descriptor = getattr(getattr(self.coordinator, "secret_protector", None), "hmac_descriptor", None)
@@ -1231,11 +1369,15 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
             except Exception as exc:
                 raise AgentLifecycleError("Secure input protection failed.", code="agent_secure_input_unsupported") from exc
         fingerprint = _json_digest({"revision": revision, "input": input_value, "sensitive_inputs": secret_fingerprints})
+        if purpose != "trial":
+            fingerprint = _json_digest([purpose, fingerprint, fixture])
         operation = self._reserve_operation(draft_id, revision, "trial", request_id, fingerprint)
         if operation.get("reused"):
-            return copy.deepcopy((operation.get("detail") or {}).get("trial") or {"operation_id": operation["operation_id"], "status": operation["status"]})
+            return copy.deepcopy((operation.get("detail") or {}).get("trial" if purpose == "trial" else "debug") or {"operation_id": operation["operation_id"], "status": operation["status"]})
         operation_id = operation["operation_id"]
         try:
+            if purpose != "trial":
+                return await self._debug(draft_id, revision, operation_id, purpose, input_value, sensitive_inputs, fixture)
             validated = self.validate(draft_id, operation_id=operation_id)
             if validated["status"] == "invalid":
                 static_errors = (
@@ -1295,6 +1437,7 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
 
     def validation_report(self, draft_id: str) -> dict[str, Any]:
         draft = self.store.get_agent_authoring_draft(draft_id)
+        self._debug_status(draft)
         run_id = draft.get("validation_run_id")
         if not run_id:
             return self._validation_response(draft)
@@ -1375,12 +1518,15 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
             result
             and result.completeness.source_complete
             and result.completeness.business_complete
+            and not getattr(result.completeness, "missing_evidence", [])
+            and not declared.get("missing_evidence")
+            and declared.get("evidence_complete") is not False
             and declared.get("business_complete") is not False
             and declared.get("source_complete") is not False
         )
         from .authoring_checks import trial_business_output_summary
 
-        business_output = trial_business_output_summary(result) if result else {
+        business_output = trial_business_output_summary(result, package["manifest"]) if result else {
             "business_output_available": False,
             "business_record_count": 0,
             "business_output_issues": [{
@@ -1439,6 +1585,13 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
             package["manifest"], int(draft["revision"]),
             result=result_payload(result),
         )
+        if ((package["manifest"].get("authoring") or {}).get("conversion")
+                and report["verdict"] == "PASS" and report["acceptance_readiness"]["status"] != "ready"):
+            report["verdict"] = "FAIL"
+            report["errors"] = [*(report.get("errors") or []), *report["acceptance_readiness"]["issues"]]
+        if report["verdict"] == "PASS" and (package["manifest"].get("authoring") or {}).get("conversion"):
+            from .agent_trial_review import converted_read_coverage
+            report["converted_read_coverage"] = converted_read_coverage(result_payload(result))
         digest = _json_digest(report)
         report["report_digest"] = digest
         if not self.store.finish_agent_validation(draft_id, run_id, int(draft["revision"]), report, digest):
@@ -1451,7 +1604,14 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
     def _formal_acceptance(self, draft: dict[str, Any], package: dict[str, Any]) -> dict[str, Any] | None:
         if not presentation_ready(package["manifest"]):
             return None
+        from . import agent_trial_review
+        if draft.get("validation_run_id") and trial_review.applies(package["manifest"]):
+            reviewed = agent_trial_review.effective_certificate(self, draft, package)
+            if reviewed:
+                return reviewed
         report = draft.get("validation") or {}
+        if report.get("acceptanceMode") in trial_review.MODES and not report.get("reused_validation"):
+            return None  # Only the verified, completed review turn above may grant this verdict.
         identity = (draft.get("metadata") or {}).get("identity") or {}
         if identity.get("validation_invalidated_revision") and (
             report.get("agent_id") != draft["agent_id"] or report.get("revision") != draft["revision"]
@@ -1480,7 +1640,8 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
     def _acceptance_readiness(self, draft: dict[str, Any], package: dict[str, Any]) -> dict[str, Any]:
         from .acceptance_contract import readiness, result_payload
         if self._risk_class(draft, package) == "metadata_only":
-            return {"status": "reused", "revision": draft["revision"], "issues": []}
+            return {"status": "reused", "revision": draft["revision"], "issues": [],
+                    "definition_ready": True, "output_checked": False}
         trial = (draft.get("metadata") or {}).get("effective_trial") or {}
         result = None
         expected_execution = _execution_digest(package["manifest"], package.get("rules"))
@@ -1515,6 +1676,7 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
             acceptance is None
             and current_digest is not None
             and recorded.get("type") == "formal_acceptance"
+            and recorded.get("acceptanceMode") not in trial_review.MODES
             and recorded.get("revision") == draft.get("revision")
             and recorded.get("execution_digest", recorded.get("agent_execution_digest")) == current_digest
         ):
@@ -1526,6 +1688,11 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
         effective_trial = copy.deepcopy((draft.get("metadata") or {}).get("effective_trial"))
         static = copy.deepcopy((draft.get("metadata") or {}).get("static_checks") or {})
         manifest = package.get("manifest")
+        # Surface unresolved dependencies on first open, before a manual recheck.
+        conversion = ((manifest or {}).get("authoring") or {}).get("conversion") or {}
+        if not static and conversion.get("gaps"):
+            static.update(errors=copy.deepcopy(conversion["gaps"]),
+                          checks=[{"code": "free_query_conversion", "status": "fail"}])
         presentation = (
             inspect_agent_presentation(manifest)
             if isinstance(manifest, dict)
@@ -1546,8 +1713,14 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
         static["presentation_contract"] = presentation
         acceptance_readiness = self._acceptance_readiness(draft, package)
         static["acceptance_readiness"] = acceptance_readiness
+        if conversion.get("status") == "converted" and not acceptance_readiness["definition_ready"]:
+            checks = static.setdefault("checks", [])
+            if not any(item.get("code") == "agent_acceptance_contract" for item in checks):
+                checks.append({"code": "agent_acceptance_contract", "status": "fail"})
+            errors = static.setdefault("errors", [])
+            errors.extend(i for i in acceptance_readiness["issues"] if i not in errors)
         blockers = [] if certificate else ["agent_formal_acceptance_required"]
-        if acceptance_readiness["status"] not in {"ready", "reused"}:
+        if acceptance_readiness["status"] not in {"ready", "reused"} and (certificate or {}).get("acceptanceMode") not in trial_review.MODES:
             blockers.append("agent_acceptance_contract_not_ready")
         if presentation.get("status") != "ready":
             blockers.append("agent_presentation_contract_invalid")
@@ -1571,7 +1744,8 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
             "trial": trial,
             "effective_trial": effective_trial,
             "acceptance": acceptance or {"verdict": "NOT_TESTED", "requires_formal_acceptance": True},
-            "publishability": {"can_publish": not blockers, "blockers": blockers},
+            "publishability": {"can_publish": not blockers, "blockers": blockers,
+                               "minimum_bump": self._minimum_bump(draft, package) if draft.get("source_version") else None},
         }
 
     def _platform_changes_pending(self, draft_id: str) -> bool:
@@ -1748,7 +1922,7 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
             raise AgentLifecycleError(str(exc), code=exc.code) from exc
         branch = self._publication_workspace.branch_name(agent_id, target_version, operation_id).replace("-publish-", "-activate-")
         progress(phase="preparing_worktree", branch=branch, base_sha=base_sha)
-        relative = self.agents._path(agent_id).parent.relative_to(self.settings.repository_root)
+        relative = self.agents._path(agent_id).parent.relative_to(self.settings.catalog_root)
         worktree: Path | None = None
         try:
             worktree = self._publication_workspace.create(operation_id, branch, base_sha)
@@ -1774,6 +1948,7 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
             progress(candidate_commit_sha=commit_sha, commit_sha=commit_sha)
             with deployment_file_lock(self.settings.data_root), self.agents.write_transaction():
                 try:
+                    self._guard_publication_site(build, commit_sha)
                     self._publication_workspace.fast_forward(commit_sha, base_sha)
                 except PublicationInfrastructureError as exc:
                     raise AgentLifecycleError(str(exc), code=exc.code) from exc
@@ -1860,6 +2035,14 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
         return self._public_publication_operation(operation)
 
     def _reserve_publication(self, draft_id: str, payload: Any) -> dict[str, Any]:
+        previous = self.store.latest_agent_operation(draft_id, "publish") or {}
+        facts = previous.get("detail") or {}
+        if (previous.get("request_id") != getattr(payload, "request_id", None)
+                and previous.get("status") in {"interrupted", "failed"} and facts.get("candidate_commit_sha")
+                and (facts.get("projection_pending") or facts.get("publication_status") == "unknown"
+                     or previous.get("status") == "interrupted")):
+            raise AgentLifecycleError("Reconcile the original publication before starting another.",
+                                      code="agent_publication_state_unconfirmed")
         input_hash = _json_digest(
             {
                 "expected_revision": int(payload.expected_revision),
@@ -1926,6 +2109,7 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
                     "agent_publication_failed",
                 )
             )
+            uncertain = False
             try:
                 interrupted_detail = self.store.get_agent_operation_by_id(
                     draft_id, operation_id
@@ -1936,17 +2120,21 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
                 )
             except (KeyError, PublicationInfrastructureError):
                 merged_but_unrecorded = False
-            if merged_but_unrecorded:
+                uncertain = True
+            if merged_but_unrecorded or uncertain:
                 code = "agent_publication_state_unconfirmed"
             self._update_publication_operation(
                 draft_id,
                 operation_id,
-                status="failed",
-                publication_status="unknown" if merged_but_unrecorded else "failed",
+                status="interrupted" if merged_but_unrecorded or uncertain else "failed",
+                publication_status="published" if merged_but_unrecorded else "unknown" if uncertain else "failed",
+                projection_pending=merged_but_unrecorded,
                 site_refresh_status="not_started",
                 failure_code=code,
                 completed_at=utc_now(),
             )
+            if merged_but_unrecorded or uncertain:
+                raise AgentLifecycleError("Reconcile the original publication; do not publish again.", code=code) from exc
             if isinstance(exc, AgentLifecycleError):
                 raise
             if isinstance(exc, (PublicationInfrastructureError, SiteReleaseError)):
@@ -2019,6 +2207,8 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
             manifest["status"] = (
                 "Three-stage live acceptance passed"
                 if manifest["validation"]["acceptanceMode"] == "three_stage"
+                else "Codex trial review passed" if manifest["validation"]["acceptanceMode"] == trial_review.LEGACY_MODE
+                else "Runtime trial review passed" if manifest["validation"]["acceptanceMode"] == trial_review.MODE
                 else "Live acceptance passed"
             )
             package.setdefault("files", {})[
@@ -2054,7 +2244,7 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
         build: dict[str, Any] | None = None
         existing_dir = self._existing_directory(draft["agent_id"])
         agent_relative = (
-            existing_dir.relative_to(self.settings.repository_root)
+            existing_dir.relative_to(self.settings.catalog_root)
             if existing_dir is not None
             else Path("agents") / str(manifest.get("module") or "Common") / draft["agent_id"]
         )
@@ -2146,12 +2336,20 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
                     raise AgentLifecycleError(
                         "Agent draft revision changed.", code="agent_draft_conflict"
                     )
-                latest_report = self._formal_acceptance(latest, package)
+                check_package = package
+                if report.get("acceptanceMode") in trial_review.MODES:
+                    # Version, generated documentation and the receipt are added for
+                    # publication. The review attests the immutable pre-publication draft.
+                    check_package = self.store.get_agent_authoring_revision(draft_id, latest["revision"])["package"]
+                    if _execution_digest(package["manifest"], package.get("rules")) != report["execution_digest"]:
+                        raise AgentLifecycleError("The reviewed execution changed.", code="agent_validation_report_conflict")
+                latest_report = self._formal_acceptance(latest, check_package)
                 if not latest_report or latest_report.get("report_digest") != report.get("report_digest"):
                     raise AgentLifecycleError(
                         "Agent validation report changed.", code="agent_validation_report_conflict"
                     )
                 try:
+                    self._guard_publication_site(build, commit_sha)
                     self._publication_workspace.fast_forward(commit_sha, base_sha)
                 except PublicationInfrastructureError as exc:
                     raise AgentLifecycleError(str(exc), code=exc.code) from exc
@@ -2243,14 +2441,16 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
             manifest = self.agents.get(agent_id)
             version = str(manifest.get("version") or "")
             catalog_module = self.agents.catalog_module(agent_id)
-            self._publication_workspace.assert_clean_main()
+            refresh_base = self._publication_workspace.assert_clean_main()
             build = self._site_release.prepare(
-                self.settings.repository_root,
+                self.settings.catalog_root,
                 operation_id=operation_id,
                 agent_id=agent_id,
                 version=version,
                 catalog_module=catalog_module,
             )
+            self._publication_workspace.assert_clean_main(expected_sha=refresh_base)
+            self._guard_publication_site(build, refresh_base)
             self._update_publication_operation(
                 draft_id,
                 operation_id,
@@ -2346,15 +2546,32 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
             detail = copy.deepcopy(operation.get("detail") or {})
             candidate = str(detail.get("candidate_commit_sha") or detail.get("commit_sha") or "")
             version = str(detail.get("version") or draft.get("target_version") or "")
-            if not candidate or not version or not self._publication_workspace.is_merged(candidate):
+            try:
+                merged = bool(candidate and version and self._publication_workspace.is_merged(candidate))
+            except PublicationInfrastructureError:
+                continue  # Git unavailability is not evidence of a failed publication.
+            if not merged:
+                if candidate:
+                    self.store.reconcile_interrupted_agent_operation(draft["draft_id"], operation["operation_id"], status="failed",
+                        detail={**detail, "publication_status":"failed", "projection_pending":False, "failure_code":"agent_publication_interrupted"})
                 self._publication_workspace.cleanup(
                     self._publication_workspace.worktree_root / operation["operation_id"]
                 )
+                continue
+            if int(operation["revision"]) != int(draft["revision"]):
                 continue
             try:
                 manifest = self.agents.get_version(draft["agent_id"], version)
             except (KeyError, ManifestError):
                 continue
+            if self.settings.publication_root:
+                from .publication_evidence import _agent_at
+                root = self.settings.catalog_root
+                main_path = self.agents._path(draft["agent_id"]).relative_to(root)
+                archived = main_path.parent / "versions" / version / "agent.json"
+                actual = Path(self.agents.package(draft["agent_id"], version)["directory"]).relative_to(root) / "agent.json"
+                if not any(_agent_at(root, candidate, path, actual, manifest) for path in (main_path, archived)):
+                    continue
             if draft.get("status") != "published":
                 report = copy.deepcopy(draft.get("validation") or {})
                 report.update(branch=detail.get("branch"), commit_sha=candidate)
@@ -2397,10 +2614,17 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
                 phase="completed",
                 completed_at=utc_now(),
                 publication_status="published",
+                projection_pending=False,
                 site_refresh_status=result["site_refresh_status"],
                 failure_code=result["failure_code"],
                 result=result,
             )
+            if self.settings.publication_root:
+                from .publication_evidence import agent_receipts
+                digest = agent_digest(manifest)
+                if candidate not in agent_receipts(self.store).get((draft["agent_id"], version, digest), []):
+                    self._audit(draft["agent_id"], "published", draft.get("source_version"), version, digest,
+                                detail.get("branch"), candidate, {"reconciled_operation":operation["operation_id"]})
             self.store.reconcile_interrupted_agent_operation(
                 draft["draft_id"], operation["operation_id"], status="completed", detail=detail
             )
@@ -2416,7 +2640,11 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
             detail = copy.deepcopy(operation.get("detail") or {})
             candidate_sha = str(detail.get("candidate_commit_sha") or "")
             target = str(detail.get("version") or "")
-            if not candidate_sha or not self._publication_workspace.is_merged(candidate_sha):
+            try:
+                activated_commit = bool(candidate_sha and self._publication_workspace.is_merged(candidate_sha))
+            except PublicationInfrastructureError:
+                continue  # Keep the original activation pending; do not guess or remove its worktree.
+            if not activated_commit:
                 self._publication_workspace.cleanup(
                     self._publication_workspace.worktree_root / operation["operation_id"]
                 )
@@ -2450,23 +2678,11 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
             )
 
     def _refresh_catalog_documentation_at(self, repository_root: Path) -> None:
-        script = repository_root / "scripts" / "documentation.py"
-        if not script.is_file():
-            return
-        result = subprocess.run(
-            [sys.executable, str(script), "--write"],
-            cwd=repository_root,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
-        )
-        if result.returncode != 0:
-            raise AgentLifecycleError(
-                "Agent documentation indexes could not be refreshed.",
-                code="agent_documentation_refresh_failed",
-            )
+        from .agent_publication import refresh_publication_indexes
+        try:
+            refresh_publication_indexes(repository_root)
+        except PublicationInfrastructureError as exc:
+            raise AgentLifecycleError(str(exc), code=exc.code) from exc
 
     @staticmethod
     def _validate_documentation_package(package: dict[str, Any]) -> None:
@@ -2496,7 +2712,7 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
                 raise AgentLifecycleError(str(exc), code=exc.code) from exc
             operation_id = f"agent_op_{uuid.uuid4().hex[:20]}"
             branch = self._publication_workspace.branch_name(agent_id, payload.expected_version, operation_id).replace("-publish-", "-deactivate-")
-            relative = self.agents._path(agent_id).parent.relative_to(self.settings.repository_root)
+            relative = self.agents._path(agent_id).parent.relative_to(self.settings.catalog_root)
             worktree: Path | None = None
             try:
                 worktree = self._publication_workspace.create(operation_id, branch, base_sha)
@@ -2514,6 +2730,7 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
                 commit = self._publication_workspace.commit(worktree, f"Deactivate {agent_id}", relative)
                 with deployment_file_lock(self.settings.data_root), self.agents.write_transaction():
                     try:
+                        self._guard_publication_site(build, commit)
                         self._publication_workspace.fast_forward(commit, base_sha)
                     except PublicationInfrastructureError as exc:
                         raise AgentLifecycleError(str(exc), code=exc.code) from exc
@@ -2565,9 +2782,23 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
         if blockers:
             raise AgentLifecycleError("Agent does not meet permanent deletion requirements.", code="agent_delete_blocked", detail={"blockers": blockers})
         directory = self.agents._path(agent_id).parent.resolve()
-        agents_root = (self.settings.repository_root / "agents").resolve()
+        agents_root = (self.settings.catalog_root / "agents").resolve()
         if agents_root not in directory.parents:
             raise AgentLifecycleError("Agent deletion target escaped the Agent root.", code="agent_delete_path_invalid")
+        if self.settings.publication_root is not None:
+            def recheck():
+                self._assert_expected(agent_id, payload.expected_version, payload.expected_agent_hash)
+                if self._delete_blockers(agent_id):
+                    raise AgentLifecycleError("Agent deletion blocked.", code="agent_delete_blocked")
+            try:
+                branch, commit = self._publication_workspace.change(directory.relative_to(self.settings.catalog_root),
+                    "delete", payload.expected_version, lambda _, dest: shutil.rmtree(dest), recheck,
+                    writer=self.agents.write_transaction)
+            except PublicationInfrastructureError as exc:
+                raise AgentLifecycleError(str(exc), code=exc.code) from exc
+            self._audit(agent_id, "deleted", payload.expected_version, None, payload.expected_agent_hash, branch,
+                        commit, {"git_history_recoverable":True})
+            return {"agent_id":agent_id,"deleted":True,"branch":branch,"commit_sha":commit,"recoverable_from_git":True,"pushed":False}
         branch = self._prepare_branch(agent_id, "delete", payload.expected_version)
         shutil.rmtree(directory)
         commit = self._commit_agent_change(directory, f"Delete {agent_id}", deleted=True)
@@ -2620,7 +2851,7 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
 
     def _workflow_dependencies(self, agent_id: str) -> list[dict[str, Any]]:
         dependencies: list[dict[str, Any]] = []
-        root = self.settings.repository_root / "workflows"
+        root = self.settings.catalog_root / "workflows"
         for path in root.glob("*/*/workflow.json"):
             try:
                 workflow = self._read_json(path)
@@ -2649,7 +2880,7 @@ class AgentLifecycleService(AgentIdentityMixin, AgentAuthoringMixin):
             return "major"
         old_execution = source.get("execution") or {}
         new_execution = package["manifest"].get("execution") or {}
-        if _breaking_schema_change(old_execution.get("inputSchema") or {}, new_execution.get("inputSchema") or {}) or _breaking_schema_change(old_execution.get("outputSchema") or {}, new_execution.get("outputSchema") or {}):
+        if _breaking_schema_change(old_execution.get("inputSchema") or {}, new_execution.get("inputSchema") or {}) or _breaking_schema_change(old_execution.get("outputSchema") or {}, new_execution.get("outputSchema") or {}, output=True):
             return "major"
         return "patch" if self._risk_class(draft, package) == "metadata_only" else "minor"
 
@@ -3070,6 +3301,7 @@ def _transient_package_file(path: Path) -> bool:
 
 
 _GENERATED_PUBLIC_FILES = {
+    "src/query-recipe.json",
     "content.zh.md", "content.en.md", "src/rules.py", "src/rule-review-notes.json",
     "tests/test_manifest_contract.py", "docs/data-contract.json",
     "docs/formal-acceptance.md",
@@ -3081,12 +3313,23 @@ def _json_digest(value: Any) -> str:
 
 
 def _not_tested_validation() -> dict[str, Any]:
-    return {"verdict": "NOT_TESTED", "executable": False, "acceptanceMode": "three_stage", "fixedAgentComparison": "NOT_TESTED", "freeQueryComparison": "NOT_TESTED"}
+    return {"verdict": "NOT_TESTED", "executable": False, "acceptanceMode": trial_review.MODE, "fixedAgentComparison": "NOT_TESTED", "freeQueryComparison": "NOT_TESTED"}
 
 
 def _catalog_validation_from_formal_report(report: dict[str, Any]) -> dict[str, Any]:
     """Project a detailed formal Campaign into the public Agent manifest contract."""
 
+    if report.get("acceptanceMode") in trial_review.MODES:
+        legacy = report["acceptanceMode"] == trial_review.LEGACY_MODE
+        provider = "codex" if legacy else report["reviewProvider"]
+        name = trial_review.PROVIDERS[provider]
+        return {"verdict": report["verdict"], "executable": report["executable"], "acceptanceMode": report["acceptanceMode"],
+                **({} if legacy else {"reviewProvider": provider, "reviewModel": report["reviewModel"]}),
+                "testedAt": report["tested_at"], "evidenceScope": "bounded", "providers": [f"{provider}-sdk-trial-review"],
+                "summary": {"zh": f"{name} 已审阅本修订试运行及已确认范围；未执行独立比对。",
+                            "en": f"{name} reviewed this revision's trial within its confirmed scope; no independent comparison was run."},
+                "reportPath": "docs/formal-acceptance.md", "reviewDigest": report["reviewDigest"],
+                "trialReportDigest": report["trial_digest"], "freeQueryComparison": "NOT_TESTED", "fixedAgentComparison": "NOT_TESTED"}
     source = report.get("agent_validation")
     if isinstance(source, dict) and all(
         source.get(field) is not None
@@ -3170,6 +3413,21 @@ def _formal_acceptance_markdown(
     """Create a public, non-sensitive summary while validation.json retains detail."""
 
     title = manifest.get("title") or {}
+    if report.get("acceptanceMode") in trial_review.MODES:
+        bounds = report.get("bounded_dispositions") or []
+        unknown = sum(item.get("basis") == "declared_unknown" for item in bounds)
+        excluded = sum(item.get("basis") == "excluded" for item in bounds)
+        name = ("Codex" if report["acceptanceMode"] == trial_review.LEGACY_MODE
+                else trial_review.PROVIDERS[report["reviewProvider"]])
+        return (f"# {name} 试运行审阅 / {name} trial review\n\n"
+                f"- Revision: {report['revision']} · Turn: {report['review_turn']}\n"
+                f"- Trial: `{report['trial_run_id']}` · Report: `{report['trial_digest']}`\n"
+                f"- Review: `{report['reviewDigest']}` · {report['tested_at']}\n\n"
+                "仅针对本次试运行和已确认的范围。未运行独立基线或自由查询比对。\n"
+                "Only the saved trial and confirmed scope were reviewed. No independent comparison was performed.\n\n"
+                f"保留未知 / Declared unknown: {unknown} · 明确排除 / Explicitly excluded: {excluded}.\n"
+                "未知或排除的数据均不是已证明的业务事实。 / Neither disposition is a verified fact.\n\n"
+                "fixedAgentComparison: NOT_TESTED · freeQueryComparison: NOT_TESTED\n")
     lines = [
         "# 正式验收 / Formal acceptance",
         "",
@@ -3214,16 +3472,22 @@ def _formal_acceptance_markdown(
     return "\n".join(lines)
 
 
-def _breaking_schema_change(before: dict[str, Any], after: dict[str, Any]) -> bool:
-    before_props = set((before.get("properties") or {}).keys())
-    after_props = set((after.get("properties") or {}).keys())
-    if not before_props.issubset(after_props):
+def _breaking_schema_change(before: dict[str, Any], after: dict[str, Any], *, output=False) -> bool:
+    """Inputs must accept all old calls; outputs must keep their guarantees."""
+    old, new = before.get("properties") or {}, after.get("properties") or {}
+    if not old.keys() <= new.keys():
         return True
-    if set(before.get("required") or []) - set(after.get("required") or []):
-        return False
-    if set(after.get("required") or []) - set(before.get("required") or []):
+    required_old, required_new = set(before.get("required", [])), set(after.get("required", []))
+    if (required_old - required_new if output else required_new - required_old):
         return True
-    return any((before.get("properties") or {}).get(key) != (after.get("properties") or {}).get(key) for key in before_props)
+    for key, field in old.items():
+        if _breaking_schema_change(field, new[key], output=output):
+            return True
+    annotations = {"properties", "required", "title", "description", "examples", "$comment", "x-sapba-display"}
+    return any(before.get(k) != after.get(k) for k in (before.keys() | after.keys()) - annotations)
+
+
+
 
 
 def _semver_key(value: str) -> tuple[int, int, int]:

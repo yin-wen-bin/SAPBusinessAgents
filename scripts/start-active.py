@@ -58,6 +58,33 @@ def resolve(root):
     return python, script
 
 
+def assistant_switches(root, script):
+    """Restore only this project's opt-ins for the launcher verified by resolve()."""
+    data = root / '.local-data'
+    path = data / 'work-assistant-native.json'
+    try:
+        if path.resolve() != path:
+            raise ValueError('linked preference')
+        saved = read(path)
+        key = saved.get('source_digest') if isinstance(saved, dict) else None
+        if not isinstance(key, str) or not re.fullmatch('[0-9a-f]{64}', key):
+            raise ValueError('invalid release')
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RuntimeError):
+        print('[SAPBusinessAgents] Invalid assistant preferences; no switches restored.', flush=True)
+        return {}
+    if script != data / 'startup-releases' / key / 'source/scripts/service-startup.py':
+        return {}
+    # Never import arbitrary environment entries or override an explicit disable.
+    switches = {}
+    for provider in ('codex', 'workbuddy'):
+        name = f'SAPBA_WORK_ASSISTANT_{provider.upper()}_NATIVE'
+        if saved.get(provider) is True and name not in os.environ:
+            switches[name] = '1'
+    return switches
+
+
 def status(url):
     # Local services must not be reached through an HTTP proxy.
     try:
@@ -108,7 +135,44 @@ def simple_start(args, python, script):
     boot = runpy.run_path(str(script))  # Only the three hash-checked stdlib modules.
     api_url = f'http://127.0.0.1:{args.port}/api/health'
     site_url = f'http://127.0.0.1:{args.site_port}/sapba-build.json'
+    started = {}
+    recorded = set()
     observed = {}
+    locked = False
+    records = {'api':api, 'site':site}
+    paths = {'api':data / 'startup-api-current.json', 'site':data / 'site-builds/current.json'}
+
+    def check_records():
+        if any(read(paths[name]) != record for name, record in records.items()):
+            raise ValueError('startup_active_records_changed_open_again')
+
+    def remember_process(name, identity):
+        # Refresh only under the lock for this same already-activated release.
+        # These are process receipts, not release activation or readiness claims.
+        # In particular, a slow/failed API must not orphan a running frontend.
+        if not locked or name in recorded:
+            return
+        if name not in started and (name != 'api' or api_receipt_matches(identity)):
+            return
+        check_records()
+        record = {**records[name], 'pid':identity['ProcessId'], 'listener_identity':identity}
+        boot['control'].atomic(paths[name], record)
+        records[name] = record
+        recorded.add(name)
+
+    def api_receipt_matches(identity):
+        record = records['api']
+        return (record['pid'] == identity['ProcessId']
+                and (not record.get('listener_identity') or
+                     boot['same_process_identity'](record['listener_identity'], identity)))
+
+    def frontend_identity(pid, saved=None):
+        identity = boot['service_identities']([pid], root)[pid]
+        command = identity['CommandLine'].replace('\\', '/').casefold()
+        if (dist.as_posix().casefold() not in command or ' preview ' not in command
+                or saved and not boot['same_process_identity'](saved, identity)):
+            raise ValueError('startup_frontend_process_unconfirmed')
+        return identity
 
     def inspect():
         health, page = status(api_url), status(site_url)
@@ -125,49 +189,62 @@ def simple_start(args, python, script):
             identity = boot['service_identities']([binding['pid']], root)[binding['pid']]
             if str(script).replace('\\', '/').casefold() not in identity['CommandLine'].replace('\\', '/').casefold():
                 raise ValueError('startup_running_source_unconfirmed')
+            # Use the verified listener, which may be a child of the Windows
+            # Python launcher, rather than the Popen wrapper PID.
             observed['api'] = identity
+            remember_process('api', identity)
         if site_ok:
             if not isinstance(page, dict) or page.get('fingerprint') != fingerprint:
                 raise ValueError('startup_frontend_binding_unconfirmed_no_restart_performed')
-            identity = boot['service_identities']([site['pid']], root)[site['pid']]
-            command = identity['CommandLine'].replace('\\', '/').casefold()
-            if (dist.as_posix().casefold() not in command or ' preview ' not in command
-                    or site.get('listener_identity') and not boot['same_process_identity'](site['listener_identity'], identity)):
-                raise ValueError('startup_frontend_process_unconfirmed')
-            observed['site'] = identity
+            frontend_identity(site['pid'], site.get('listener_identity'))
         return api_ok, site_ok
 
     # Healthy services need no deployment lock, history read or full disk audit.
     api_ok, site_ok = inspect()
-    if not (api_ok and site_ok):
-        if args.reuse_only:
+    # An API can finish after an earlier invocation timed out. Its verified
+    # health binding proves the same release; reconcile only its process receipt.
+    refresh_api = (api_ok and not api_receipt_matches(observed['api']) and not args.reuse_only
+                   and not (data / 'startup-maintenance.json').exists()
+                   and not (data / 'startup/pending-switch.json').exists())
+    if not (api_ok and site_ok) or refresh_api:
+        if args.reuse_only and not (api_ok and site_ok):
             raise ValueError('startup_reuse_not_proven_no_update_performed')
         with boot['control'].file_lock(data / 'deployment.lock', wait=10):
             if ((data / 'startup-maintenance.json').exists()
                     or (data / 'startup/pending-switch.json').exists()):
                 raise ValueError('startup_switch_recovery_required')
             # Another double-click may have completed startup while we waited.
-            if read(data / 'startup-api-current.json') != api or read(data / 'site-builds/current.json') != site:
-                raise ValueError('startup_active_records_changed_open_again')
+            check_records()
+            locked = True
             api_ok, site_ok = inspect()
             log = data / 'startup' / (time.strftime('%Y%m%dT%H%M%S') + '-simple-' + str(os.getpid()))
-            started = {}
             for available, port, name in ((api_ok,args.port,'api'), (site_ok,args.site_port,'frontend')):
                 if not available and port_open(port):
                     raise ValueError(f'startup_{name}_not_ready_no_restart_performed')
             if not site_ok and read(dist / 'sapba-build.json').get('fingerprint') != fingerprint:
                 raise ValueError('startup_frontend_build_invalid')
             if not api_ok:
+                if script != Path(api['archive']) / 'source/scripts/service-startup.py':
+                    raise ValueError('startup_active_records_changed_open_again')
                 print('[SAPBusinessAgents] Starting the activated API...', flush=True)
-                started['api'] = boot['spawn']([str(python), '-I', '-B', str(script), 'serve',
-                    '--root', str(root), '--port', str(args.port), '--archive', api['archive']], root, log / 'platform')
+                # The frozen spawn helper inherits its environment. Scope these
+                # defaults to API creation, never to the browser or site process.
+                switches = assistant_switches(root, script)
+                try:
+                    os.environ.update(switches)
+                    started['api'] = boot['spawn']([str(python), '-I', '-B', str(script), 'serve',
+                        '--root', str(root), '--port', str(args.port), '--archive', api['archive']], root, log / 'platform')
+                finally:
+                    for name in switches:
+                        os.environ.pop(name, None)
             if not site_ok:
                 print('[SAPBusinessAgents] Starting the saved Web UI...', flush=True)
                 started['site'] = boot['spawn'](['node.exe', str(root / 'site/node_modules/astro/bin/astro.mjs'),
                     'preview', '--host', '127.0.0.1', '--port', str(args.site_port), '--outDir', str(dist),
                     '--ignore-lock'], root / 'site', log / 'site')
-                site['pid'] = started['site'].pid
-                site['listener_identity'] = boot['service_identities']([site['pid']], root)[site['pid']]
+                identity = frontend_identity(started['site'].pid)
+                site = {**site, 'pid':identity['ProcessId'], 'listener_identity':identity}
+                remember_process('site', identity)
             deadline = time.monotonic() + args.timeout
             while True:
                 for component, process in started.items():
@@ -179,14 +256,7 @@ def simple_start(args, python, script):
                 if time.monotonic() >= deadline:
                     raise ValueError(f'startup_ready_timeout; existing services were not stopped; logs: {log}')
                 time.sleep(.2)
-            # Only refresh process receipts for the same already-activated pair.
-            # This is not source/environment activation or SDK certification.
-            if 'api' in started:
-                api['pid'] = started['api'].pid
-                api['listener_identity'] = observed['api']
-                boot['control'].atomic(data / 'startup-api-current.json', api)
-            if 'site' in started:
-                boot['control'].atomic(data / 'site-builds/current.json', site)
+            check_records()
     pending = (data / 'startup-maintenance.json').exists() or (data / 'startup/pending-switch.json').exists()
     if pending:
         print('[SAPBusinessAgents] Services are available; an earlier maintenance operation still needs recovery. No maintenance record was removed.', flush=True)
@@ -205,7 +275,10 @@ def main(argv=None):
     parser.add_argument('--root', required=True, type=Path)
     parser.add_argument('--port', type=int, default=8765)
     parser.add_argument('--site-port', type=int, default=4321)
-    parser.add_argument('--timeout', type=int, default=90)
+    # Full integrity verification can exceed 90 seconds on a cold Windows disk.
+    # Explicit maintenance still uses its frozen launcher's own default unless
+    # --timeout was supplied in argv; MCP drain limits are unchanged.
+    parser.add_argument('--timeout', type=int, default=300)
     parser.add_argument('--no-browser', action='store_true')
     parser.add_argument('--reuse-only', action='store_true')
     args, maintenance = parser.parse_known_args(argv)
@@ -223,6 +296,8 @@ def main(argv=None):
         raise ValueError('startup_bootstrap_arguments_invalid')
     # Explicit maintenance keeps its existing controlled implementation.
     environment = {**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'}
+    if '--restart' in maintenance and '--dev' not in maintenance:
+        environment.update(assistant_switches(args.root.resolve(), script))
     return subprocess.call([str(python), '-I', '-B', str(script), *argv], env=environment)
 
 

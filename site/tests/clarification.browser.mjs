@@ -52,7 +52,10 @@ try{
   });
   await page.goto('http://127.0.0.1:4339/');await page.addScriptTag({type:'module',content:js});
   await page.evaluate(([kind,locale])=>window.renderHost(kind,locale),[kind,locale]);
-  if(kind==='draft')await page.locator('.draft-assistant-toggle').click();else if(width<1200)await page.locator('.workflow-assistant-toggle').click();
+  if(kind==='draft'){
+    await page.locator('.draft-recovery').click();
+    await page.getByRole('button',{name:locale==='zh'?'答复原问题':'Answer original question',exact:true}).click();
+  }else if(width<1200)await page.locator('.workflow-assistant-toggle').click();
   const aside=page.locator(kind==='draft'?'.draft-assistant':'.workflow-assistant-v2');
   const input=aside.locator('textarea').last();await input.fill('unsent local text');
   const button=aside.getByRole('button',{name:locale==='zh'?'暂无法确认':"I don't know",exact:true});

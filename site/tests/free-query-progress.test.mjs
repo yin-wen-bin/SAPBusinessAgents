@@ -3,10 +3,13 @@ import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import {createContext, runInContext} from "node:vm";
 import ts from "typescript";
+import { matchingHandoff, attachHandoff } from "../src/lib/workAssistant.ts";
 
 const formSource = await readFile(new URL("../src/components/FreeQueryPanel.astro", import.meta.url), "utf8");
 const runSource = await readFile(new URL("../src/components/RunConsole.astro", import.meta.url), "utf8");
-const formScript = ts.transpileModule(formSource.match(/<script>([\s\S]*?)<\/script>/)[1].replace(/^\s*import .*free-query-lifecycle.mjs';/m, ''), {
+const formScript = ts.transpileModule(formSource.match(/<script>([\s\S]*?)<\/script>/)[1]
+  .replace(/^\s*import .*free-query-lifecycle.mjs';/m, '')
+  .replace(/^\s*import .*from '\.\.\/lib\/workAssistant';/m, ''), {
   compilerOptions: {target: ts.ScriptTarget.ES2022},
 }).outputText;
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -34,6 +37,7 @@ function formHarness(locale) {
   const window = {location: {search: "", href: ""},
     setInterval(fn, ms) {timers.set(++timerId, {fn, ms}); return timerId;}, clearInterval(id) {timers.delete(id);}};
   const context = createContext({window, document: {querySelectorAll: () => [panel]}, URLSearchParams,
+    matchingHandoff, attachHandoff,
     rememberQueryOwner: (run, session) => { window.savedOwner = {run, session}; },
     Date: class extends Date {static now() {return now;}},
     FormData: class {get(key) {return fields[key];}},

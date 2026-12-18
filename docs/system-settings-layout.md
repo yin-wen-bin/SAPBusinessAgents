@@ -1,19 +1,19 @@
 # System settings navigation / 系统配置导航
 
-Updated: 2026-10-20
+Updated 2026-12-12
 
 ## Scope
 
-This is a frontend presentation change, not a Runtime admission change. The settings page keeps its URL and uses `section=runtime|history` and `provider=<id>` for view state. Viewing a Provider is not selecting the system default.
+The settings page keeps its URL and uses `section=runtime|history` and `provider=<id>` for view state. Changing the system default requires a separate confirmed action.
 
-系统配置分为 AI Runtime 和查询历史。默认摘要来自接口实际保存值，不使用设计图示例。页面不再同时展开所有 SDK。
+系统配置分为 AI Runtime 和查询历史。列表显示默认环境、启停、站点、认证、已保存模型和版本。展开一行后，可以在原位调整账号、站点和模型。尚未保存的选择会保留在编辑区，列表摘要始终显示已保存的值。
 
-- Implemented, platform-supported SDKs appear in API order regardless of enablement. Unknown status keeps its prior grouping. The default remains discoverable when blocked.
-- Up to four direct tabs; beyond four, three tabs plus More. At 820px or narrower, use the labelled Runtime selector. Model IDs never become Provider tabs.
-- Account and model sections use two columns only when the content area is at least 760px. Maintenance and authentication details start collapsed; errors and pending authentication remain visible.
-- Tab/section/model selection is local viewing state. Status reread uses the existing GET. Installation/authentication checks, model checking/saving, enable/disable and default switching remain explicit actions with the existing backend rules.
-- Model catalogs load on first viewing of a supported Provider. Hidden panels retain inputs and disclosure state. Polling updates status without rebuilding unchanged forms. A changed binding blocks stale forms and asks the user to discard/recheck rather than silently applying them.
-- Query history retains its existing form and API. No public API, database, Runtime configuration or qualification algorithm was added.
+- The current default appears first on initial load. Remaining supported environments follow API order, including disabled ones. Other environments appear in a separate disclosure. An unknown status preserves prior grouping.
+- Use the environment name to expand or collapse one row. Arrow keys, Home and End move focus between names. Select an environment with Enter or Space. The same controls work on narrow screens.
+- Account and model sections sit side by side above 775px of available content width. Advanced maintenance and authentication details start collapsed. Pending authentication and action blockers stay visible.
+- Only an expanded, supported environment loads its model catalog. Codex shows its saved model's reasoning effort once that information has been read. The refresh control in the row requests display data. Authentication, model checks, catalog refresh, saves and SDK updates require explicit actions.
+- Collapsing a row preserves draft values. Cancel restores the selection without saving. Changed bindings block stale inputs until the user discards and reloads them. The existing backend remains responsible for admission and mutation checks.
+- Query history retains its form and API.
 
 ## Implementation boundaries
 
@@ -31,4 +31,4 @@ Use the existing frontend tests plus `settings-navigation.browser.mjs`, `runtime
 
 The qualification fixture supplies `business_evaluation.required_operation_count`, as the existing UI already reads the API's dynamic denominator. This does not change production qualification rules.
 
-Deploy only through the existing `Start-SAPBusinessAgents.ps1 -RestartSiteOnly -PreserveSiteBuilds -NoBrowser` path after an isolated build and predeployment checks. Retain the previous build. Verify API process identity and protected-state digests before and after; inspect the live page through GET-only actions. Do not run authentication/model checks as a deployment smoke test.
+Use the controlled site release process for a newly built frontend and retain the previous build. The launcher option `-RestartSiteOnly` restarts the active frontend. See [startup and activation](startup-and-activation.md). Verify API process identity and protected-state digests before and after the switch. Inspect the live page through GET-only actions without running authentication or model checks.

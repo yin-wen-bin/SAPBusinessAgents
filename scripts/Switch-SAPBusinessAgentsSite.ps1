@@ -7,6 +7,9 @@ param(
     [Parameter(Mandatory = $true)] [string]$ExpectedModule,
     [Parameter(Mandatory = $true)] [string]$ResultPath,
     [string]$ApiUrl = "",
+    [string]$ExpectedBaseFingerprint = "",
+    [string]$PublicationRoot = "",
+    [string]$ExpectedPublicationCommit = "",
     [ValidateSet("active", "inactive")] [string]$ExpectedLifecycleState = "active",
     [ValidateRange(1, 65535)] [int]$SitePort = 4321
 )
@@ -242,6 +245,19 @@ try {
         if ($current.PSObject.Properties.Name -contains "pid" -and $null -ne $current.pid) {
             $oldPointerPid = [int]$current.pid
         }
+    }
+    if ($ExpectedBaseFingerprint -or $PublicationRoot -or $ExpectedPublicationCommit) {
+        if ($oldFingerprint -ne $ExpectedBaseFingerprint -or -not $PublicationRoot -or -not $ExpectedPublicationCommit) {
+            throw "site_publication_base_changed"
+        }
+        $actualHead = & git -C $PublicationRoot rev-parse HEAD
+        if ($LASTEXITCODE -ne 0 -or $actualHead -ne $ExpectedPublicationCommit) { throw "git_publication_base_changed" }
+        $branch = & git -C $PublicationRoot branch --show-current
+        if ($LASTEXITCODE -ne 0 -or $branch -ne "main") { throw "git_main_required" }
+        $dirt = & git -C $PublicationRoot status --porcelain --untracked-files=all
+        if ($LASTEXITCODE -ne 0 -or $dirt) { throw "git_worktree_dirty" }
+        $servedBase = Invoke-RestMethod -Uri "http://127.0.0.1:$SitePort/sapba-build.json" -TimeoutSec 2 -MaximumRedirection 0
+        if ($servedBase.fingerprint -ne $ExpectedBaseFingerprint) { throw "site_publication_base_changed" }
     }
     if (Stop-ManagedPreview) {
         $oldPid = $null

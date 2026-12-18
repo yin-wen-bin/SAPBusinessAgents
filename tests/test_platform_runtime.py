@@ -2558,7 +2558,7 @@ def test_free_query_rejects_codex_write_plan_before_sap(tmp_path: Path) -> None:
         assert embedded.executed_plans == []
 
 
-def test_validated_free_query_creates_isolated_agent_draft(tmp_path: Path) -> None:
+def test_free_query_without_business_receipt_creates_review_only_draft(tmp_path: Path) -> None:
     app = create_app(_settings(tmp_path), planner=FakePlanner(), embedded_provider=FakeEmbeddedProvider())
     with TestClient(app) as client:
         response = client.post(
@@ -2570,8 +2570,14 @@ def test_validated_free_query_creates_isolated_agent_draft(tmp_path: Path) -> No
         )
         assert draft_response.status_code == 201
         draft = draft_response.json()
-        assert draft["status"] == "validated"
+        assert draft["status"] == "needs_review"
+        assert draft["validation"]["review_required"] and not draft["validation"]["valid"]
         manifest = json.loads((Path(draft["path"]) / "agent.json").read_text(encoding="utf-8"))
+        conversion = manifest["authoring"]["conversion"]
+        assert conversion["status"] == "needs_review"
+        assert "conversion_unverified_source" in {gap["code"] for gap in conversion["gaps"]}
+        assert manifest["validation"] == {"verdict": "NOT_TESTED", "executable": False}
+        assert all(step["operation"] != "replay_verified_query_v1" for step in manifest["execution"]["steps"])
         assert manifest["schemaVersion"] == 2
         assert manifest["module"] == "MM"
         assert manifest["sapModules"] == ["Common"]

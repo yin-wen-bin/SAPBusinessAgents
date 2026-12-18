@@ -261,6 +261,8 @@ def test_engine_pause_display_and_atomic_input_requeue_use_the_same_clock(case, 
         normalizer=SimpleNamespace(strip_text=lambda x: x.strip()))
     # Exercise the real coordinator forwarding boundary, not the store substitute.
     owner._set_progress = RunCoordinator._set_progress.__get__(owner, RunCoordinator)
+    owner._verify_answer_binding = RunCoordinator._verify_answer_binding.__get__(owner, RunCoordinator)
+    owner.planner = SimpleNamespace(manager=None)  # No production authentication adapter in the clock fixture.
     execute = RunCoordinator._execute_free_query_harness if provider == "codex" else RunCoordinator._execute_workbuddy_harness
     asyncio.run(execute(owner, c.run))
     progress = c.store.get_run(c.run).progress

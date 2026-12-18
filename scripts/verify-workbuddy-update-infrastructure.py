@@ -17,7 +17,9 @@ if __name__=='__main__':
     environment={**os.environ,'PYTHONDONTWRITEBYTECODE':'1'}
     # -I keeps the installer/CLI environment out; pytest supplies only frozen source roots.
     command=[sys.executable,'-I','-B','-m','pytest','-q','-p','no:cacheprovider',
-        '-c',str(root/'pyproject.toml'),'-o',f'pythonpath={root} {root / "src"}',
+        # pytest parses path overrides using shlex; Windows backslashes would
+        # be consumed as escapes and silently fall back to the editable tree.
+        '-c',str(root/'pyproject.toml'),'-o',f'pythonpath={root.as_posix()} {(root / "src").as_posix()}',
         '--basetemp',str(out/'temporary'),'--junitxml',str(out/'results.xml')]
     result=subprocess.run(command+[str(root/check) for check in checks],cwd=root,env=environment,
         stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=280,

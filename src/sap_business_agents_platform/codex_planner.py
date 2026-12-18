@@ -313,10 +313,12 @@ class CodexPlanner(SharedPlanner):
         return bool(proc.poll() is not None and start is not None and start.done() and not start.cancelled()
                     and cleanup is not None and cleanup.done())
 
-    async def _native_agent_feedback(self, codex: Any, prompt: str, package: dict[str, Any], thread_id: str | None, isolated: str, *, tool_workspace: Any = None, explain_only: bool = False, image_inputs: list[str] | None = None):
+    async def _native_agent_feedback(self, codex: Any, prompt: str, package: dict[str, Any], thread_id: str | None, isolated: str, *, tool_workspace: Any = None, explain_only: bool = False, image_inputs: list[str] | None = None, trial_review: bool = False):
         from openai_codex import ApprovalMode, Sandbox
 
         full_access = bool(tool_workspace and getattr(tool_workspace, "full_access", False))
+        if trial_review and (tool_workspace or thread_id or image_inputs):
+            raise ValueError("trial_review_context_invalid")
         if full_access:
             thread = await codex.thread_start(
                 cwd=isolated, sandbox=Sandbox.full_access, approval_mode=ApprovalMode.deny_all,
@@ -345,7 +347,8 @@ class CodexPlanner(SharedPlanner):
                 approval_mode=ApprovalMode.deny_all, model=self.model,
                 service_name="sap_business_agents_agent_authoring",
                 developer_instructions=(
-                    ("Explain only the supplied saved Agent definition and existing evidence. "
+                    ("Review only the saved trial against its draft. Propose changes as data only, never apply them. "
+                     if trial_review else "Explain only the supplied saved Agent definition and existing evidence. "
                      "Return reply or clarify and never propose or apply package changes. "
                      if explain_only else
                      "Revise only the supplied isolated Agent package. ")
@@ -359,9 +362,19 @@ class CodexPlanner(SharedPlanner):
             prompt_input: Any = [TextInput(prompt), *[ImageInput(url=value) for value in image_inputs]]
         else:
             prompt_input = prompt
-        result = await thread.run(prompt_input, output_schema=AGENT_FEEDBACK_OUTPUT_SCHEMA, effort=self.reasoning_effort, **turn_options)
+        from .trial_review import SCHEMA as TRIAL_REVIEW_SCHEMA
+        schema = TRIAL_REVIEW_SCHEMA if trial_review else AGENT_FEEDBACK_OUTPUT_SCHEMA
+        # The pinned SDK's run() turns a failed terminal into RuntimeError(message)
+        # and discards codexErrorInfo. Use the same collector with our existing
+        # safe terminal observer when a native turn stream is available.
+        from .codex_driver import observed_role_run
+        options = dict(output_schema=schema, effort=self.reasoning_effort, **turn_options)
+        if callable(getattr(thread, "turn", None)):
+            result = await observed_role_run(thread, prompt_input, observe_context_window=True, **options)
+        else:
+            result = await thread.run(prompt_input, **options)
         from .runtime_diagnostics import checked_output
-        raw = checked_output(result.final_response, AGENT_FEEDBACK_OUTPUT_SCHEMA,
+        raw = checked_output(result.final_response, schema,
                              operation="review_agent_feedback", output_format="native_json_schema")
         return raw, thread.id
 

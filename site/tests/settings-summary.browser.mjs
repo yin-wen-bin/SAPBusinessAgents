@@ -50,6 +50,8 @@ try {
   assert.match(await card.innerText(),locale==='zh'?/上次兼容通过/:/Last confirmed compatible/);
   await picker.selectOption('sdk-b');await picker.focus();
   await page.evaluate(()=>{window.keptPicker=document.querySelector('[data-provider-panel="workbuddy"] .sdk-model-section .sdk-model-picker select');window.fixture.phase='ready';});
+  // An idle, stale summary is refreshed explicitly, preserving picker focus.
+  await page.locator('[data-environment=workbuddy] [data-reread]').evaluate(button=>button.click());
   await page.waitForFunction(()=>document.querySelector('[data-provider-panel="workbuddy"]')?.innerText.includes('显示已保存目录') || document.querySelector('[data-provider-panel="workbuddy"]')?.innerText.includes('Showing the saved catalog'));
   assert.equal(await picker.inputValue(),'sdk-b');
   assert.equal(await page.evaluate(()=>window.keptPicker===document.querySelector('[data-provider-panel="workbuddy"] .sdk-model-section .sdk-model-picker select')),true);

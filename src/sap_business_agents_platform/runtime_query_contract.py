@@ -222,6 +222,23 @@ LABELS = {"purchase_order": r"采购订单(?:号)?|purchase\s+order|\bPO\b",
           "company_code": r"公司代码|company\s+code", "supplier": r"供应商|supplier"}
 
 
+_STOCK_CODE = r"(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9][A-Za-z0-9_-]{1,39}"
+_STOCK_QUESTION = re.compile(
+    rf"(?:请帮我|帮我|请|麻烦)?\s*(?:查询|查一下|查看|查|统计|请问)?\s*"
+    rf"(?P<zh>{_STOCK_CODE})\s*(?:当前|现在|目前)?的?\s*(?:当前|现有|全部|所有)?库存"
+    r"(?:记录)?(?:数量|总量|合计|总数)?(?:是?多少|有多少|是多少|是多少件)?"
+    rf"|(?:what(?:'s| is) (?:the )?|show (?:me )?)?(?:current |total |all )?(?:stock|inventory)"
+    rf"(?: quantity)? (?:for|of) (?P<en>{_STOCK_CODE})"
+    rf"|(?P<short>{_STOCK_CODE}) (?:current |total )?(?:stock|inventory)", re.I)
+
+
+def stock_material(query):
+    """A single stock subject in user text, never a value copied from a proposed filter."""
+    first = query.split("\nAdditional user information / 用户补充：", 1)[0]
+    match = _STOCK_QUESTION.fullmatch(first.strip().rstrip("?？。!！.").strip())
+    return next((s for s in match.groups() if s), None) if match else None
+
+
 class ReadScope:
     """Frozen explicit scope; bounded joins derive only from scoped evidence."""
     def __init__(self, query, supplied=None):
@@ -236,6 +253,7 @@ class ReadScope:
                 except ValueError:
                     self.unresolved = True
                     reject("runtime_scope_input_invalid")
+        implicit = stock_material(query)
         for name, label in LABELS.items():
             match = re.search(r"(?:" + label + r")[\s:=：\"']*([A-Za-z0-9][A-Za-z0-9_-]*[0-9][A-Za-z0-9_-]*)", query, re.I)
             if match:
@@ -248,6 +266,11 @@ class ReadScope:
             self.unresolved = True
             self.input_issues.append({"code": code, "path": "/input" + ("/" + safe if safe else ""),
                                       "constraint": "scope_input", **({"input_field": safe} if safe else {})})
+        if implicit:
+            if any(str(inputs[k]) != implicit for k in ("material", "Material") if k in inputs):
+                input_issue("material", "runtime_scope_material_conflict")
+            elif "Material" not in inputs:
+                inputs["material"] = implicit
         for name, value in inputs.items():
             if name == 'answer_scope':
                 from .report_scope import confirmed_scope
@@ -407,7 +430,7 @@ class ReadScope:
     def check(self, plan):
         candidates = plans(plan)
         self.require_resolved()
-        if not self.constraints and not self.bounds:
+        if not self.constraints and not self.bounds and not self.answer_filters:
             return  # Unconstrained questions still use Provider/budget bounds.
         scoped_steps = {}
         for step in candidates:
@@ -429,6 +452,8 @@ class ReadScope:
                     reject('runtime_query_scope_rejected', '/filters', issues=[{
                         'code':'runtime_query_scope_rejected', 'path':'/filters', 'constraint':'scope',
                         'scope_issue':'confirmed_answer_filter_required', 'required_fields':[expected['field']]}])
+            if not self.constraints and not self.bounds and self.answer_filters:
+                continue  # Each explicit answer filter was checked against authoritative metadata above.
             if not self.constraints and self.bounds and fields is not None and any(set(b["fields"]).intersection(fields) for b in self.bounds):
                 continue
             filters = step.get("filters") or []

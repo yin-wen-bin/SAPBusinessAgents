@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+import re
 import stat
 import time
 import uuid
@@ -113,28 +114,83 @@ def pending(root, *, scope=None, owned_dispatch=None):
     return list(observed.values())
 
 
-def write(path, value, *, deadline=None, new=False):
+def _same_attempt(prior, value):
+    """All job writers must own the attempt, including spawn-boundary updates."""
+    from .workbuddy_environment import WorkBuddyError
+    if any(prior.get(key) != value.get(key) for key in
+           ('protocol', 'task_id', 'attempt_id', 'operation', 'environment_digest', 'runtime_digest', 'deadline')):
+        raise WorkBuddyError('workbuddy_attempt_mismatch')
+
+
+def _resume_archive(root, path, prior, raw, value, resume):
+    from .workbuddy_environment import WorkBuddyError, digest
+    request_id = resume.get('input_request_id') if isinstance(resume, dict) else None
+    generation = resume.get('generation') if isinstance(resume, dict) else None
+    if (not isinstance(request_id, str) or not re.fullmatch(r'input_[a-f0-9]{32}', request_id)
+            or type(generation) is not int or generation < 1
+            or prior.get('status') != 'interrupted' or prior.get('cleanup_complete') is not True
+            or prior.get('control_event') != 'waiting_input' or prior.get('failure_code') != 'runtime_input_requested'
+            or prior.get('input_request_id') != request_id
+            or (prior.get('input_resume') or {}).get('input_request_id') == request_id
+            or value.get('operation') != 'free_query'
+            or any(prior.get(key) != value.get(key) for key in
+                   ('protocol', 'task_id', 'operation', 'environment_digest', 'runtime_digest'))
+            or not re.fullmatch(r'[a-f0-9]{32}', str(prior.get('attempt_id', '')))
+            or prior.get('attempt_id') == value.get('attempt_id')):
+        raise WorkBuddyError('workbuddy_task_busy')
+    directory = root / 'job-attempts' / digest(value['task_id'])
+    archive = directory / (prior['attempt_id'] + '.json')
+    # Never follow a substituted directory or overwrite an existing attempt.
+    if any(_linked(item) for item in (directory.parent, directory, archive)):
+        raise WorkBuddyError('workbuddy_resume_archive_invalid')
+    directory.mkdir(parents=True, exist_ok=True)
+    if any(_linked(item) for item in (directory.parent, directory, archive)):
+        raise WorkBuddyError('workbuddy_resume_archive_invalid')
+    if archive.exists() and (not archive.is_file() or archive.read_bytes() != raw):
+        raise WorkBuddyError('workbuddy_resume_archive_invalid')
+    return archive, {'input_request_id': request_id, 'generation': generation,
+        'parent_attempt_id': prior['attempt_id'], 'parent_record_sha256': hashlib.sha256(raw).hexdigest(),
+        'parent_record_path': archive.relative_to(root).as_posix()}
+
+
+def write(path, value, *, deadline=None, new=False, input_resume=None):
     from .workbuddy_environment import _atomic_json_owned, digest, WorkBuddyError
     path = Path(path)
     root = path.parent.parent
+    if input_resume is not None:
+        if completed_job_path(root, value.get('task_id')) != path:
+            raise WorkBuddyError('workbuddy_resume_archive_invalid')
+        _import_coordination_paths(root)
     path.parent.mkdir(parents=True, exist_ok=True)
     with record_lock(_path(root), deadline=deadline):
         index = _load(root)
         if path.name != digest(value.get('task_id')) + '.json':
             _error()
         with record_lock(path, deadline=deadline):
+            archive = None
             if new and path.exists():
-                raise WorkBuddyError('workbuddy_task_busy')
+                if input_resume is None or path.name in index['entries']:
+                    raise WorkBuddyError('workbuddy_task_busy')
+                raw = path.read_bytes()
+                prior = json.loads(raw)
+                archive, continuation = _resume_archive(root, path, prior, raw, value, input_resume)
+                value['input_resume'] = continuation
+            elif new and input_resume is not None:
+                # A consumed answer cannot create an unrelated first attempt.
+                raise WorkBuddyError('workbuddy_resume_source_missing')
             if not new and not path.exists():
                 _error()
-            if path.exists():
+            if path.exists() and not new:
                 prior = json.loads(path.read_bytes())
+                _same_attempt(prior, value)
                 if prior.get('status') not in ACTIVE and prior.get('cleanup_complete') is True:
                     if value.get('status') in ACTIVE or value.get('cleanup_complete') is not True:
                         raise WorkBuddyError('workbuddy_job_already_closed')
             # Fail closed on a crash/write failure at either boundary.
             index.update(dirty=path.name, revision=index['revision'] + 1)
             _store(root, index, deadline=deadline)
+            if archive is not None and not archive.exists():
+                _atomic_bytes_owned(archive, raw, deadline=deadline)
             _atomic_json_owned(path, value, deadline=deadline)
             if value.get('status') in ACTIVE or value.get('cleanup_complete') is not True:
                 if value.get('status') not in ACTIVE:
@@ -266,16 +322,20 @@ def import_completed_job(root, raw_bytes, expected_task_id, expected_sha256, *, 
             return 'created'
 
 
-def claim(root, binding, *, deadline):
+def claim(root, binding, *, deadline, input_resume=None):
     """Durable claim precedes process creation. No model/SAP activity here."""
-    from .workbuddy_environment import digest
+    from .workbuddy_environment import digest, WorkBuddyError
     from .workbuddy_job import process_identity
     if not enabled(root):
+        if input_resume is not None:
+            raise WorkBuddyError('workbuddy_resume_index_required')
         return
     record = {**binding, 'status': 'dispatching', 'cleanup_complete': False,
               'dispatch_phase': 'claimed',
               'dispatch_owner_pid': os.getpid(), 'dispatch_owner_identity': process_identity(os.getpid())}
-    write(Path(root) / 'jobs' / (digest(binding['task_id']) + '.json'), record, deadline=deadline, new=True)
+    write(Path(root) / 'jobs' / (digest(binding['task_id']) + '.json'), record,
+          deadline=deadline, new=True, input_resume=input_resume)
+    return record.get('input_resume')
 
 
 def spawning(root, binding, *, deadline):
@@ -285,6 +345,7 @@ def spawning(root, binding, *, deadline):
         return
     path = Path(root) / 'jobs' / (digest(binding['task_id']) + '.json')
     record = read_record(path)
+    _same_attempt(record, binding)
     record['dispatch_phase'] = 'spawning'
     write(path, record, deadline=deadline)
 
@@ -297,6 +358,7 @@ def owned(root, binding, pid, birth, *, deadline):
         raise WorkBuddyError('workbuddy_process_identity_unknown')
     path = Path(root) / 'jobs' / (digest(binding['task_id']) + '.json')
     record = read_record(path)
+    _same_attempt(record, binding)
     record.update(dispatch_phase='owned', pid=pid, process_identity=birth)
     write(path, record, deadline=deadline)
 

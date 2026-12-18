@@ -44,10 +44,15 @@ INFRASTRUCTURE_FILES += ('workbuddy_auth_context.py', 'runtime_authentication.py
 INFRASTRUCTURE_FILES += ('workbuddy_auth_recovery.py', 'runtime.py', 'plugins.py')
 INFRASTRUCTURE_FILES += ('workbuddy_job_index.py',)
 INFRASTRUCTURE_FILES += ('runtime_capacity.py',)
-INFRASTRUCTURE_FILES += ('runtime_legacy_protocol.py', 'runtime_terminal_contract.py', 'runtime_report_convergence.py', 'runtime_report_contract.py')
+INFRASTRUCTURE_FILES += ('runtime_legacy_protocol.py', 'runtime_terminal_contract.py', 'runtime_report_convergence.py',
+                         'runtime_report_contract.py', 'runtime_report_delivery.py')
 INFRASTRUCTURE_FILES += ('runtime_strict_schema.py', 'runtime_harness.py')
 INFRASTRUCTURE_FILES += ('runtime_query_clock.py',)
 INFRASTRUCTURE_FILES += ('runtime_clarification.py', 'agent_feedback_context.py', 'database.py')
+# The bounded MCP adapter chooses the worker mode and opens the native session.
+# Bind it here as well as in the operation manifest: quality records do not gate
+# dispatch. Neither the Codex adapter nor business tools are WorkBuddy transport.
+INFRASTRUCTURE_FILES += ('work_assistant_runtime.py', 'work_assistant_workbuddy.py')
 
 
 def manifest(names, root=None):

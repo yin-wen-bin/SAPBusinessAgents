@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -8,6 +9,32 @@ from dotenv import load_dotenv
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+
+
+class PublicationInfrastructureError(RuntimeError):
+    def __init__(self, message: str, *, code: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def validate_publication_root(development: Path, official: Path) -> None:
+    """One check for both the standalone frozen launcher and the API. No package imports."""
+    def git(root, *args):
+        result = subprocess.run(["git", "--no-optional-locks", "-C", str(root), *args],
+                                capture_output=True, text=True, check=False)
+        if result.returncode:
+            raise PublicationInfrastructureError("Cannot verify the configured publication worktree.", code="publication_root_invalid")
+        return result.stdout.strip()
+
+    dev, root = development.resolve(), official.resolve()
+    if (not official.is_absolute() or official != root or dev == root or dev in root.parents or root in dev.parents
+            or not root.is_dir() or not (root / ".git").is_file()
+            or Path(git(root, "rev-parse", "--show-toplevel")).resolve() != root
+            or Path(git(dev, "rev-parse", "--show-toplevel")).resolve() != dev
+            or Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+            != Path(git(dev, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+            or git(root, "branch", "--show-current") != "main"):
+        raise PublicationInfrastructureError("Expected the separate main worktree of this repository.", code="publication_root_invalid")
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +92,24 @@ class Settings:
     # Always true for the local product runtime. Tests and the in-process live
     # acceptance campaign may construct Settings with this disabled explicitly.
     enforce_agent_acceptance: bool = True
+    # Opt-in at the separately authorised cutover. Never redirect credentials,
+    # app code, draft storage or the data directory to this linked worktree.
+    publication_root: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.publication_root is not None:
+            validate_publication_root(self.repository_root, self.publication_root)
+        else:
+            # The original checkout owns .git. Once it releases main for the official
+            # worktree, losing the setting must not silently turn it into a publisher.
+            head = self.repository_root / ".git/HEAD"
+            if head.is_file() and head.read_bytes().strip() == b"ref: refs/heads/codex/development":
+                raise PublicationInfrastructureError("The development checkout requires an explicit publication root.",
+                                                     code="publication_root_required")
+
+    @property
+    def catalog_root(self) -> Path:
+        return self.publication_root if self.publication_root is not None else self.repository_root
 
     @property
     def database_path(self) -> Path:
@@ -144,6 +189,7 @@ class Settings:
         timeout_ms = max(1000, int(os.getenv("SAP_ODATA_TIMEOUT_MS", "60000")))
         return cls(
             repository_root=root,
+            publication_root=Path(os.environ["SAPBA_PUBLICATION_ROOT"]) if "SAPBA_PUBLICATION_ROOT" in os.environ else None,
             data_root=data_root,
             runtime_state_root=Path(os.environ["SAPBA_RUNTIME_STATE_ROOT"]).resolve() if os.getenv("SAPBA_RUNTIME_STATE_ROOT") else None,
             draft_root=draft_root,

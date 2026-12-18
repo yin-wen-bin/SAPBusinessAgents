@@ -3,6 +3,7 @@ import { Play, ShieldCheck } from "@lucide/astro";
 import type { AgentDefinition, Locale } from "../lib/types";
 import { runPath } from "../lib/urls";
 import { publicBranchRequirements, publicInput } from "../lib/agentDraft";
+import { isTrialReviewMode, validTrialReviewReceipt } from "../../scripts/agent-presentation.mjs";
 
 interface Props { locale: Locale; agent: AgentDefinition }
 const { locale, agent } = Astro.props;
@@ -10,11 +11,13 @@ const execution = agent.execution;
 const publicRequired = execution ? publicBranchRequirements(execution.inputSchema).required : [];
 const deterministicRuntimeAccepted = agent.validation?.acceptanceMode === "deterministic_runtime"
   && agent.validation?.freeQueryComparison === "NOT_TESTED";
+const reviewed = isTrialReviewMode(agent.validation?.acceptanceMode);
+const reviewAccepted = agent.validation && validTrialReviewReceipt(agent.validation);
 const executable = Boolean(
   agent.validation?.verdict === "PASS"
   && agent.validation?.executable === true
-  && (agent.validation?.freeQueryComparison === "MATCH" || deterministicRuntimeAccepted)
-  && agent.validation?.fixedAgentComparison === "MATCH"
+  && (reviewed ? reviewAccepted : (agent.validation?.freeQueryComparison === "MATCH" || deterministicRuntimeAccepted)
+  && agent.validation?.fixedAgentComparison === "MATCH")
 );
 const base = import.meta.env.BASE_URL;
 const apiBase = import.meta.env.PUBLIC_SAPBA_API_URL || "http://127.0.0.1:8765";

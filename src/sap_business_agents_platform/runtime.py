@@ -277,6 +277,25 @@ class RuntimeRouter:
         auth = getattr(self.manager, "authentication_service", None)
         return auth.bind(selected, snapshot) if auth else snapshot
 
+    def trial_review_snapshot(self):
+        # New review only. A draft's author or a surrounding pinned operation
+        # does not choose the reviewer. Do not fall back if selection races.
+        provider = self.manager.default_provider_id
+        revision = self.manager.configuration_revision
+        if not provider:
+            raise RuntimeUnavailableError("No default Runtime is configured.", code="runtime_default_not_configured")
+        if provider == "workbuddy":
+            from .acceptance_runtime import resolve_acceptance_runtime
+            snapshot = resolve_acceptance_runtime(self.manager)
+        elif provider == "codex":
+            snapshot = self.snapshot(provider)
+        else:
+            raise RuntimeUnavailableError("Unsupported review Runtime.", code="trial_review_runtime_required")
+        if (snapshot.get("provider_id") != provider or self.manager.default_provider_id != provider
+                or self.manager.configuration_revision != revision):
+            raise RuntimeUnavailableError("The review Runtime changed.", code="trial_review_runtime_changed")
+        return snapshot
+
     def prepare_admission(self, request):
         from .runtime_admission import PreparedRuntime
         request.check_deadline()

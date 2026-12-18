@@ -51,17 +51,18 @@ def annotate_role_error(error, phase, operation=None):
                 operation=operation, phase="role_initialization")
 
 
-async def observed_role_run(native, prompt, **options):
-    """Observe the role stream using the pinned SDK's unchanged result collector.
+async def observed_role_run(native, prompt, *, observe_context_window=False, interrupt_on_cancel=False, **options):
+    """Observe a native stream using the pinned SDK's unchanged result collector.
 
     AsyncThread.run delegates to turn(...).run(). Use exactly its turn arguments
     and collector, adding only a safe observer; do not reimplement SDK results.
-    Other operations continue to call native.run unchanged.
+    A usage event for this exact draft turn can explain an upstream rejection;
+    never treat another turn's window as the next request's capacity.
     """
     from openai_codex._run import _collect_async_turn_result
     from .runtime_stage import record_stage_progress
     observed = {"message_count": 0, "assistant_message_count": 0, "terminal_result_received": False}
-    stream = None
+    stream = handle = None
     try:
         record_stage_progress({"native_phase": "turn_start"})
         handle = await native.turn(prompt, **options)
@@ -71,6 +72,12 @@ async def observed_role_run(native, prompt, **options):
             async for event in stream:
                 observed["message_count"] += 1
                 payload = event.payload
+                if (observe_context_window and event.method == "thread/tokenUsage/updated"
+                        and getattr(payload, "thread_id", None) == native.id
+                        and getattr(payload, "turn_id", None) == handle.id):
+                    window = getattr(getattr(payload, "token_usage", None), "model_context_window", None)
+                    if type(window) is int and window > 0:
+                        observed["window_tokens"] = window
                 if event.method == "item/completed":
                     item = getattr(payload, "item", None)
                     item = getattr(item, "root", item)
@@ -102,6 +109,11 @@ async def observed_role_run(native, prompt, **options):
             error.detail = observed
             raise error
         return result
+    except asyncio.CancelledError:
+        if interrupt_on_cancel and handle is not None:
+            from .harness import _best_effort_interrupt
+            await _best_effort_interrupt(handle)
+        raise
     except Exception as error:
         error.detail = {**dict(getattr(error, "detail", {}) or {}), **native_failure_detail(error, observed)}
         raise
@@ -177,8 +189,10 @@ class CodexSDKDriver:
             from .authoring_harness import AuthoringHarnessError
             raise AuthoringHarnessError("agent_harness_policy_invalid")
         full = policy == FULL_ACCESS_POLICY
-        return {"workspace": policy is not None, "full_access": full,
-                "mode": "full_access" if full else "isolated_tools", "directory": "authoring-harness"}
+        use_files = intent == "revise" and policy is not None
+        return {"workspace": use_files, "full_access": full and use_files,
+                "package_in_files": use_files,
+                "mode": "full_access" if full and use_files else "isolated_tools", "directory": "authoring-harness"}
 
     @asynccontextmanager
     async def feedback_session(self, *, workspace, cwd, operation_id, profile, tool_session):
@@ -186,7 +200,17 @@ class CodexSDKDriver:
         from .runtime_contract import remaining_budget, cleanup_scope, cleanup_deadline, RuntimeContractError
         import time
         owner = self.owner
-        client = _tool_authoring_codex(workspace, full_access=profile["full_access"]) if workspace else _agent_authoring_codex(cwd)
+        if profile.get("work_native"):
+            if workspace is not None or tool_session is not None or profile["full_access"]:
+                raise RuntimeContractError("work_assistant_context_invalid")
+            from .workflow_context_boundary import context_client, attest_context_client
+            client = context_client(cwd)
+            attest_context_client(client)
+            if "public_research" in profile:
+                from .work_assistant_codex import configure_research
+                configure_research(client, profile["public_research"])
+        else:
+            client = _tool_authoring_codex(workspace, full_access=profile["full_access"]) if workspace else _agent_authoring_codex(cwd)
         if tool_session:
             client = _with_authoring_mcp(client, tool_session)
         key = operation_id or f"local-{id(client)}"
@@ -217,7 +241,10 @@ class CodexSDKDriver:
                 close = asyncio.create_task(owner._close_authoring_client(key, state))
                 state["cleanup"] = close
                 done, _ = await asyncio.wait({close}, timeout=max(0, cleanup_deadline() - time.monotonic()))
-                confirmed = bool(done and key in owner._closed_authoring_operations)
+                # A general work turn reuses its owner across sequential SDK
+                # steps. A previous step's close receipt is not proof for this client.
+                confirmed = bool(done and key in owner._closed_authoring_operations
+                                 and owner._authoring_clients.get(key) is not state)
                 if not confirmed:
                     close.add_done_callback(lambda task: None if task.cancelled() else task.exception())
                     if primary is None:
@@ -226,7 +253,8 @@ class CodexSDKDriver:
 
     async def feedback_turn(self, session, prompt, *, cwd, workspace, thread_id, intent, image_inputs):
         return await self.owner._native_agent_feedback(session["native"], prompt, {}, thread_id, str(cwd),
-            tool_workspace=workspace, explain_only=intent == "explain", image_inputs=image_inputs)
+            tool_workspace=workspace, explain_only=intent == "explain", image_inputs=image_inputs,
+            **({"trial_review": True} if intent == "review_trial" else {}))
 
     def feedback_metadata(self, result, workspace, profile):
         if profile["full_access"]:
@@ -506,6 +534,8 @@ class CodexHarnessDriver:
         web_search_count = 0
         broker_tools = None
         instructions = request.instructions or ''
+        transport_instructions = ('' if (context.get("report_contract") or {}).get("delivery_protocol")
+                                  else native_contract.instructions())
         self.store.append_event(
             run_id,
             "harness_started",
@@ -538,7 +568,7 @@ class CodexHarnessDriver:
                     thread = await codex.thread_resume(
                         thread_id,
                         approval_mode=_approval_mode(),
-                        developer_instructions=instructions + native_contract.instructions(),
+                        developer_instructions=instructions + transport_instructions,
                         cwd=str(workspace),
                         model=model,
                         sandbox=_sandbox(full_access=full_access),
@@ -546,7 +576,7 @@ class CodexHarnessDriver:
                 else:
                     thread = await codex.thread_start(
                         approval_mode=_approval_mode(),
-                        developer_instructions=instructions + native_contract.instructions(),
+                        developer_instructions=instructions + transport_instructions,
                         cwd=str(workspace),
                         model=model,
                         sandbox=_sandbox(full_access=full_access),
@@ -559,7 +589,8 @@ class CodexHarnessDriver:
                     effort=reasoning_effort,
                     approval_mode=_approval_mode(),
                     model=model,
-                    output_schema=native_contract.schema,
+                    **({} if (context.get("report_contract") or {}).get("delivery_protocol")
+                       else {"output_schema": native_contract.schema}),
                     sandbox=_sandbox(full_access=full_access),
                 )
                 self._active_turns[run_id] = turn
@@ -578,7 +609,8 @@ class CodexHarnessDriver:
                 completed_from_validated_report = False
                 context["native_complete"] = False
                 async for event in _stream_with_timeout(
-                    turn.stream(), max(0, self.broker.budget_snapshot(run_id)["hard_limit_seconds"] - self.broker._elapsed_seconds(run_id))
+                    turn.stream(), max(0, self.broker.budget_snapshot(run_id)["hard_limit_seconds"] - self.broker._elapsed_seconds(run_id)),
+                    **({"handoff_monitor": deadline_monitor} if (context.get("report_contract") or {}).get("delivery_protocol") else {})
                 ):
                     item_type, item = _event_item(event)
                     from .runtime_input_control import pending, InputPause
@@ -600,6 +632,8 @@ class CodexHarnessDriver:
                                 error.detail.update(phase='output_contract', provider_id='codex', native_code=turn_error[0])
                                 raise error
                             raise RuntimeError(f"{turn_error[0]}:{turn_error[1]}")
+                        if (context.get("report_contract") or {}).get("delivery_protocol"):
+                            await report_tool_completed(self, run_id, turn)
                     custom_kind, custom_topic = _custom_tool_kind(item, full_access=full_access)
                     if custom_kind == "forbidden":
                         await _best_effort_interrupt(turn)
@@ -691,6 +725,10 @@ class CodexHarnessDriver:
                 from .runtime_input_control import pending, InputPause
                 if pending(self.store, run_id):
                     raise InputPause()
+                if (context.get("report_contract") or {}).get("delivery_protocol"):
+                    from .runtime_contract import RuntimeContractError
+                    await report_tool_completed(self, run_id, turn)
+                    raise RuntimeContractError("report_final_submission_missing")
                 self.store.append_event(
                     run_id,
                     (

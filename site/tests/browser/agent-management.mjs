@@ -40,7 +40,7 @@ try {
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
       await page.screenshot({ path: `${output}/${locale}-${width}.png` });
       await page.locator(".agent-list-actions button").first().click();
-      await page.getByRole("button", { name: locale === "zh" ? "返回目录" : "Back to catalog", exact: true }).click();
+      await page.getByRole("button", { name: locale === "zh" ? "Agent 目录" : "Agent catalog", exact: true }).click();
       assert.equal(await filters.nth(0).inputValue(), "SD");
       assert.equal(await filters.nth(2).inputValue(), "BLOCKED");
       await waitCount(page, count);

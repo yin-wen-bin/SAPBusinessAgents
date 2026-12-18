@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import re
 import tempfile
@@ -15,8 +16,73 @@ from .workbuddy_record_io import read_record
 from . import workbuddy_site as site
 from . import workbuddy_model_protocol as protocol
 from .workbuddy_integration import protocol_digest
+from .runtime_terminal_contract import TerminalChecks
 
 SECONDS = protocol.SECONDS
+
+
+class DataEnvelopeProbe(TerminalChecks):
+    """Native CLI transport, not a second business schema or a synthetic terminal."""
+
+    version = "sapba.workbuddy.model-probe-data/1"
+    instructions = {
+        "probe_data_outer": "Use exactly one outer key named data. Put the full six-field echo object directly inside data, not at the root, in a string, or inside another data object.",
+        "probe_data_fields": "Correct the listed fields inside data. Keep all six fields, literal null, integer 1 and the nested object. Do not invent values or call the echo tool again.",
+        "probe_echo_mismatch": "Copy the original challenge and the actual receipt from this attempt's one successful echo. Do not invent a receipt or call the tool again.",
+        "probe_native_terminal_missing": "Finish this attempt with the SDK's native structured result. An accepted formatter input is not a final result.",
+    }
+
+    @staticmethod
+    def matches(release):
+        # Only the pair for which the native formatter contract was reproduced.
+        return (release.get("sdk_version"), release.get("cli_version")) == ("0.3.310", "2.190.0")
+
+    def __init__(self, challenge):
+        super().__init__({"type": "object", "additionalProperties": False, "required": ["data"],
+                          "properties": {"data": copy.deepcopy(protocol.SCHEMA)}})
+        self.challenge = challenge
+        self.reason = None
+
+    def prepare(self, payload):
+        # Called only after the unmodified, canonical memory-only probe passes
+        # probe_scope and release admission. Do not mutate its template or tools.
+        return {**payload, "output_schema": self.schema,
+                "prompt": payload["prompt"] + "\nFor this CLI the object template above is the VALUE of data. "
+                + self.instructions["probe_data_outer"] + " Use the same envelope for native capture."}
+
+    def check(self, value, *, submission_id, origin, phase):
+        reply = super().check(value, submission_id=submission_id, origin=origin, phase=phase)
+        feedback = reply["repair_feedback"]
+        reason = None
+        if not feedback["terminal_validated"]:
+            reason = ("probe_data_outer" if not isinstance(value, dict) or set(value) != {"data"}
+                      or not isinstance(value["data"], dict) or set(value["data"]) == {"data"}
+                      else "probe_data_fields")
+        elif self.challenge.calls != 1 or self.challenge.diagnostics(value["data"])["output_matches"] is not True:
+            reason = "probe_echo_mismatch"
+            feedback.update(terminal_validated=False, validation_issues=[
+                {"code": "workbuddy_model_probe_echo_invalid", "path": "/data", "constraint": "current_echo"}])
+            if origin == "native_terminal":
+                self.native_digest = None
+        if origin != "message_observation":
+            if origin == "native_terminal" and value is None:
+                # An empty terminal is not a new explanation for an earlier rejection.
+                self.reason = self.reason or "probe_native_terminal_missing"
+            else:
+                self.reason = reason or ("probe_native_terminal_missing" if phase == "native_candidate" else None)
+        feedback["instruction"] = self.instructions.get(reason, "Finish with this same native structured object.")
+        if reason:
+            feedback["probe_reason"] = reason
+        return reply
+
+    def result(self, answer):
+        if answer.get("output_format") != "native_json_schema" or not self.accepts_native_result(answer.get("text")):
+            raise WorkBuddyError("workbuddy_structured_output_missing")
+        # Unwrap only the actual SDK terminal already checked and digest-matched,
+        # never a tool argument, diagnostic, free text or a previous attempt.
+        inner = json.loads(answer["text"])["data"]
+        self.challenge.verify(inner)
+        return {**answer, "text": json.dumps(inner, ensure_ascii=False, separators=(",", ":"))}
 
 
 def now():

@@ -84,11 +84,11 @@ try {
    await section.locator('.sdk-recovery-button').dispatchEvent('click');assert.equal(await page.evaluate(()=>window.fixture.posts.length),1);
    await page.reload();await card.waitFor();await open();assert.equal(await page.evaluate(()=>window.fixture.posts.length),1);
    for(const phase of ['target_audit','evidence_publication','environment_commit','account_publication']) {
-    await page.evaluate(phase=>{window.fixture.stage(phase);document.dispatchEvent(new Event('visibilitychange'));},phase);
+    await page.evaluate(phase=>{window.fixture.stage(phase);document.querySelector('[data-environment=workbuddy] [data-reread]').click();},phase);
     const label={target_audit:['正在审核目标环境','Auditing target environment'],evidence_publication:['正在交接验证证据','Publishing verification evidence'],environment_commit:['正在提交环境切换','Committing environment switch'],account_publication:['正在发布账号状态','Publishing account state']}[phase][locale==='zh'?0:1];
     await page.waitForFunction(label=>document.querySelector('.settings-maintenance-versions')?.textContent.includes(label),label);
    }
-   await page.evaluate(scenario=>{window.fixture.stage(scenario==='needs_review'?'reconciliation':'completed',scenario==='needs_review'?'needs_review':'completed');document.dispatchEvent(new Event('visibilitychange'));},scenario);
+   await page.evaluate(scenario=>{window.fixture.stage(scenario==='needs_review'?'reconciliation':'completed',scenario==='needs_review'?'needs_review':'completed');document.querySelector('[data-environment=workbuddy] [data-reread]').click();},scenario);
    if(scenario==='needs_review') {
     await page.waitForFunction(()=>document.querySelector('.settings-maintenance-versions')?.textContent.includes('sdk_update_outcome_unconfirmed'));
     await section.locator('.settings-maintenance-error > summary').click();assert.match(await section.innerText(),/reconciliation/);

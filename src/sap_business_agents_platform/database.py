@@ -25,6 +25,14 @@ from .models import (
 )
 
 
+def _serving_source_digest():
+    # Capture the binding of the process creating this run, never infer a
+    # historical version by looking at today's active deployment pointer.
+    from .startup_control import startup_projection
+    binding = startup_projection()
+    return binding.get("source_digest") if binding.get("verified") else None
+
+
 class RunStore:
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -37,6 +45,9 @@ class RunStore:
         """Read existing activity only. No schema changes or deterministic-run lock."""
         result = []
         with self._connect() as connection:
+            # Pending general-assistant turns may not yet have frozen a provider.
+            for row in connection.execute("SELECT turn_id FROM work_assistant_turns WHERE status IN ('queued','running')"):
+                result.append({"code":"runtime_authentication_business_active","task_id":row[0]})
             for table, key in (("runs", "run_id"), ("role_matching_sessions", "session_id"),
                                ("agent_acceptance_campaigns", "campaign_id")):
                 # Table/column identifiers are constants, not request input.
@@ -91,6 +102,16 @@ class RunStore:
             connection.executescript(
                 """
                 PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS work_assistant_turns (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL, request_id TEXT NOT NULL,
+                    turn_id TEXT NOT NULL UNIQUE, input_hash TEXT NOT NULL,
+                    status TEXT NOT NULL, payload_json TEXT NOT NULL,
+                    candidate_json TEXT, sources_json TEXT NOT NULL DEFAULT '[]',
+                    UNIQUE(session_id,request_id)
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS work_assistant_one_active
+                    ON work_assistant_turns(session_id) WHERE status IN ('queued','running');
                 CREATE TABLE IF NOT EXISTS runs (
                     run_id TEXT PRIMARY KEY,
                     mode TEXT NOT NULL,
@@ -672,7 +693,7 @@ class RunStore:
             columns = {
                 str(row[1]) for row in connection.execute("PRAGMA table_info(runs)").fetchall()
             }
-            for name in ("workflow_id", "parent_run_id", "node_id"):
+            for name in ("workflow_id", "parent_run_id", "node_id", "platform_source_digest"):
                 if name not in columns:
                     connection.execute(f"ALTER TABLE runs ADD COLUMN {name} TEXT")
             if "progress_json" not in columns:
@@ -778,8 +799,8 @@ class RunStore:
             connection.execute(
                 """INSERT INTO runs
                 (run_id, mode, status, agent_id, workflow_id, parent_run_id, node_id,
-                 query, input_json, created_at, progress_json, runtime_json, query_origin)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                 query, input_json, created_at, progress_json, runtime_json, query_origin, platform_source_digest)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     run_id,
                     request.mode.value,
@@ -794,6 +815,7 @@ class RunStore:
                     _dump(RunProgress(updated_at=created_at)),
                     _dump(runtime) if runtime is not None else None,
                     query_origin if request.mode == RunMode.free_query else None,
+                    _serving_source_digest(),
                 ),
             )
         return self.get_run(run_id)
@@ -1787,8 +1809,14 @@ class RunStore:
             return self.get_run(run_id)
         assignments = ", ".join(f"{name} = ?" for name in encoded)
         with self._lock, self._connect() as connection:
+            params = list(encoded.values())
+            if "status" in encoded:
+                # A resumed run may cross a deployment. A single version is
+                # evidence only if all observed lifecycle writers agree.
+                assignments += ", platform_source_digest = CASE WHEN platform_source_digest IS NULL OR platform_source_digest = ? THEN platform_source_digest ELSE 'mixed' END"
+                params.append(_serving_source_digest())
             cursor = connection.execute(
-                f"UPDATE runs SET {assignments} WHERE run_id = ?", [*encoded.values(), run_id]
+                f"UPDATE runs SET {assignments} WHERE run_id = ?", [*params, run_id]
             )
             if cursor.rowcount == 0:
                 raise KeyError(run_id)
@@ -1971,9 +1999,12 @@ class RunStore:
         tool_name: str,
         request_hash: str,
         safe_input: dict[str, Any],
+        before_final_submission: bool = False,
     ) -> dict[str, Any] | None:
         """Create a call record, returning a completed identical call for idempotency."""
         with self._lock, self._connect() as connection:
+            if before_final_submission and not connection.in_transaction:
+                connection.execute("BEGIN IMMEDIATE")
             existing = connection.execute(
                 """SELECT * FROM harness_tool_calls
                 WHERE run_id = ? AND tool_name = ? AND request_hash = ?""",
@@ -1981,6 +2012,11 @@ class RunStore:
             ).fetchone()
             if existing is not None:
                 return _harness_call_from_row(existing)
+            if before_final_submission and connection.execute(
+                    "SELECT 1 FROM harness_state WHERE run_id=? AND json_extract(state_json,'$.submitted_report') IS NOT NULL",
+                    (run_id,)).fetchone():
+                # A different writer may have committed the final report after admission.
+                return {"submission_closed": True}
             connection.execute(
                 """INSERT INTO harness_tool_calls
                 (call_id, run_id, tool_name, request_hash, status, safe_input_json, created_at)
@@ -2045,6 +2081,19 @@ class RunStore:
                 VALUES (?, ?, ?, ?)""",
                 (run_id, _dump(workflow), draft_id, revision),
             )
+            if draft_id is not None:
+                # Link a prepared validation to its actual run in the same commit
+                # as the immutable snapshot, before the scheduler may take it.
+                row = connection.execute(
+                    "SELECT revision, workflow_json, validation_json FROM workflow_drafts WHERE draft_id=?",
+                    (draft_id,),
+                ).fetchone()
+                validation = _load(row["validation_json"], {}) if row else {}
+                if validation.get("dispatch_pending"):
+                    if row["revision"] != revision or _load(row["workflow_json"], {}) != workflow:
+                        raise ValueError("workflow_revision_conflict")
+                    connection.execute("UPDATE workflow_drafts SET validation_run_id=? WHERE draft_id=?",
+                                       (run_id, draft_id))
 
     def get_workflow_snapshot(self, run_id: str) -> dict[str, Any]:
         with self._connect() as connection:
@@ -2062,9 +2111,28 @@ class RunStore:
         diff: list[dict[str, Any]] | None = None,
     ) -> None:
         with self._lock, self._connect() as connection:
-            existing = connection.execute("SELECT composition_json, workflow_json, status FROM workflow_drafts WHERE draft_id=?", (draft.draft_id,)).fetchone()
+            connection.execute("BEGIN IMMEDIATE")
+            existing = connection.execute("SELECT revision, composition_json, workflow_json, status FROM workflow_drafts WHERE draft_id=?", (draft.draft_id,)).fetchone()
             if existing:
-                assistant = _load(existing["composition_json"], {}).get("assistant_v2")
+                composition = _load(existing["composition_json"], {})
+                if int(existing["revision"]) > draft.revision or (
+                    int(existing["revision"]) == draft.revision and _load(existing["workflow_json"], {}) != draft.workflow
+                ):
+                    from .workflow_factory import WorkflowDraftError
+                    raise WorkflowDraftError("Reload the changed workflow before saving.", code="workflow_revision_conflict")
+                receipts = composition.get("work_assistant_saves")
+                if receipts:
+                    # A legacy writer may hold a snapshot loaded before the
+                    # explicit save. Never replace that revision or its receipts.
+                    db_rev = int(existing["revision"])
+                    if draft.revision < db_rev or (draft.revision == db_rev
+                            and (diff is not None or _load(existing["workflow_json"], {}) != draft.workflow)):
+                        from .workflow_factory import WorkflowDraftError
+                        raise WorkflowDraftError("Reload the changed workflow before saving.", code="workflow_revision_conflict")
+                    draft.composition["work_assistant_saves"] = receipts
+                else:
+                    draft.composition.pop("work_assistant_saves", None)
+                assistant = composition.get("assistant_v2")
                 if assistant:
                     active = next((r for r in assistant.get("rounds", []) if r["status"] in {"running", "cancelling", "cleanup_pending"} and r["intent"] == "revise"), None)
                     if active and (_load(existing["workflow_json"], {}) != draft.workflow or existing["status"] != draft.status):
@@ -2358,12 +2426,40 @@ class RunStore:
                 (key, draft_id, status, json.dumps(payload, ensure_ascii=False), now, now),
             )
 
-    def retry_failed_draft_creation(self, key: str, draft_id: str) -> bool:
+    def creation_for_run(self, run_id: str) -> dict[str, Any] | None:
+        with self._connect() as db:
+            row = db.execute(
+                """SELECT * FROM agent_draft_creation_progress
+                   WHERE json_extract(payload_json, '$.source_run_id') = ?
+                     AND status IN ('creating', 'generated', 'failed')
+                   ORDER BY updated_at DESC LIMIT 1""", (run_id,)
+            ).fetchone()
+        if not row:
+            return None
+        payload = json.loads(row["payload_json"])
+        return {"source_draft_id": row["draft_id"], "source_run_id": run_id,
+                "status": row["status"], "updated_at": row["updated_at"],
+                "phase": payload["phase"], "module": payload["module"],
+                "error_code": payload.get("error_code")}
+
+    def dismiss_failed_creation(self, draft_id: str, expected: str) -> bool:
+        """Remove only a failed placeholder from the list. Keep its diagnostic and reservation."""
+        with self._lock, self._connect() as db:
+            result = db.execute(
+                """UPDATE agent_draft_creation_progress SET status='dismissed', updated_at=?
+                   WHERE draft_id=? AND updated_at=? AND status='failed'
+                     AND NOT EXISTS (SELECT 1 FROM drafts WHERE draft_id=?)
+                     AND NOT EXISTS (SELECT 1 FROM agent_draft_imports WHERE source_draft_id=?)""",
+                (utc_now(), draft_id, expected, draft_id, draft_id))
+            return result.rowcount == 1
+
+    def retry_failed_draft_creation(self, key: str, draft_id: str, *, expected: str | None = None) -> bool:
         with self._lock, self._connect() as connection:
             cursor = connection.execute(
                 """UPDATE agent_draft_creation_progress SET status='creating', updated_at=?
-                   WHERE creation_key=? AND draft_id=? AND status='failed'""",
-                (utc_now(), key, draft_id),
+                   WHERE creation_key=? AND draft_id=? AND status IN ('failed','dismissed')
+                     AND (? IS NULL OR (updated_at=? AND status='failed'))""",
+                (utc_now(), key, draft_id, expected, expected),
             )
             return cursor.rowcount == 1
 
@@ -3103,6 +3199,45 @@ class RunStore:
                     item.get("request_id"), item.get("input_hash"),
                 ),
             )
+
+    def pending_confirmed_trial_reviews(self) -> list[dict[str, Any]]:
+        # Select only confirmed handoffs still pointing to the active revision/run.
+        with self._connect() as con:
+            rows = con.execute("""SELECT t.draft_id, t.turn, t.result_revision, t.decision_json
+                FROM agent_authoring_drafts d JOIN agent_conversation_turns t ON t.draft_id=d.draft_id
+                AND t.result_revision=d.revision WHERE d.status!='published' AND d.validation_run_id IS NOT NULL
+                AND t.status='completed' AND json_extract(t.decision_json,'$.review_action')='apply'
+                AND json_extract(t.decision_json,'$.recheck_error') IS NULL
+                AND json_extract(t.decision_json,'$.new_run_id')=d.validation_run_id
+                AND NOT EXISTS (SELECT 1 FROM agent_conversation_turns u WHERE u.draft_id=d.draft_id
+                 AND json_extract(u.decision_json,'$.review_binding.run_id')=d.validation_run_id)""").fetchall()
+        return [{"draft_id": r["draft_id"], "turn": r["turn"], "result_revision": r["result_revision"],
+                 "decision": _load(r["decision_json"], {})} for r in rows]
+
+    def note_blocked_trial_recheck(self, turn, run_id: str, code: str) -> None:
+        with self._lock, self._connect() as con:
+            con.execute("""UPDATE agent_conversation_turns SET decision_json=json_set(decision_json,'$.recheck_error',?)
+                WHERE draft_id=? AND turn=? AND status='completed' AND json_extract(decision_json,'$.new_run_id')=?""",
+                        (code, turn["draft_id"], turn["turn"], run_id))
+
+    def has_current_trial_review(self, draft_id, run_id, revision):
+        with self._connect() as con:
+            return con.execute("""SELECT 1 FROM agent_conversation_turns WHERE draft_id=? AND base_revision=?
+                AND json_extract(decision_json,'$.review_binding.run_id')=? LIMIT 1""",
+                               (draft_id, revision, run_id)).fetchone() is not None
+
+    def finish_trial_review_turn(self, item: dict[str, Any], operation_id: str) -> bool:
+        """A late model reply cannot approve a cancelled turn or another trial/revision."""
+        with self._lock, self._connect() as connection:
+            cursor = connection.execute(
+                """UPDATE agent_conversation_turns SET status='completed', decision_json=?,
+                result_revision=?, completed_at=? WHERE draft_id=? AND turn=? AND status='running'
+                AND EXISTS (SELECT 1 FROM agent_authoring_drafts d JOIN agent_draft_operations o
+                ON o.draft_id=d.draft_id WHERE d.draft_id=? AND d.revision=? AND d.validation_run_id=?
+                AND d.status!='published' AND o.operation_id=? AND o.revision=d.revision AND o.status='running')""",
+                (_dump(item["decision"]), item["result_revision"], item["completed_at"], item["draft_id"], item["turn"],
+                 item["draft_id"], item["base_revision"], item["decision"]["review_binding"]["run_id"], operation_id))
+            return cursor.rowcount == 1
 
     def list_agent_conversation_turns(self, draft_id: str) -> list[dict[str, Any]]:
         with self._connect() as connection:

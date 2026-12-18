@@ -1047,6 +1047,7 @@ def test_runtime_review_block_and_invalid_contract_fail_closed_before_sap(tmp_pa
             response = client.post(
                 f"/api/authoring/workflows/{created['draft_id']}/validate",
                 json={
+                    "aiReview": True,
                     "autoDiscover": True,
                     "input": {},
                 },
@@ -1106,6 +1107,7 @@ def test_runtime_review_contract_dismisses_unconsumed_skip_output_false_positive
         response = client.post(
             f"/api/authoring/workflows/{created['draft_id']}/validate",
             json={
+                "aiReview": True,
                 "autoDiscover": False,
                 "input": {"purchase_orders": ["4500000001"], "as_of": "2026-08-29"},
             },
@@ -1204,25 +1206,35 @@ def test_unknown_published_workflow_is_rejected_without_orphan_run(tmp_path: Pat
         assert client.get("/api/runs").json() == []
 
 
-def test_validated_workflow_publishes_to_new_local_branch_with_revision(tmp_path: Path) -> None:
-    app = create_app(
-        _settings(tmp_path),
-        planner=WorkflowPlanner(),
-        embedded_provider=WorkflowSapProvider(),
-    )
+@pytest.mark.parametrize("scenario", ["legacy", "linked", "lost_reply", "concurrent"])
+def test_validated_workflow_publishes_to_new_local_branch_with_revision(tmp_path: Path, scenario: str, monkeypatch) -> None:
+    dedicated = scenario != "legacy"
+    import shutil
     repository = tmp_path / "publish-repository"
     repository.mkdir()
+    fixture_root = Path(__file__).resolve().parents[1]
+    for slug in ("ap-payment", "procure-to-pay-status"):
+        package = next((fixture_root / "agents").glob("*/" + slug))
+        shutil.copytree(package, repository / package.relative_to(fixture_root), ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(fixture_root / "config", repository / "config")
+    shutil.copytree(fixture_root / "src/sap_business_agents_platform", repository / "src/sap_business_agents_platform", ignore=shutil.ignore_patterns("__pycache__"))
     subprocess.run(["git", "init", "-b", "main"], cwd=repository, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.name", "Workflow Test"], cwd=repository, check=True)
     subprocess.run(["git", "config", "user.email", "workflow@example.invalid"], cwd=repository, check=True)
     (repository / "README.md").write_text("test\n", encoding="utf-8")
-    subprocess.run(["git", "add", "README.md"], cwd=repository, check=True)
+    subprocess.run(["git", "add", "."], cwd=repository, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "initial"], cwd=repository, check=True, capture_output=True)
-    app.state.workflow_drafts.settings = replace(
-        app.state.workflow_drafts.settings, repository_root=repository
-    )
+    official = repository
+    if dedicated:
+        from tests.test_publication_area import split_dirty, snapshot
+        official = split_dirty(repository)
+        before = snapshot(repository)
+    settings = replace(_settings(tmp_path), repository_root=repository, publication_root=official if dedicated else None)
+    assert settings.repository_root.is_relative_to(tmp_path) and settings.catalog_root.is_relative_to(tmp_path)
+    app = create_app(settings, planner=WorkflowPlanner(), embedded_provider=WorkflowSapProvider())
 
     with TestClient(app) as client:
+        assert client.get("/api/agents").status_code == 200  # wait for the normal local catalog readiness
         created = client.post("/api/authoring/workflows", json={"workflow": _p2p_ap_workflow()}).json()
         validation = client.post(
             f"/api/authoring/workflows/{created['draft_id']}/validate",
@@ -1253,15 +1265,47 @@ def test_validated_workflow_publishes_to_new_local_branch_with_revision(tmp_path
         )
         assert rejected.status_code == 409
         assert rejected.json()["detail"]["code"] == "inconclusive_acknowledgement_required"
-        published = client.post(
-            f"/api/authoring/workflows/{created['draft_id']}/publish",
-            json={
+        publish_url = f"/api/authoring/workflows/{created['draft_id']}/publish"
+        body = {
                 "acknowledgeInconclusive": True,
                 "validationRunId": report["run_id"],
                 "validationReportDigest": report["report_digest"],
                 "acceptedGapCodes": gap_codes,
-            },
-        )
+        }
+        if dedicated:
+            body.update(requestId="workflow-split-offline", expectedRevision=1)
+            stale = client.post(publish_url, json={**body,"requestId":"stale","expectedRevision":99})
+            assert stale.status_code == 409 and stale.json()["detail"]["code"] == "workflow_revision_conflict"
+        if scenario == "lost_reply":
+            from sap_business_agents_platform import workflow_publication as wp
+            from sap_business_agents_platform.workflow_factory import WorkflowDraftError
+            with monkeypatch.context() as m:
+                def disconnected(*_):
+                    raise WorkflowDraftError("Offline interruption at Git/DB handoff", code="workflow_publication_unconfirmed")
+                m.setattr(wp, "_finish", disconnected)
+                assert client.post(publish_url, json=body).status_code == 409
+                original = client.get(publish_url.removesuffix("/publish"), params={"publicationRequestId":body["requestId"]}).json()
+                assert original["publicationOperation"]["state"] == "published" and original["publicationOperation"]["projection_pending"]
+                assert original["status"] == "inconclusive"
+            wp.recover(app.state.workflow_drafts)  # no second merge, no validation run
+        elif scenario == "concurrent":
+            from sap_business_agents_platform.agent_publication import AgentPublicationWorkspace
+            from tests.test_agent_publication import _git
+            commit = AgentPublicationWorkspace.commit
+            def other_publication(workspace, *args):
+                sha = commit(workspace, *args)
+                (official / "other-publication").write_text("B", encoding="utf-8")
+                _git(official, "add", "other-publication")
+                _git(official, "commit", "-m", "Concurrent offline publication")
+                return sha
+            with monkeypatch.context() as m:
+                m.setattr(AgentPublicationWorkspace, "commit", other_publication)
+                conflict = client.post(publish_url, json=body)
+                assert conflict.status_code == 409 and conflict.json()["detail"]["code"] == "git_publication_base_changed"
+            assert client.get(publish_url.removesuffix("/publish")).json()["revision"] == 1
+            assert (official / "other-publication").read_text() == "B"
+            body["requestId"] = "explicit-new-prepare"
+        published = client.post(publish_url, json=body)
         assert published.status_code == 200, published.text
         payload = published.json()
         assert payload["status"] == "published"
@@ -1270,11 +1314,27 @@ def test_validated_workflow_publishes_to_new_local_branch_with_revision(tmp_path
         assert payload["validation"]["acknowledgement"]["accepted_gap_codes"] == sorted(
             gap_codes
         )
-        assert (repository / "workflows" / "Common" / "p2p-payment-review" / "workflow.json").is_file()
+        assert (official / "workflows" / "Common" / "p2p-payment-review" / "workflow.json").is_file()
         branch = subprocess.run(
             ["git", "branch", "--show-current"], cwd=repository, check=True, capture_output=True, text=True
         ).stdout.strip()
-        assert branch == "codex/workflow-p2p-payment-review-v1.0.0"
+        if dedicated:
+            assert branch == "codex/development"
+            assert snapshot(repository) == before
+            from tests.test_agent_publication import _git
+            sha = _git(official, "rev-parse", "HEAD")
+            assert sha == payload["validation"]["commit_sha"]
+            assert _git(official, "status", "--porcelain") == ""
+            assert client.post(publish_url, json=body).json()["validation"]["commit_sha"] == sha
+            assert client.post(publish_url, json={**body,"expectedRevision":2}).status_code == 409
+            receipt = client.get(publish_url.removesuffix("/publish"), params={"publicationRequestId":body["requestId"]})
+            assert receipt.json()["publicationOperation"]["commit_sha"] == sha
+            assert _git(official, "rev-parse", "HEAD") == sha
+            listed = client.get("/api/workflows/catalog?state=all").json()
+            assert listed[0]["publication"]["evidence"] == "published"
+            assert listed[0]["publication"]["validation_status"] == "inconclusive"
+        else:
+            assert branch == "codex/workflow-p2p-payment-review-v1.0.0"
         assert len(client.get(f"/api/authoring/workflows/{created['draft_id']}/revisions").json()["items"]) == 2
 
 

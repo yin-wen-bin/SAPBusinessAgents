@@ -2,36 +2,49 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
+import sys
 import time
-from contextlib import contextmanager
+import uuid
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Iterator
 
 
-class PublicationInfrastructureError(RuntimeError):
-    def __init__(self, message: str, *, code: str) -> None:
-        super().__init__(message)
-        self.code = code
+from .config import PublicationInfrastructureError, validate_publication_root
+
+
+def refresh_publication_indexes(root: Path) -> None:
+    script = root / "scripts/documentation.py"
+    if script.is_file():
+        result = subprocess.run([sys.executable, "-B", str(script), "--write"], cwd=root,
+                                capture_output=True, timeout=120, check=False,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if result.returncode:
+            raise PublicationInfrastructureError("Publication documentation could not be refreshed.",
+                                                 code="agent_documentation_refresh_failed")
 
 
 class AgentPublicationWorkspace:
     """Prepare a single publication commit without switching the main checkout."""
 
-    def __init__(self, repository_root: Path, data_root: Path) -> None:
+    def __init__(self, repository_root: Path, data_root: Path, *, development: Path | None = None) -> None:
         self.repository_root = repository_root.resolve()
         self.data_root = data_root.resolve()
         self.worktree_root = (self.data_root / "publication-worktrees").resolve()
-        self.worktree_root.mkdir(parents=True, exist_ok=True)
+        self.development = development
 
     def assert_clean_main(self, *, expected_sha: str | None = None) -> str:
+        if self.development is not None:
+            validate_publication_root(self.development, self.repository_root)
         branch = self._git(["branch", "--show-current"]).strip()
         if branch != "main":
             raise PublicationInfrastructureError(
                 "Agent publication requires the official checkout to remain on main.",
                 code="git_main_required",
             )
-        if self._git(["status", "--porcelain"]).strip():
+        if self._git(["status", "--porcelain=v1", "--untracked-files=all"]).strip():
             raise PublicationInfrastructureError(
                 "Agent publication requires a clean Git worktree.",
                 code="git_worktree_dirty",
@@ -45,6 +58,7 @@ class AgentPublicationWorkspace:
         return sha
 
     def create(self, operation_id: str, branch: str, base_sha: str) -> Path:
+        self.worktree_root.mkdir(parents=True, exist_ok=True)
         path = (self.worktree_root / operation_id).resolve()
         if self.worktree_root not in path.parents:
             raise PublicationInfrastructureError(
@@ -57,21 +71,23 @@ class AgentPublicationWorkspace:
                 code="git_publication_worktree_exists",
             )
         result = subprocess.run(
-            ["git", "worktree", "add", "-b", branch, str(path), base_sha],
+            ["git", "-c", "core.longpaths=true", "worktree", "add", "-b", branch, str(path), base_sha],
             cwd=self.repository_root,
             capture_output=True,
             text=True,
             check=False,
         )
         if result.returncode != 0:
+            code = ("git_publication_path_too_long" if "filename too long" in result.stderr.lower()
+                    else "git_publication_worktree_failed")
             raise PublicationInfrastructureError(
                 "The isolated publication worktree could not be created.",
-                code="git_publication_worktree_failed",
+                code=code,
             )
         return path
 
     def commit(self, worktree: Path, message: str, allowed_agent_path: Path) -> str:
-        changed = self._git_at(worktree, ["git", "status", "--porcelain"]).splitlines()
+        changed = self._git_at(worktree, ["git", "status", "--porcelain=v1", "--no-renames", "--untracked-files=all", "-z"]).split("\0")[:-1]
         if not changed:
             raise PublicationInfrastructureError(
                 "Agent publication produced no repository change.",
@@ -80,12 +96,20 @@ class AgentPublicationWorkspace:
         allowed_agent = allowed_agent_path.as_posix().rstrip("/") + "/"
         invalid: list[str] = []
         for line in changed:
-            relative = line[3:].strip().strip('"').replace("\\", "/")
-            if " -> " in relative:
-                relative = relative.split(" -> ", 1)[1]
-            if relative == "README.md" or relative.startswith(allowed_agent):
+            relative = line[3:]
+            if relative.startswith(allowed_agent):
                 continue
-            if relative.startswith(("agents/", "workflows/")) and relative.endswith("README.md"):
+            # Only indexes, never another Agent's or workflow's package documentation.
+            parts = relative.split("/")
+            if relative == "README.md" or (parts[0] in {"agents", "workflows"} and parts[-1] == "README.md" and len(parts) in {2, 3}):
+                # Only the target's generated catalog rows are in scope, not all prose in README.
+                before = subprocess.run(["git", "show", "HEAD:" + relative], cwd=worktree, capture_output=True)
+                index_file = worktree / relative
+                marker = re.compile(r"\]\((?:[^()]*?/)?" + re.escape(allowed_agent_path.name) + r"/README\.md\)")
+                def other_rows(data):
+                    return [row for row in data.decode("utf-8").splitlines() if not (row.startswith("| ") and marker.search(row))]
+                if before.returncode or not index_file.is_file() or other_rows(before.stdout) != other_rows(index_file.read_bytes()):
+                    invalid.append(relative)
                 continue
             invalid.append(relative)
         if invalid:
@@ -97,11 +121,19 @@ class AgentPublicationWorkspace:
         # the whole isolated worktree also works in small test repositories
         # where optional documentation roots are absent.
         self._run_at(worktree, ["git", "add", "-A", "--", "."])
+        staged = self._git_at(worktree, ["git", "diff", "--cached", "--name-only", "--no-renames", "-z"]).split("\0")[:-1]
+        if set(staged) != {line[3:] for line in changed}:
+            raise PublicationInfrastructureError("Publication files changed during staging.", code="git_publication_scope_invalid")
         self._run_at(worktree, ["git", "commit", "-m", message])
+        committed = self._git_at(worktree, ["git", "diff-tree", "-r", "--no-commit-id", "--no-renames", "--name-only", "-z", "HEAD"]).split("\0")[:-1]
+        if set(committed) != set(staged):
+            raise PublicationInfrastructureError("The actual commit differs from its checked scope.", code="git_publication_scope_invalid")
         return self._git_at(worktree, ["git", "rev-parse", "HEAD"]).strip()
 
     def fast_forward(self, candidate_sha: str, base_sha: str) -> str:
         self.assert_clean_main(expected_sha=base_sha)
+        if self._git(["rev-list", "--parents", "-n", "1", candidate_sha]).split() != [candidate_sha, base_sha]:
+            raise PublicationInfrastructureError("Candidate is not one commit on the prepared base.", code="git_publication_base_changed")
         self._run(["merge", "--ff-only", candidate_sha])
         merged = self._git(["rev-parse", "HEAD"]).strip()
         if merged != candidate_sha:
@@ -116,7 +148,31 @@ class AgentPublicationWorkspace:
             )
         return merged
 
+    def change(self, relative, action, version, edit, recheck, *, writer=nullcontext):
+        """Perform a catalog management edit without ever switching the official or developer checkout."""
+        relative = Path(relative)
+        if len(relative.parts) != 3 or relative.parts[0] not in {"agents", "workflows"} or ".." in relative.parts:
+            raise PublicationInfrastructureError("Invalid package path.", code="git_publication_scope_invalid")
+        base = self.assert_clean_main()
+        op = uuid.uuid4().hex
+        branch = self.branch_name(relative.name, version, op).replace("-publish-", "-" + action + "-")
+        work = self.create(op, branch, base)
+        try:
+            directory = work / relative
+            if directory.resolve() != directory or not directory.is_dir():
+                raise PublicationInfrastructureError("Invalid package directory.", code="git_publication_scope_invalid")
+            edit(work, directory)
+            commit = self.commit(work, action + " " + relative.name, relative)
+            with deployment_file_lock(self.data_root), writer():
+                recheck()
+                self.fast_forward(commit, base)
+            return branch, commit
+        finally:
+            self.cleanup(work)
+
     def is_merged(self, candidate_sha: str) -> bool:
+        if self.development is not None:
+            validate_publication_root(self.development, self.repository_root)
         result = subprocess.run(
             ["git", "merge-base", "--is-ancestor", candidate_sha, "main"],
             cwd=self.repository_root,
@@ -124,13 +180,15 @@ class AgentPublicationWorkspace:
             text=True,
             check=False,
         )
+        if result.returncode not in (0, 1):
+            raise PublicationInfrastructureError("Cannot confirm the publication commit.", code="git_publication_merge_unconfirmed")
         return result.returncode == 0
 
     def cleanup(self, worktree: Path | None) -> None:
         if worktree is None or not worktree.exists():
             return
         resolved = worktree.resolve()
-        if self.worktree_root not in resolved.parents:
+        if resolved.parent != self.worktree_root or worktree.is_symlink():
             return
         modules = resolved / "site" / "node_modules"
         if modules.exists() and self._is_link_like(modules):
@@ -138,13 +196,16 @@ class AgentPublicationWorkspace:
                 modules.rmdir()
             except OSError:
                 pass
-        subprocess.run(
-            ["git", "worktree", "remove", "--force", str(resolved)],
+        result = subprocess.run(
+            ["git", "-c", "core.longpaths=true", "worktree", "remove", "--force", str(resolved)],
             cwd=self.repository_root,
             capture_output=True,
             text=True,
             check=False,
         )
+        if result.returncode:
+            import logging
+            logging.getLogger(__name__).warning("Temporary publication worktree cleanup not confirmed: %s", resolved.name)
 
     def branch_name(self, agent_id: str, version: str, operation_id: str) -> str:
         safe = "".join(char if char.isalnum() or char in "._-" else "-" for char in version)
@@ -155,7 +216,7 @@ class AgentPublicationWorkspace:
 
     @staticmethod
     def _git_at(cwd: Path, command: list[str]) -> str:
-        result = subprocess.run(command, cwd=cwd, capture_output=True, text=True, check=False)
+        result = subprocess.run([command[0], "-c", "core.longpaths=true", *command[1:]], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="strict", check=False)
         if result.returncode != 0:
             raise PublicationInfrastructureError(
                 "A Git publication command failed.", code="git_publication_failed"
@@ -167,7 +228,7 @@ class AgentPublicationWorkspace:
 
     @staticmethod
     def _run_at(cwd: Path, command: list[str]) -> None:
-        result = subprocess.run(command, cwd=cwd, capture_output=True, text=True, check=False)
+        result = subprocess.run([command[0], "-c", "core.longpaths=true", *command[1:]], cwd=cwd, capture_output=True, text=True, check=False)
         if result.returncode != 0:
             raise PublicationInfrastructureError(
                 "A Git publication command failed.", code="git_publication_failed"

@@ -179,7 +179,7 @@ def test_trusted_feedback_uses_frozen_package_files_not_duplicate_bodies(tmp_pat
         self.write_package(candidate)
         prepared.append(self)
     monkeypatch.setattr(AuthoringWorkspace, "prepare", prepare)
-    package = {**PACKAGE, "rules": "WORKSPACE_ONLY_RULE_SENTINEL",
+    package = {**PACKAGE, "rules": "x" * 300_001 + "WORKSPACE_ONLY_RULE_SENTINEL",
                "readme": "WORKSPACE_ONLY_README_SENTINEL"}
     clients = sdk_fixture(monkeypatch, [response("revise_agent", edits_json='[{"op":"replace","path":"/readme","value":"After"}]')])
     planner = WorkBuddyPlanner(tmp_path, "bound-model")
@@ -196,14 +196,42 @@ def test_trusted_feedback_uses_frozen_package_files_not_duplicate_bodies(tmp_pat
     assert clients[0].options.tools is None  # Context projection does not remove native abilities.
 
 
-def test_trusted_context_projection_keeps_original_size_gate(tmp_path, monkeypatch):
+def test_only_exact_bound_capacity_blocks_projected_request_before_native_client(tmp_path, monkeypatch):
     clients = sdk_fixture(monkeypatch, [])
     planner = WorkBuddyPlanner(tmp_path, "bound-model")
+    def capacity(prompt, **kwargs):
+        assert "FULL_RULE_AT_END" in prompt and kwargs["schema"] and kwargs["workspace"] is None
+        return {"source": "bound_runtime", "window_tokens": 8192, "exact_input_tokens": 8200,
+                "reserved_output_tokens": 256}
+    monkeypatch.setattr(planner._driver, "feedback_request_capacity", capacity, raising=False)
     with pytest.raises(WorkBuddyRuntimeError) as failure:
         asyncio.run(planner.review_agent_feedback(feedback="Revise", locale="en",
-            package={**PACKAGE, "readme": "x" * 300_001}, intent="revise", tool_policy={"mode": "trusted_local"}))
-    assert failure.value.code == "agent_authoring_context_too_large"
+            package={**PACKAGE, "readme": "FULL_RULE_AT_END"}, intent="revise"))
+    assert failure.value.code == "draft_prompt_capacity_preflight"
     assert not clients
+
+
+def test_repair_uses_current_candidate_index_and_actual_feedback(tmp_path, monkeypatch):
+    from sap_business_agents_platform.authoring_workspace import AuthoringWorkspace
+    from sap_business_agents_platform.authoring_harness import CheckOutcome
+    def prepare(workspace, candidate, **_):
+        workspace.source.mkdir(parents=True)
+        workspace.write_package(candidate)
+    monkeypatch.setattr(AuthoringWorkspace, "prepare", prepare)
+    monkeypatch.setattr("sap_business_agents_platform.authoring_harness.check_modification_candidate",
+        lambda candidate, original: CheckOutcome("passed") if candidate["readme"] == "corrected"
+        else CheckOutcome("repairable", ({"code": "required_readme_test_fix"},)))
+    clients = sdk_fixture(monkeypatch, [
+        response("revise_agent", edits_json=json.dumps([{"op": "add", "path": "/files/added-later.txt", "value": "kept"}])),
+        response("revise_agent", edits_json=json.dumps([{"op": "replace", "path": "/readme", "value": "corrected"}])),
+    ])
+    planner = WorkBuddyPlanner(tmp_path, "bound-model")
+    result = asyncio.run(planner.review_agent_feedback(feedback="Revise", locale="en",
+        package=PACKAGE, intent="revise", tool_policy={"mode": "trusted_local"}))
+    assert result["package"]["files"] == {"added-later.txt": "kept"}
+    assert len(clients) == 2
+    assert "added-later.txt" not in clients[0].prompt and "added-later.txt" in clients[1].prompt
+    assert "required_readme_test_fix" not in clients[0].prompt and "required_readme_test_fix" in clients[1].prompt
 
 
 @pytest.mark.parametrize("invalid", [None, "platform", "identity", "manifest_type", "link", "timeout"])

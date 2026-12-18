@@ -90,6 +90,28 @@ def fixed_bindings(workflow: dict) -> dict:
     return result
 
 
+def checked_draft_change(service, current, candidate, *, allowed_paths=None):
+    """The same non-mutating pin/identity/graph checks for preview and commit."""
+    if current.status == "published":
+        raise WorkflowDraftError("Published draft is immutable.", code="workflow_draft_published")
+    if not isinstance(candidate, dict) or candidate.get("id") != current.workflow.get("id") or candidate.get("version") != current.workflow.get("version"):
+        raise WorkflowDraftError("Candidate identity changed.", code="workflow_candidate_identity_changed")
+    from .workflow_factory import _check_draft_boundary
+    from .workflows import normalize_workflow
+    check_candidate(current.workflow, candidate, allowed_paths=allowed_paths)
+    _check_draft_boundary(candidate)
+    candidate.update(normalize_workflow(candidate, service.agents))
+    return _json_diff(current.workflow, candidate)
+
+
+def apply_checked_draft(service, current, candidate):
+    """Called only under the draft CAS transaction, after checking a non-empty diff."""
+    conversation = current.composition.setdefault("conversation", {})
+    conversation["requires_design_acceptance"] = True
+    conversation.setdefault("current_turn", 1)
+    service._replace_design(current, candidate)
+
+
 def safe_context(value: Any) -> Any:
     """Never include raw validation rows or transport secrets in model context."""
     if isinstance(value, dict):
@@ -126,6 +148,23 @@ class WorkflowAssistant:
     def recover(self) -> None:
         self.closed = False
         for draft in self.store.list_workflow_drafts():
+            if draft.validation.get("dispatch_pending"):
+                # Never replay discovery, review, or execution. The run snapshot
+                # and draft link are committed together by the store.
+                draft.validation.pop("dispatch_pending")
+                if draft.validation_run_id:
+                    draft.validation.update(phase="queued", live_status="running")
+                else:
+                    draft.validation.update(phase="completed", verdict="blocked", live_status="interrupted",
+                                            issues=[{"code":"workflow_validation_interrupted"}])
+                    conversation = draft.composition.get("conversation") or {}
+                    turn = conversation.pop("active_validation_turn", None)
+                    if turn:
+                        self.service._complete_turn(draft, turn, status="failed", action="validate",
+                            decision={"code":"workflow_validation_interrupted"})
+                        conversation["status"] = "reviewing"
+                draft.status = "needs_review"
+                self.store.save_workflow_draft(draft)
             if "assistant_v2" not in draft.composition:
                 continue
             def recover_one(current: Any):
@@ -388,28 +427,12 @@ class WorkflowAssistant:
                     return
                 diff = None
                 if action == "revise":
-                    if current.status == "published":
-                        raise WorkflowDraftError("Published draft is immutable.", code="workflow_draft_published")
                     candidate = result.get("workflow")
-                    if not isinstance(candidate, dict) or candidate.get("id") != current.workflow.get("id") or candidate.get("version") != current.workflow.get("version"):
-                        raise WorkflowDraftError("Candidate identity changed.", code="workflow_candidate_identity_changed")
-                    # No normalization: missing pins may not silently resolve to
-                    # today's active Agent/version/connection schema.
-                    check_candidate(current.workflow, candidate,
-                        allowed_paths=item.get("allowed_change_paths"), agents=self.service.agents)
-                    diff = _json_diff(current.workflow, candidate)
+                    diff = checked_draft_change(self.service, current, candidate, allowed_paths=item.get("allowed_change_paths"))
                     round_["diff"] = diff
                     round_["binding_changes"] = fixed_bindings(current.workflow) != fixed_bindings(candidate)
                     if diff:
-                        current.workflow = candidate
-                        current.revision += 1
-                        current.validation_run_id = None
-                        current.validation = {"valid": False, "phase": "not_started", "verdict": "pending", "issues": ["Workflow changed."]}
-                        current.status = "draft"
-                        conversation = current.composition.setdefault("conversation", {})
-                        conversation["requires_design_acceptance"] = True
-                        conversation.setdefault("current_turn", 1)
-                        self.service._invalidate_acceptance(current, design=True)
+                        apply_checked_draft(self.service, current, candidate)
                     else:
                         diff = None
                 round_.update(status="completed", result_revision=current.revision)

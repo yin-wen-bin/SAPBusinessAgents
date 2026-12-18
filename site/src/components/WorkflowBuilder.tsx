@@ -13,7 +13,9 @@ import {
   type NodeProps,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import WorkflowAssistant from "./WorkflowAssistant";
+import { openWorkAssistant, type WorkTarget } from "../lib/workAssistant";
+import PreviousWorkflowAssistant from "./PreviousWorkflowAssistant";
+import WorkPageAnnotations from "./WorkPageAnnotations";
 import { createWorkflowRefresh } from "../lib/workflowRefresh";
 import { workflowAnnotationHost, workflowConnectionKey } from "../lib/workflowAnnotationHost";
 import type {
@@ -36,7 +38,7 @@ type Draft = {
   composition: WorkflowComposition;
 };
 
-type BuilderProps = { apiBase: string; locale: Locale; runPath: string; askPath: string; onPublished?: (workflowId: string) => void };
+type BuilderProps = { apiBase: string; locale: Locale; runPath: string; askPath: string; onPublished?: (workflowId: string, commitSha?: string) => void };
 type AgentNodeData = { agent: AgentDefinition; locale: Locale };
 type ValidationFeedback = { kind: "progress" | "error"; text: string };
 type WizardStep = "compose" | "review" | "validate" | "publish";
@@ -100,7 +102,7 @@ type WorkflowConversation = {
   accepted_design?: Record<string, unknown> | null;
   accepted_validation?: Record<string, unknown> | null;
   runtime_snapshot?: Record<string, unknown>;
-  turn_limit: number;
+  turn_limit?: number | null;
   turns: WorkflowConversationTurn[];
 };
 
@@ -137,7 +139,7 @@ const labels = {
     resolvePluginGap: "在插件与连接中处理",
     integrationGap: "集成缺口",
     gapDraft: "Agent 草稿",
-    awaitingCatalog: "草稿尚未进入可执行目录；完成审核、真机验证和发布后，返回此页会自动重新匹配。",
+    awaitingCatalog: "草稿尚未进入可执行目录。发布后请点击“核对目录变化”，确认后再更新工作流。",
     clarify: "Agent Runtime 需要确认一个关键信息",
     clarifyPlaceholder: "请直接回答这个问题",
     continueCompose: "继续生成",
@@ -145,8 +147,8 @@ const labels = {
     catalogOnly: "只会采用当前仓库中状态为可执行的 Agent，并固定版本与摘要。",
     agents: "可用 Agents",
     save: "保存草稿",
-    validate: "Agent Runtime 真机验证",
-    validating: "正在进行设计预审；通过后才会发现真机样本并启动验证…",
+    validate: "开始只读验证",
+    validating: "正在核对设计与输入，准备只读验证…",
     discovering: "正在通过只读 SAP 查询自动发现真机样本并启动验证…",
     autoDiscoverFailed: "未能自动发现以下必填输入，请手工填写后重试",
     publish: "发布固定工作流",
@@ -195,18 +197,18 @@ const labels = {
     noSapRead: "未读取SAP",
     back: "上一步",
     preflightTitle: "设计预审",
-    preflightPassed: "设计预审通过，可以开始真机验证",
+    preflightPassed: "正在进行运行前检查",
     validationRunning: "真机验证进行中",
     validationPassed: "真机验证完成 · 通过",
     validationInconclusive: "真机验证完成 · 存在完整性缺口",
     validationFailed: "真机验证完成 · 未通过",
-    validationBlocked: "设计预审阻止了真机验证",
+    validationBlocked: "验证受阻，请核对当前问题",
     preflightStale: "设计预审规则已更新，请重新预审",
     preflightStaleHelp: "该结果来自旧版预审策略。重新预审将先完成设计门禁，再进行样本发现和 SAP 查询。",
     preflightBlockedTitle: "设计预审未通过",
     preflightBlockedHelp: "以下问题必须解决后才能读取SAP并开始真机验证。",
     preflightNoSap: "未启动样本发现、SAP查询或验证运行。",
-    retryPreflight: "重新进行设计预审",
+    retryPreflight: "预审并重新验证",
     returnToReview: "返回检查工作流",
     issueNode: "节点",
     issuePort: "端口",
@@ -275,7 +277,7 @@ const labels = {
     resolvePluginGap: "Resolve in Plugins & Connections",
     integrationGap: "Integration gap",
     gapDraft: "Agent draft",
-    awaitingCatalog: "The draft is not executable yet. After review, live validation, and publishing, return here to trigger automatic matching.",
+    awaitingCatalog: "After publishing, choose Check catalog changes to review the proposed updates.",
     clarify: "The Agent Runtime needs one key detail",
     clarifyPlaceholder: "Answer this question directly",
     continueCompose: "Continue",
@@ -283,8 +285,8 @@ const labels = {
     catalogOnly: "Only executable repository Agents are selected, with version and digest pinned.",
     agents: "Available Agents",
     save: "Save draft",
-    validate: "Validate live with Agent Runtime",
-    validating: "Running design preflight; live candidate discovery starts only after it passes…",
+    validate: "Run read-only validation",
+    validating: "Checking design and inputs before read-only validation…",
     discovering: "Discovering a live candidate through a bounded, read-only SAP query and starting validation…",
     autoDiscoverFailed: "A live candidate could not be discovered for these required inputs. Enter them and try again",
     publish: "Publish fixed workflow",
@@ -333,18 +335,18 @@ const labels = {
     noSapRead: "SAP was not read",
     back: "Back",
     preflightTitle: "Design preflight",
-    preflightPassed: "Design preflight passed; live validation can start",
+    preflightPassed: "Checking validation prerequisites",
     validationRunning: "Live validation in progress",
     validationPassed: "Live validation completed · Passed",
     validationInconclusive: "Live validation completed · Completeness gaps remain",
     validationFailed: "Live validation completed · Failed",
-    validationBlocked: "Design preflight blocked live validation",
+    validationBlocked: "Validation blocked. Review the issues.",
     preflightStale: "The design-preflight policy changed; run the review again",
     preflightStaleHelp: "This result used an older review policy. A new review will complete the design gate before sample discovery or SAP queries.",
     preflightBlockedTitle: "Design preflight did not pass",
     preflightBlockedHelp: "Resolve the following issues before the platform reads SAP or starts live validation.",
     preflightNoSap: "Candidate discovery, SAP queries, and the validation run were not started.",
-    retryPreflight: "Run design preflight again",
+    retryPreflight: "Review and run again",
     returnToReview: "Return to workflow review",
     issueNode: "Node",
     issuePort: "Port",
@@ -393,7 +395,7 @@ function AgentNode({ data, selected }: NodeProps<Node<AgentNodeData>>) {
     <div className={`workflow-agent-node${selected ? " selected" : ""}`}>
       <div className="workflow-agent-node__module">{agent.module}</div>
       <strong>{agent.title[locale]}</strong>
-      <small>{agent.slug}</small>
+      <small>{agent.slug} · {agent.version}</small>
       <div className="workflow-agent-node__ports">
         <div>
           {inputs.map((port) => (
@@ -443,7 +445,6 @@ function connectionId(item: WorkflowConnectionDefinition): string {
 export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onPublished }: BuilderProps) {
   const annotationRoot = useRef<HTMLElement | null>(null);
   const annotationLeaveGuard = useRef<() => boolean>(() => true);
-  const registerAnnotationLeave = useCallback((guard: () => boolean) => { annotationLeaveGuard.current = guard; }, []);
   const t = labels[locale];
   const [agents, setAgents] = useState<AgentDefinition[]>([]);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -453,9 +454,6 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
   const [clarificationInput, setClarificationInput] = useState("");
   const [advanced, setAdvanced] = useState(false);
   const [selectedNode, setSelectedNode] = useState<string | null>(null);
-  const [assistantField, setAssistantField] = useState<string | undefined>();
-  const [assistantOpen, setAssistantOpen] = useState(0);
-  useEffect(() => { if (selectedNode) setAssistantField(undefined); }, [selectedNode]);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [validating, setValidating] = useState(false);
@@ -473,7 +471,7 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
   dirtyRef.current = dirty;
   const pollTimer = useRef<number | null>(null);
   const validationEvents = useRef<EventSource | null>(null);
-  const reconciledDrafts = useRef(new Set<string>());
+  const [aiReview,setAiReview] = useState(false);
 
   const applyDraft = useCallback((value: Draft) => {
     setDraft(value);
@@ -542,7 +540,7 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
     const response = await fetch(`${apiBase}/api/authoring/workflows/${encodeURIComponent(draftId)}`, { signal });
     if (!response.ok) throw new Error("workflow_refresh_failed");
     const value = (await response.json()) as Draft;
-    if (signal.aborted) return;
+    if (signal.aborted || dirtyRef.current) return;
     applyDraft(value);
     await Promise.all([refreshConversation(draftId, signal), refreshValidation(value, signal)]);
     if (signal.aborted) return;
@@ -597,7 +595,7 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
         if (signal.aborted) return;
         if (value.validation_run_id && ["queued", "running"].includes(String(value.validation?.phase ?? ""))) {
           connectValidationEvents(value.draft_id, value.validation_run_id);
-        } else if (value.status === "planning" || ["queued", "running"].includes(String(value.validation?.phase ?? ""))) pollDraft(value.draft_id);
+        } else if (value.status === "planning" || value.validation?.dispatch_pending || ["queued", "running"].includes(String(value.validation?.phase ?? ""))) pollDraft(value.draft_id);
       })().catch(() => { if (!signal.aborted) {
         setRestoringDraft(false);
         if (!restored) setRestoreFailed(true);
@@ -607,30 +605,41 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
     return () => { owner.abort(); refreshReads.cancel(); stopPolling(); stopValidationEvents(); };
   }, [apiBase, applyDraft, connectValidationEvents, locale, pollDraft, refreshConversation, refreshReads, refreshValidation, stopPolling, stopValidationEvents]);
 
-  useEffect(() => {
-    if (!draft || draft.status !== "needs_agents") return;
-    const key = `${draft.draft_id}:${draft.composition?.catalog_digest ?? ""}`;
-    if (reconciledDrafts.current.has(key)) return;
-    reconciledDrafts.current.add(key);
-    void fetch(`${apiBase}/api/authoring/workflows/${encodeURIComponent(draft.draft_id)}/reconcile`, { method: "POST" })
-      .then(async (response) => {
-        if (!response.ok) return;
-        const value = (await response.json()) as Draft;
-        applyDraft(value);
-        if (value.status === "planning") pollDraft(value.draft_id);
-      })
-      .catch(() => undefined);
-  }, [apiBase, applyDraft, draft, pollDraft]);
+
 
   const agentMap = useMemo(() => new Map(agents.map((agent) => [agent.slug, agent])), [agents]);
+  // Pins belong to nodes, not slugs: a workflow can use two versions of the same Agent.
+  const pinKey = (n: WorkflowDefinition["nodes"][number]) => JSON.stringify([n.agentId,n.agentVersion,n.agentDigest]);
+  const pins = JSON.stringify([...new Set((draft?.workflow.nodes ?? []).filter(n=>n.agentVersion).map(pinKey))].sort());
+  const [boundAgents, setBoundAgents] = useState(new Map<string,AgentDefinition>());
+  useEffect(() => {
+    const ctl = new AbortController();
+    const requested: string[] = JSON.parse(pins);
+    void Promise.all(requested.map(async key => {
+      const [id,version,digest] = JSON.parse(key);
+      try {
+        const response = await fetch(`${apiBase}/api/agents/${encodeURIComponent(id)}/versions/${encodeURIComponent(version)}`, {signal:ctl.signal});
+        if (!response.ok) return null;
+        const value = await response.json();
+        if (value.manifest?.slug !== id || value.manifest.version !== version || (digest && value.digest !== digest)) return null;
+        return [key,value.manifest] as [string,AgentDefinition];
+      } catch { return null; }
+    })).then(entries=>{
+      if (ctl.signal.aborted) return;
+      setBoundAgents(new Map(entries.filter((e):e is [string,AgentDefinition]=>e!==null)));
+      if (entries.includes(null)) setMessage(locale==="zh"?"有节点的绑定版本无法核对。请检查节点及版本。":"A pinned version is unavailable. Check the node and its version.");
+    });
+    return ()=>ctl.abort();
+  },[pins,apiBase,locale]);
+  const nodeAgent = (n:WorkflowDefinition["nodes"][number]) => n.agentVersion ? boundAgents.get(pinKey(n)) : agentMap.get(n.agentId);
   const nodes = useMemo<Node<AgentNodeData>[]>(() => {
     if (!draft) return [];
     return draft.workflow.nodes.flatMap((item, index) => {
-      const agent = agentMap.get(item.agentId);
+      const agent = nodeAgent(item);
       if (!agent) return [];
       return [{ id: item.id, type: "agent", position: item.position ?? { x: 80 + index * 360, y: 120 }, data: { agent, locale } }];
     });
-  }, [draft, agentMap, locale]);
+  }, [draft, agentMap, boundAgents, locale]);
   const edges = useMemo<Edge[]>(() => {
     if (!draft) return [];
     return draft.workflow.connections
@@ -745,14 +754,21 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
   };
 
   const retryComposition = async () => {
-    if (!draft) return;
+    if (!draft || busy || dirtyRef.current) return;
     setBusy(true); setMessage("");
     try {
-      const response = await fetch(`${apiBase}/api/authoring/workflows/${encodeURIComponent(draft.draft_id)}/reconcile`, {
-        method: "POST",
-      });
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.detail?.message ?? payload.detail ?? "Composition retry failed");
+      const reconcile = async (confirmation = "") => {
+        const suffix = confirmation ? "?confirmation=" + encodeURIComponent(confirmation) : "";
+        const response = await fetch(`${apiBase}/api/authoring/workflows/${encodeURIComponent(draft.draft_id)}/reconcile${suffix}`, {method:"POST"});
+        return {response, payload:await response.json()};
+      };
+      let {response,payload} = await reconcile();
+      if (!response.ok && payload.detail?.code === "workflow_reconcile_confirmation_required") {
+        const {confirmation,paths} = payload.detail.detail;
+        if (dirtyRef.current || !window.confirm((locale==="zh"?"按当前目录重新生成会替换以下内容。确认继续？":"Rebuild from the catalog and replace these fields?")+"\n"+paths.join("\n"))) return;
+        ({response,payload} = await reconcile(confirmation));
+      }
+      if (!response.ok || dirtyRef.current) throw new Error(payload.detail?.message ?? (locale==="zh"?"请核对当前编辑。":"Review the current edits."));
       applyDraft(payload as Draft);
       if (payload.status === "planning") pollDraft(payload.draft_id);
     } catch (error) {
@@ -883,28 +899,26 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
       .filter(Boolean),
   );
 
+  const validatingRef = useRef(false);
   const validate = async () => {
-    if (!draft) return;
+    if (!draft || validatingRef.current || busy || dirty || !canValidate) return;
+    const requestId = crypto.randomUUID();
+    let submitted = false;
     const requiredInputs = (draft.workflow.inputSchema.required ?? [])
       .filter((name) => !integrationOwnedInputs.has(name));
     const needsDiscovery = requiredInputs.some((name) => !(validationInputs[name] ?? "").trim());
+    if (draft.validation_run_id && !window.confirm(locale==="zh"?"确认使用本次参数重新执行真实只读验证？":"Confirm another live read-only validation with these inputs?")) return;
+    validatingRef.current = true;
     setBusy(true); setValidating(true); setMessage("");
     setValidationFeedback({ kind: "progress", text: needsDiscovery ? t.discovering : t.validating });
     try {
-      let current = draft;
-      if (current.status === "draft") {
-        const saved = await fetch(`${apiBase}/api/authoring/workflows/${encodeURIComponent(current.draft_id)}`, {
-          method: "PUT", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ expectedRevision: current.revision, workflow: current.workflow }),
-        });
-        const savedPayload = await saved.json();
-        if (!saved.ok) throw new Error(savedPayload.detail?.message ?? "Save failed");
-        current = savedPayload as Draft; applyDraft(current);
-      }
+      const current = draft;
+      submitted = true;
       const response = await fetch(`${apiBase}/api/authoring/workflows/${encodeURIComponent(current.draft_id)}/validate`, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          autoDiscover: true,
+          aiReview, expectedRevision: current.revision, requestId,
+          autoDiscover: needsDiscovery,
           expectations: expectations.map((item) => serializeExpectation(
             item,
             current.workflow.outputSchema.properties[item.output],
@@ -915,6 +929,7 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
         }),
       });
       const payload = await response.json();
+      submitted = false;
       if (!response.ok) {
         const envelope = payload.detail && typeof payload.detail === "object" ? payload.detail : {};
         const errorDetail = envelope.detail && typeof envelope.detail === "object" ? envelope.detail : {};
@@ -938,17 +953,58 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
       if (payload.validation_run_id) connectValidationEvents(payload.draft_id, payload.validation_run_id);
       else pollDraft(payload.draft_id);
     } catch (error) {
-      setValidationFeedback({ kind: "error", text: error instanceof Error ? error.message : String(error) });
-    } finally { setBusy(false); setValidating(false); }
+      if (submitted) {
+        setValidationFeedback({kind:"error",text:locale==="zh"?"验证提交结果待核对，请勿重复提交。":"Validation response unknown. Do not resubmit."});
+        const response = await fetch(`${apiBase}/api/authoring/workflows/${encodeURIComponent(draft.draft_id)}`).catch(()=>null);
+        const value = response?.ok ? await response.json().catch(()=>null) as Draft | null : null;
+        if (value?.validation?.request_id===requestId && !dirtyRef.current) {
+          applyDraft(value); setValidationFeedback(null);
+          if (value.validation_run_id || value.validation.dispatch_pending) pollDraft(value.draft_id);
+        }
+      } else setValidationFeedback({ kind: "error", text: error instanceof Error ? error.message : String(error) });
+    } finally { validatingRef.current=false; setBusy(false); setValidating(false); }
   };
 
+  const publishBusy = useRef(false);
+  const publishKey = draft ? `sapba:workflow-publish:${draft.draft_id}` : "";
+  const [pendingPublication, setPendingPublication] = useState("");
+  useEffect(() => {
+    try { setPendingPublication(publishKey ? sessionStorage.getItem(publishKey) || "" : ""); }
+    catch { setPendingPublication(""); }
+  }, [publishKey]);
   const publish = async () => {
-    if (!draft) return;
+    if (!draft || publishBusy.current) return;
+    publishBusy.current = true;
     setBusy(true); setMessage("");
     try {
-      const response = await fetch(`${apiBase}/api/authoring/workflows/${encodeURIComponent(draft.draft_id)}/publish`, {
+      const url = `${apiBase}/api/authoring/workflows/${encodeURIComponent(draft.draft_id)}`;
+      const prior = sessionStorage.getItem(publishKey);
+      const clear = () => { sessionStorage.removeItem(publishKey); setPendingPublication(""); };
+      const reason = (code: string, fallback: string) => code === "git_publication_base_changed"
+        ? (locale === "zh" ? "正式版本已更新，请重新准备。草稿和仍适用的验证结果已保留。" : "The official version changed. Prepare again; your draft and applicable validation are retained.")
+        : code === "git_worktree_dirty" ? (locale === "zh" ? "正式发布目录有未提交改动，请维护人员核对。" : "The official publication checkout needs attention.") : fallback;
+      if (prior) {
+        const response = await fetch(`${url}?publicationRequestId=${encodeURIComponent(prior)}`, {cache:"no-store"});
+        if (!response.ok) throw new Error(String(response.status));
+        const original = await response.json();
+        const op = original.publicationOperation;
+        if (op?.requestId === prior && op.state === "published" && op.commit_sha && original.validation?.commit_sha === op.commit_sha) {
+          clear(); applyDraft(original); onPublished?.(String(original.workflow.id), op.commit_sha); return;
+        }
+        if (op?.requestId === prior && op.state === "published" && op.projection_pending) {
+          setMessage(locale === "zh" ? "工作流已发布，目录记录待同步；不需要再次发布。" : "Published; catalog synchronization pending. Do not republish."); return;
+        }
+        if (op?.requestId === prior && op.state === "failed") {
+          clear(); setMessage(reason(op.code, op.code)); return;
+        }
+        setMessage(locale === "zh" ? "原发布结果尚未确认；仅核对状态，不重复提交。" : "The original publication is unconfirmed; no new request was sent."); return;
+      }
+      const id = crypto.randomUUID();
+      sessionStorage.setItem(publishKey, id); setPendingPublication(id);
+      const response = await fetch(`${url}/publish`, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          requestId: id, expectedRevision: draft.revision,
           acknowledgeInconclusive: validationVerdict === "inconclusive" && validationAccepted,
           validationRunId: validationReport?.run_id ?? null,
           validationReportDigest: validationReport?.report_digest ?? null,
@@ -956,17 +1012,28 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
         }),
       });
       const payload = await response.json();
-      if (!response.ok) throw new Error(payload.detail?.message ?? payload.detail ?? "Publish failed");
+      if (!response.ok) {
+        const code = payload.detail?.code;
+        if (code === "workflow_publication_projection_pending") {
+          setMessage(locale === "zh" ? "已发布，目录记录待同步。请核对原操作，不要重复发布。" : "Published; catalog reconciliation pending. Check the original operation."); return;
+        }
+        if (response.status < 500 && !["workflow_publication_pending","workflow_publication_unconfirmed"].includes(code)) {
+          clear(); setMessage(reason(code, payload.detail?.message ?? "Publish failed")); return;
+        }
+        throw new Error("unconfirmed");
+      }
+      if (payload?.status !== "published" || !payload.workflow?.id) throw new Error("unconfirmed");
+      clear();
       applyDraft(payload as Draft);
       setMessage(`${t.publish} · ${payload.validation?.branch ?? ""}`);
-      onPublished?.(String(payload.workflow?.id ?? draft.workflow.id));
+      onPublished?.(String(payload.workflow.id), payload.validation?.commit_sha);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : String(error));
-    } finally { setBusy(false); }
+      setMessage(locale === "zh" ? "无法确认发布结果，请核对原操作，不要重复发布。" : "Unable to confirm publication. Check the original operation; do not publish again.");
+    } finally { publishBusy.current = false; setBusy(false); }
   };
 
   const selected = draft?.workflow.nodes.find((node) => node.id === selectedNode);
-  const selectedAgent = selected ? agentMap.get(selected.agentId) : undefined;
+  const selectedAgent = selected ? nodeAgent(selected) : undefined;
   const composition = draft?.composition;
   const gaps = composition?.gaps ?? [];
   const dismissedRequestedOutputs = composition?.output_normalization?.dismissed_requested_outputs ?? [];
@@ -991,7 +1058,7 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
     && Number(acceptedDesign.revision ?? 0) === draft.revision
     && String(acceptedDesign.workflow_hash ?? "") === conversation?.current_workflow_hash);
   const designReady = Boolean(draft?.workflow.nodes.length) && gaps.length === 0 && draft?.status !== "planning" && draft?.status !== "waiting_input";
-  const canValidate = designReady && designAccepted;
+  const canValidate = designReady && designAccepted && !dirty;
   const validationPhase = String(draft?.validation?.phase ?? (draft?.validation?.live_status === "running" ? "running" : "not_started"));
   const validationVerdict = String(validationReport?.verdict ?? draft?.validation?.verdict ?? "pending");
   const preflightReviewValue = draft?.validation?.preflight_review ?? draft?.validation?.runtime_review;
@@ -1009,7 +1076,7 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
       ?? preflightReview?.review_policy_version
       ?? 0,
   );
-  const preflightStale = validationVerdict === "blocked" && reviewPolicyVersion < WORKFLOW_REVIEW_POLICY_VERSION;
+  const preflightStale = validationVerdict === "blocked" && Boolean(preflightReview) && reviewPolicyVersion < WORKFLOW_REVIEW_POLICY_VERSION;
   const validationTerminal = validationReport?.phase === "completed" && ["pass", "inconclusive", "fail", "blocked"].includes(validationVerdict);
   const acceptedValidation = conversation?.accepted_validation && typeof conversation.accepted_validation === "object"
     ? conversation.accepted_validation as Record<string, unknown>
@@ -1036,33 +1103,7 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
   };
   const pendingFeedback = composition?.conversation?.pending_feedback;
 
-  const prepareAssistant = async (intent: "explain" | "revise", requestId: string): Promise<Draft> => {
-    if (!draft) {
-      const creationKey = "workflow-assistant-create-request";
-      const creationId = sessionStorage.getItem(creationKey) ?? requestId;
-      sessionStorage.setItem(creationKey, creationId);
-      const workflow = emptyWorkflow();
-      const response = await fetch(`${apiBase}/api/authoring/workflows`, {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ requestId: creationId, title: workflow.title, description: workflow.description, workflow }),
-      });
-      const value = await response.json();
-      if (!response.ok) throw new Error(value.detail?.code ?? "Draft creation failed");
-      sessionStorage.removeItem(creationKey);
-      applyDraft(value); moveToStep("review", value.draft_id); return value;
-    }
-    if (intent === "revise" && dirty) {
-      if (!window.confirm(locale === "zh" ? "保存当前编辑后交给 AI 修改？" : "Save current edits before AI revision?")) throw new Error(locale === "zh" ? "已取消保存" : "Save cancelled");
-      const response = await fetch(`${apiBase}/api/authoring/workflows/${draft.draft_id}`, {
-        method: "PUT", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ expectedRevision: draft.revision, workflow: draft.workflow }),
-      });
-      const value = await response.json();
-      if (!response.ok) throw new Error(value.detail?.code ?? "Save failed");
-      applyDraft(value); return value;
-    }
-    return draft;
-  };
+  const openWork = (prompt="") => openWorkAssistant({prompt,...(draft ? {target:{kind:"workflow",id:draft.draft_id,revision:draft.revision}}: {})});
   const refreshAssistantDraft = () => {
     if (!draft || dirty) return;
     void fetch(`${apiBase}/api/authoring/workflows/${draft.draft_id}`).then(async response => {
@@ -1074,6 +1115,15 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
     });
   };
 
+  useEffect(()=>{
+    const applied=(e:Event)=>{const target=(e as CustomEvent<WorkTarget>).detail;
+      if(target?.kind==="workflow" && target.id===draft?.draft_id){
+        if(dirtyRef.current)setMessage(locale==="zh"?"助手已保存新修订；当前未保存的编辑已保留，请核对版本。":"The assistant saved a revision. Your unsaved edits were retained; review the versions.");
+        else refreshAssistantDraft();
+      }};
+    window.addEventListener("sapba:work-assistant-applied",applied);
+    return ()=>window.removeEventListener("sapba:work-assistant-applied",applied);
+  },[draft?.draft_id,dirty,locale]);
   if (restoringDraft || restoreFailed) return <main className="workflow-builder-shell" aria-busy={restoringDraft}>
     <p role={restoreFailed ? "alert" : "status"}>{restoreFailed
       ? locale === "zh" ? "无法恢复已保存草稿，请刷新重试。" : "The saved draft could not be restored. Reload to retry."
@@ -1082,22 +1132,19 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
   </main>;
 
   return (
-    <main ref={annotationRoot} className="workflow-builder-shell">
-      <WorkflowAssistant apiBase={apiBase} locale={locale} draftId={draft?.draft_id} revision={draft?.revision}
-        step={activeStep} fieldPath={assistantField ?? (selectedNode && draft?.workflow.nodes.some(node => node.id === selectedNode) ? `/nodes/${draft.workflow.nodes.findIndex(node => node.id === selectedNode)}` : undefined)}
-        fieldLabel={assistantField === "/title" ? (locale === "zh" ? "名称" : "Name") : assistantField === "/description" ? (locale === "zh" ? "描述" : "Description") : selectedNode ?? undefined} openRequest={assistantOpen}
-        published={draft?.status === "published"} dirty={dirty} busy={busy}
-        prepare={prepareAssistant} refresh={refreshAssistantDraft} onLeaveGuard={registerAnnotationLeave}
-        annotationHost={draft ? workflowAnnotationHost({
-          workflow: draft.workflow, draftId: draft.draft_id, revision: draft.revision, root: () => annotationRoot.current,
-          reveal: reference => { moveToStep("review", draft.draft_id); setAdvanced(true); if (reference.objectKind === "node" && reference.objectId) setSelectedNode(reference.objectId); },
-        }) : undefined} />
+    <main ref={annotationRoot} data-work-kind="workflow" data-work-step={activeStep} data-work-dirty={dirty} data-work-id={draft?.draft_id} data-work-revision={draft?.revision} className="workflow-builder-shell">
+      <button type="button" className="workflow-assistant-toggle" aria-haspopup="dialog" onClick={()=>openWork()}>{locale==="zh"?"打开工作助手":"Open work assistant"}</button>
+      {draft && <PreviousWorkflowAssistant key={draft.draft_id} draftId={draft.draft_id} apiBase={apiBase} locale={locale}/>}
+      {draft && <WorkPageAnnotations key={draft.draft_id} locale={locale} enabled={!busy && !dirty} open={openWork} leave={annotationLeaveGuard} host={workflowAnnotationHost({
+        workflow:draft.workflow,draftId:draft.draft_id,revision:draft.revision,root:()=>annotationRoot.current,
+        reveal:ref=>{moveToStep("review",draft.draft_id);setAdvanced(true);if(ref.objectKind==="node" && ref.objectId)setSelectedNode(ref.objectId);},
+      })}/>}
       <header className="workflow-builder-heading">
         <div><p className="eyebrow">Workflow Factory</p><h1>{t.title}</h1><p>{t.lead}</p></div>
       </header>
       {draft && <div className="workflow-assistant-buttons">
-        <button type="button" onClick={() => { setSelectedNode(null); setAssistantField("/title"); setAssistantOpen(n => n + 1); }}>{locale === "zh" ? "让 AI 调整名称" : "Adjust name with AI"}</button>
-        <button type="button" onClick={() => { setSelectedNode(null); setAssistantField("/description"); setAssistantOpen(n => n + 1); }}>{locale === "zh" ? "让 AI 调整描述" : "Adjust description with AI"}</button>
+        <button type="button" onClick={()=>openWork(locale==="zh"?"只调整工作流名称（/title）。":"Adjust only the workflow name (/title).")}>{locale === "zh" ? "让 AI 调整名称" : "Adjust name with AI"}</button>
+        <button type="button" onClick={()=>openWork(locale==="zh"?"只调整工作流描述（/description）。":"Adjust only the workflow description (/description).")}>{locale === "zh" ? "让 AI 调整描述" : "Adjust description with AI"}</button>
       </div>}
 
       <nav className="workflow-wizard" aria-label={locale === "zh" ? "工作流构建步骤" : "Workflow authoring steps"}>
@@ -1144,11 +1191,11 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
             </div>
             <ol>{draft.workflow.connections.map((connection, index) => <li key={index} data-workflow-connection={connectionId(connection)} tabIndex={0} data-assistant-label={connectionId(connection)}>{connectionId(connection)}</li>)}</ol>
           </details>
-          <ol className="workflow-annotation-nodes">{draft.workflow.nodes.map(node => <li key={node.id} data-workflow-node={node.id} tabIndex={0} data-assistant-label={agentMap.get(node.agentId)?.title[locale] || node.id}><strong>{agentMap.get(node.agentId)?.title[locale] || node.id}</strong><small>{node.id}</small></li>)}</ol>
+          <ol className="workflow-annotation-nodes">{draft.workflow.nodes.map(node => <li key={node.id} data-workflow-node={node.id} tabIndex={0} data-assistant-label={nodeAgent(node)?.title[locale] || node.id}><strong>{nodeAgent(node)?.title[locale] || node.id}</strong><small>{node.id}</small></li>)}</ol>
         </section>
         {dismissedRequestedOutputs.length > 0 && <section className="workflow-normalization-note" role="note"><strong>{t.normalizedOutputs} · {dismissedRequestedOutputs.length}</strong><p>{t.normalizedOutputsHelp}</p><code>{dismissedRequestedOutputs.map((item) => `${item.stage_id}.${item.port}`).join(" · ")}</code></section>}
-        {hasComposition && <section className="workflow-composition-summary"><div className="workflow-intent-summary"><span>{t.intent}</span><h2>{localizedText(composition?.intent, locale) || requirement}</h2></div><div className="workflow-route-heading"><h2>{t.route}</h2><small>{draft.workflow.nodes.length} / {(composition?.stages ?? []).length} {t.matchedAgent}</small></div><ol className="workflow-route-list">{(composition?.stages ?? []).map((stage, index) => { const gap = gaps.find((item) => item.stage_id === stage.id); const agent = stage.agent_id ? agentMap.get(stage.agent_id) : undefined; return <li className={gap ? "is-gap" : "is-matched"} key={stage.id}><span className="workflow-route-index">{index + 1}</span><div><strong>{localizedText(stage.capability, locale)}</strong><small>{gap ? t.missingAgent : `${t.matchedAgent} · ${agent?.title[locale] ?? stage.agent_id}`}</small></div></li>; })}</ol></section>}
-        {gaps.length > 0 && <section className="workflow-gap-panel"><header><div><p className="eyebrow">Blocked</p><h2>{t.gapTitle}</h2><p>{t.gapHelp}</p></div><strong>{gaps.length}</strong></header><div className="workflow-gap-list">{gaps.map((gap) => { const agentGap = (gap.gap_type ?? "agent_missing") === "agent_missing"; const pluginPath = `/${locale}/plugins?capability=${encodeURIComponent(gap.required_capability ?? "mail.v1")}&operation=${encodeURIComponent(gap.required_operation ?? "")}&runtime=${encodeURIComponent(gap.target_runtime_provider_id ?? "")}&workflowDraft=${encodeURIComponent(draft.draft_id)}&gap=${encodeURIComponent(gap.gap_id)}`; return <article key={gap.gap_id}><div><small>{agentGap ? t.missingAgent : `${t.integrationGap} · ${gap.gap_type}`}</small><h3>{localizedText(gap.title, locale)}</h3><p>{localizedText(gap.description, locale)}</p></div>{agentGap && <dl><div><dt>Inputs</dt><dd>{(gap.required_inputs ?? []).map((port) => `${port.name}: ${port.type}`).join(" · ") || "—"}</dd></div><div><dt>Outputs</dt><dd>{(gap.required_outputs ?? []).map((port) => `${port.name}: ${port.type}`).join(" · ") || "—"}</dd></div></dl>}{gap.agent_draft_id && <p className="workflow-gap-draft"><strong>{t.gapDraft}: {gap.agent_draft_id}</strong><br /><span>{t.awaitingCatalog}</span></p>}<a className="workflow-gap-action" href={agentGap ? `${askPath}?workflowDraft=${encodeURIComponent(draft.draft_id)}&gap=${encodeURIComponent(gap.gap_id)}` : pluginPath}>{agentGap ? t.createGapAgent : t.resolvePluginGap}</a></article>; })}</div></section>}
+        {hasComposition && <section className="workflow-composition-summary"><div className="workflow-intent-summary"><span>{t.intent}</span><h2>{localizedText(composition?.intent, locale) || requirement}</h2></div><div className="workflow-route-heading"><h2>{t.route}</h2><small>{draft.workflow.nodes.length} / {(composition?.stages ?? []).length} {t.matchedAgent}</small></div><ol className="workflow-route-list">{(composition?.stages ?? []).map((stage, index) => { const gap = gaps.find((item) => item.stage_id === stage.id); const current = draft.workflow.nodes.find(n=>n.id===stage.id); const agent = current ? nodeAgent(current) : undefined; return <li className={gap ? "is-gap" : "is-matched"} key={stage.id}><span className="workflow-route-index">{index + 1}</span><div><strong>{localizedText(stage.capability, locale)}</strong><small>{gap ? localizedText(gap.title, locale) : `${t.matchedAgent} · ${agent?.title[locale] ?? stage.agent_id}`}</small></div></li>; })}</ol></section>}
+        {gaps.length > 0 && <section className="workflow-gap-panel"><header><div><p className="eyebrow">Blocked</p><h2>{t.gapTitle}</h2><p>{t.gapHelp}</p></div><strong>{gaps.length}</strong>{gaps.some(g=>String(g.gap_type)!=="output_missing") && <button type="button" disabled={busy||dirty} onClick={retryComposition}>{locale==="zh"?"核对目录变化":"Check catalog changes"}</button>}</header><div className="workflow-gap-list">{gaps.map((gap) => { const outputGap = String(gap.gap_type) === "output_missing"; const agentGap = (gap.gap_type ?? "agent_missing") === "agent_missing"; const pluginPath = `/${locale}/plugins?capability=${encodeURIComponent(gap.required_capability ?? "mail.v1")}&operation=${encodeURIComponent(gap.required_operation ?? "")}&runtime=${encodeURIComponent(gap.target_runtime_provider_id ?? "")}&workflowDraft=${encodeURIComponent(draft.draft_id)}&gap=${encodeURIComponent(gap.gap_id)}`; return <article key={gap.gap_id}><div><small>{outputGap ? (locale==="zh"?"需核对输出映射":"Check output mapping") : agentGap ? t.missingAgent : `${t.integrationGap} · ${gap.gap_type}`}</small><h3>{localizedText(gap.title, locale)}</h3><p>{localizedText(gap.description, locale)}</p></div>{agentGap && <dl><div><dt>Inputs</dt><dd>{(gap.required_inputs ?? []).map((port) => `${port.name}: ${port.type}`).join(" · ") || "—"}</dd></div><div><dt>Outputs</dt><dd>{(gap.required_outputs ?? []).map((port) => `${port.name}: ${port.type}`).join(" · ") || "—"}</dd></div></dl>}{gap.agent_draft_id && <p className="workflow-gap-draft"><strong>{t.gapDraft}: {gap.agent_draft_id}</strong><br /><span>{t.awaitingCatalog}</span></p>}{!outputGap && <a className="workflow-gap-action" href={agentGap ? `${askPath}?workflowDraft=${encodeURIComponent(draft.draft_id)}&gap=${encodeURIComponent(gap.gap_id)}` : pluginPath}>{agentGap ? t.createGapAgent : t.resolvePluginGap}</a>}</article>; })}</div></section>}
         <div className="workflow-review-toolbar"><button data-annotation-navigation onClick={() => setAdvanced((value) => !value)}>{advanced ? t.hideAdvanced : t.advanced}</button>{advanced && <button disabled={busy} onClick={save}>{t.save}</button>}</div>
         {advanced && <section className="workflow-builder-grid"><aside className="workflow-agent-palette"><h2>{t.agents}</h2>{agents.map((agent) => <button key={agent.slug} onClick={() => addAgent(agent)}><strong>{agent.title[locale]}</strong><small>{agent.module} · {agent.slug}</small></button>)}</aside><div className="workflow-canvas" aria-label={t.title}><ReactFlow nodes={nodes} edges={edges} nodeTypes={nodeTypes} onConnect={onConnect} onNodeClick={(_, node) => setSelectedNode(node.id)} onNodesChange={(changes) => {
           const moves = changes.flatMap(change => {
@@ -1168,10 +1215,12 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
         <section className="workflow-validation-panel">
           <div className={`workflow-validation-status is-${validationVerdict}`} aria-live="polite">{["preflight", "queued", "running"].includes(validationPhase) && <span className="workflow-spinner" />}<div><strong>{statusText}</strong>{draft.validation_run_id && <small>{draft.validation_run_id}</small>}{["preflight", "queued", "running"].includes(validationPhase) && Boolean(progress?.phase) && <small>{String(progress?.phase)}{progress?.current_node_id ? ` · ${String(progress.current_node_id)}` : ""}</small>}</div></div>
           {validationVerdict === "blocked" && preflightReview && <section className="workflow-preflight-blocked" role="alert"><header><div><p className="eyebrow">{t.preflightTitle}</p><h2>{preflightStale ? t.preflightStale : t.preflightBlockedTitle}</h2></div><strong>{preflightIssues.length}</strong></header><p>{preflightSummary || t.preflightBlockedHelp}</p><p className="workflow-preflight-no-sap">{preflightStale ? t.preflightStaleHelp : t.preflightNoSap}</p>{preflightIssues.length > 0 && <div className="workflow-preflight-issues">{preflightIssues.map((issue, index) => { const issueMessage = issue.message && typeof issue.message === "object" ? localizedText(issue.message as { zh?: string; en?: string }, locale) : String(issue.message ?? ""); return <article key={`${String(issue.code ?? "issue")}:${index}`}><div><code>{String(issue.code ?? "workflow_review_issue")}</code><strong>{issueMessage}</strong></div><dl>{issue.node_id != null && <div><dt>{t.issueNode}</dt><dd><code>{String(issue.node_id)}</code></dd></div>}{issue.port != null && <div><dt>{t.issuePort}</dt><dd><code>{String(issue.port)}</code></dd></div>}</dl></article>; })}</div>}</section>}
+          <label><input type="checkbox" checked={aiReview} disabled={busy} onChange={e=>setAiReview(e.target.checked)}/> {locale==="zh"?"额外请 AI 预审设计（可选）":"Request AI design review (optional)"}</label>
+          {["fail","blocked"].includes(validationVerdict) && <button type="button" disabled={busy} onClick={()=>openWork(locale==="zh"?"请根据这次验证失败的记录分析并提供修复候选，暂不保存，不要重跑。":"Investigate the failed validation and propose a repair. Do not save or rerun.")}>{locale==="zh"?"分析并修复":"Diagnose and repair"}</button>}
           <h2>{t.validationInputs}</h2><p>{t.autoDiscover}</p>
           <div className="workflow-validation-inputs">{Object.entries(draft.workflow.inputSchema.properties ?? {}).filter(([name, schema]) => schema["x-sapba-workflow-only"] !== true && !integrationOwnedInputs.has(name)).map(([name, schema]) => { const required = (draft.workflow.inputSchema.required ?? []).includes(name); return <label className={required ? "is-required" : ""} key={name}><span>{schema.title?.[locale] ?? name}{required && <em>{t.required}</em>}</span>{schema.type === "array" ? <textarea rows={4} aria-required={required} value={validationInputs[name] ?? ""} placeholder={schema.placeholder?.[locale] ?? (locale === "zh" ? "每行或用逗号分隔" : "One per line or comma-separated")} onChange={(event) => setValidationInputs((current) => ({ ...current, [name]: event.target.value }))} /> : <input type={schema.format === "date" ? "date" : schema.type === "number" || schema.type === "integer" ? "number" : "text"} aria-required={required} value={validationInputs[name] ?? ""} placeholder={schema.placeholder?.[locale] ?? name} onChange={(event) => setValidationInputs((current) => ({ ...current, [name]: event.target.value }))} />}</label>; })}</div>
-          <div className="workflow-expectations"><div><h2>{t.expectations}</h2><p>{t.expectationsHelp}</p></div>{expectations.map((item, index) => <div className="workflow-expectation-row" key={`${item.output}:${index}`}><label><span>{t.expectedOutput}</span><select value={item.output} onChange={(event) => updateExpectation(index, { ...item, output: event.target.value })}>{outputNames.map((name) => <option key={name} value={name}>{name}</option>)}</select></label><label><span>{t.expectedOperator}</span><select value={item.operator} onChange={(event) => { const operator = event.target.value as ValidationExpectation["operator"]; updateExpectation(index, { output: item.output, operator, ...(operator === "exists" || operator === "non_empty" ? {} : { expected: "" }), ...(operator === "decimal_within" ? { tolerance: "0.01" } : {}) }); }}>{["equals", "one_of", "exists", "non_empty", "decimal_within"].map((operator) => <option key={operator}>{operator}</option>)}</select></label>{!["exists", "non_empty"].includes(item.operator) && <label><span>{t.expectedValue}</span><input value={Array.isArray(item.expected) ? item.expected.join(", ") : String(item.expected ?? "")} onChange={(event) => updateExpectation(index, { ...item, expected: item.operator === "one_of" ? event.target.value.split(/[,，]/).map((value) => value.trim()).filter(Boolean) : event.target.value })} /></label>}{item.operator === "decimal_within" && <label><span>{t.tolerance}</span><input type="number" min="0" step="any" value={item.tolerance ?? "0.01"} onChange={(event) => updateExpectation(index, { ...item, tolerance: event.target.value })} /></label>}<button className="danger-button" onClick={() => setExpectations((current) => current.filter((_, itemIndex) => itemIndex !== index))}>{t.remove}</button></div>)}<button disabled={expectations.length >= Math.min(20, outputNames.length)} onClick={addExpectation}>{t.addExpectation}</button></div>
-          <div className="workflow-stage-actions"><button onClick={() => moveToStep("review", draft.draft_id)}>{validationVerdict === "blocked" ? t.returnToReview : t.back}</button><button className="primary" disabled={busy || !canValidate} onClick={validate}>{validating && <span className="workflow-spinner workflow-spinner--button" />}{validating ? t.validating : validationVerdict === "blocked" ? t.retryPreflight : t.validate}</button></div>
+          <div className="workflow-expectations"><div><h2>{t.expectations}</h2><p>{t.expectationsHelp}</p></div>{expectations.map((item, index) => <div className="workflow-expectation-row" key={`${item.output}:${index}`}><label><span>{t.expectedOutput}</span><select value={item.output} onChange={(event) => updateExpectation(index, { ...item, output: event.target.value })}>{outputNames.map((name) => <option key={name} value={name}>{name}</option>)}</select></label><label><span>{t.expectedOperator}</span><select value={item.operator} onChange={(event) => { const operator = event.target.value as ValidationExpectation["operator"]; updateExpectation(index, { output: item.output, operator, ...(operator === "exists" || operator === "non_empty" ? {} : { expected: "" }), ...(operator === "decimal_within" ? { tolerance: "0.01" } : {}) }); }}>{["equals", "one_of", "exists", "non_empty", "decimal_within"].map((operator) => <option key={operator}>{operator}</option>)}</select></label>{!["exists", "non_empty"].includes(item.operator) && <label><span>{t.expectedValue}</span><input value={Array.isArray(item.expected) ? item.expected.join(", ") : String(item.expected ?? "")} onChange={(event) => updateExpectation(index, { ...item, expected: item.operator === "one_of" ? event.target.value.split(/[,，]/).map((value) => value.trim()).filter(Boolean) : event.target.value })} /></label>}{item.operator === "decimal_within" && <label><span>{t.tolerance}</span><input type="number" min="0" step="any" value={item.tolerance ?? "0.01"} onChange={(event) => updateExpectation(index, { ...item, tolerance: event.target.value })} /></label>}<button className="danger-button" onClick={() => setExpectations((current) => current.filter((_, itemIndex) => itemIndex !== index))}>{t.remove}</button></div>)}<button disabled={expectations.length >= outputNames.length} onClick={addExpectation}>{t.addExpectation}</button></div>
+          <div className="workflow-stage-actions"><button onClick={() => moveToStep("review", draft.draft_id)}>{validationVerdict === "blocked" ? t.returnToReview : t.back}</button><button className="primary" disabled={busy || !canValidate || Boolean(draft.validation.dispatch_pending) || ["running","queued"].includes(validationPhase)} onClick={validate}>{validating && <span className="workflow-spinner workflow-spinner--button" />}{validating ? t.validating : aiReview && validationVerdict === "blocked" ? t.retryPreflight : t.validate}</button></div>
         </section>
         {validationReport?.phase === "completed" && <ValidationReportPanel report={validationReport} locale={locale} apiBase={apiBase} draftId={draft.draft_id} runPath={runPath} labels={t} />}
         {validationReport?.phase === "completed" && validationReport.verdict === "inconclusive" && <div className="workflow-acknowledgement"><EvidenceGapList gaps={validationReport.evidence_gaps ?? []} locale={locale} emptyLabel={t.noEvidenceGaps} /><label><input type="checkbox" checked={acknowledge} onChange={(event) => setAcknowledge(event.target.checked)} /><span>{t.acknowledgeDetailed}</span></label><small>{t.acknowledgementHelp}</small></div>}
@@ -1179,14 +1228,14 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
         {validationReport?.phase === "completed" && <div className="workflow-stage-actions"><button className="primary" disabled={!validationAcceptable || busy || validationVerdict === "inconclusive" && !acknowledge} onClick={acceptValidation}>{t.acceptValidation}</button></div>}
       </section>}
 
-      {activeStep === "publish" && draft && <section className="workflow-wizard-stage"><section className="workflow-publish-panel"><h2>{t.publishSummary}</h2>{validationReport ? <><dl><div><dt>{t.statusLabel}</dt><dd><strong>{validationStatusText("completed", validationReport.verdict, validationReport.run_id, t)}</strong></dd></div><div><dt>Run</dt><dd><code>{validationReport.run_id}</code></dd></div><div><dt>{t.reportDigest}</dt><dd><code>{validationReport.report_digest ?? "—"}</code></dd></div></dl><p>{publishable ? t.publishReady : t.publishBlocked}</p>{validationReport.verdict === "inconclusive" && <div className="workflow-acknowledgement"><h3>{t.evidenceGaps}</h3><EvidenceGapList gaps={validationReport.evidence_gaps ?? []} locale={locale} emptyLabel={t.noEvidenceGaps} /><p>{t.validationAccepted}</p><small>{t.acknowledgementHelp}</small></div>}</> : <p>{t.noValidation}</p>}<div className="workflow-stage-actions"><button onClick={() => moveToStep("validate", draft.draft_id)}>{t.back}</button><button className="primary" disabled={busy || !publishable} onClick={publish}>{t.publish}</button></div></section></section>}
+      {activeStep === "publish" && draft && <section className="workflow-wizard-stage"><section className="workflow-publish-panel"><h2>{t.publishSummary}</h2>{validationReport ? <><dl><div><dt>{t.statusLabel}</dt><dd><strong>{validationStatusText("completed", validationReport.verdict, validationReport.run_id, t)}</strong></dd></div><div><dt>Run</dt><dd><code>{validationReport.run_id}</code></dd></div><div><dt>{t.reportDigest}</dt><dd><code>{validationReport.report_digest ?? "—"}</code></dd></div></dl><p>{publishable ? t.publishReady : t.publishBlocked}</p>{validationReport.verdict === "inconclusive" && <div className="workflow-acknowledgement"><h3>{t.evidenceGaps}</h3><EvidenceGapList gaps={validationReport.evidence_gaps ?? []} locale={locale} emptyLabel={t.noEvidenceGaps} /><p>{t.validationAccepted}</p><small>{t.acknowledgementHelp}</small></div>}</> : <p>{t.noValidation}</p>}<div className="workflow-stage-actions"><button onClick={() => moveToStep("validate", draft.draft_id)}>{t.back}</button><button className="primary" disabled={busy || (!publishable && !pendingPublication)} onClick={publish}>{pendingPublication ? (locale === "zh" ? "核对原发布" : "Check original publication") : t.publish}</button></div></section></section>}
     </main>
   );
 }
 
 function WorkflowConversationTimeline({ conversation, locale, labels: viewLabels, onUndo, busy }: { conversation: WorkflowConversation; locale: Locale; labels: typeof labels.zh | typeof labels.en; onUndo: (revision: number) => void; busy: boolean }) {
   return <section className="workflow-conversation" aria-live="polite">
-    <header><div><p className="eyebrow">Conversation</p><h2>{viewLabels.conversationTitle}</h2><p>{viewLabels.conversationHelp}</p></div><strong>{conversation.current_turn}/{conversation.turn_limit}</strong></header>
+    <header><div><p className="eyebrow">Conversation</p><h2>{viewLabels.conversationTitle}</h2><p>{viewLabels.conversationHelp}</p></div><strong>{conversation.current_turn}</strong></header>
     <div className="workflow-conversation-turns">{conversation.turns.map((turn) => {
       const latest = turn.turn === conversation.current_turn;
       const summary = turn.decision?.summary && typeof turn.decision.summary === "object"
@@ -1244,7 +1293,7 @@ function ValidationReportPanel({ report, locale, apiBase, draftId, runPath, labe
       <article><span>{viewLabels.completenessResult}</span><strong>{booleanLabel(completeness.source_complete, locale)} / {booleanLabel(completeness.business_complete, locale)}</strong></article>
       <article><span>{viewLabels.expectationResult}</span><strong>{expectations.length ? `${expectations.filter((item) => item.status === "pass").length}/${expectations.length}` : "—"}</strong></article>
     </div>
-    <section className="workflow-report-section"><h3>{viewLabels.preflightTitle}</h3><p>{reviewSummary || "—"}</p></section>
+    <section className="workflow-report-section"><h3>{viewLabels.preflightTitle}</h3><p>{review.verdict==="not_requested" ? (locale==="zh"?"未请求 AI 预审":"AI review not requested") : reviewSummary || "—"}</p></section>
     <section className="workflow-report-section"><h3>{viewLabels.normalizedInput}</h3><dl className="workflow-report-kv">{Object.entries(report.normalized_input ?? {}).map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{displayValue(value)}</dd></div>)}</dl><p><strong>{viewLabels.sampleSource}:</strong> {report.sample_source === "auto_discovered" ? viewLabels.autoDiscovered : viewLabels.userProvided}</p></section>
     <section className="workflow-report-section"><h3>{viewLabels.automaticChecks}</h3><ul className="workflow-check-list">{checks.map((item) => <li className={`is-${String(item.status ?? "")}`} key={String(item.id)}><strong>{String(item.id)}</strong><span>{localizedText(item.summary as { zh?: string; en?: string }, locale)}</span><em>{String(item.status)}</em></li>)}</ul></section>
     <section className="workflow-report-section"><h3>{viewLabels.nodeResults}</h3><div className="workflow-report-table-wrap"><table><thead><tr><th>{viewLabels.columns.node}</th><th>{viewLabels.columns.agent}</th><th>{viewLabels.columns.state}</th><th>{viewLabels.columns.childRun}</th><th>{viewLabels.columns.duration}</th><th>{viewLabels.columns.business}</th><th>{viewLabels.columns.source}</th><th>{viewLabels.columns.evidence}</th><th>{viewLabels.columns.tools}</th></tr></thead><tbody>{nodes.map((item) => <tr key={String(item.node_id)}><td>{String(item.node_id)}</td><td>{String(item.agent_id)}</td><td>{String(item.status)}</td><td>{item.child_run_id ? <a href={`${runPath}?run=${encodeURIComponent(String(item.child_run_id))}`}>{String(item.child_run_id)}</a> : "—"}</td><td>{formatDuration(item.duration_ms)}</td><td>{String(item.business_status ?? "—")}</td><td>{booleanLabel(item.source_complete, locale)}</td><td>{booleanLabel(item.evidence_complete, locale)}</td><td>{String(item.tool_call_count ?? 0)}</td></tr>)}</tbody></table></div></section>

@@ -2,6 +2,28 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ListResource, managementRows, filterManagementRows, acceptanceState, pollingDelay } from "../src/lib/agentManagement.ts";
 
+test("publication evidence is separate from a historical PASS and from draft status", () => {
+  const rows = managementRows([
+    { id: "sample", lifecycle: {state:"active"}, validation:{verdict:"PASS"}, publication_evidence:"needs_review" },
+    { id: "template", lifecycle: {state:"active"}, publication_evidence:"template" },
+    { id: "verified", lifecycle:{state:"active"}, publication_evidence:"published" },
+  ], [], "zh");
+  assert.deepEqual(filterManagementRows(rows,{module:"",state:"active",acceptance:""}).map(x=>x.id), ["verified"]);
+  assert.equal(rows.find(x=>x.id === "sample").acceptance, "PASS");
+  assert.equal(rows.find(x=>x.id === "sample").state, "publication_needs_review");
+});
+
+test("a version-exact historic runtime stays runnable without becoming published or getting PASS", () => {
+  const rows = managementRows([{id:"old",lifecycle:{state:"active"},publication_evidence:"legacy_runnable"},
+    {id:"inactive",lifecycle:{state:"inactive"},publication_evidence:"legacy_runnable"},
+    {id:"new",lifecycle:{state:"active"},publication_evidence:"needs_review"}], [], "zh");
+  assert.deepEqual(filterManagementRows(rows,{module:"",state:"active",acceptance:""}).map(x=>x.id), ["old"]);
+  const legacy = rows.find(x=>x.id === "old");
+  assert.equal(legacy.state,"legacy_runnable");
+  assert.notEqual(legacy.acceptance,"PASS");
+  assert.equal(rows.find(x=>x.id === "inactive").state,"inactive");
+});
+
 const agents = [
   { id: "a", module: "SD", title: { zh: "同名", en: "Same" }, lifecycle: { state: "active" }, validation: { verdict: "BLOCKED" } },
   { id: "b", module: "FI", title: { zh: "财务", en: "Finance" }, lifecycle: { state: "inactive" }, validation: { verdict: "PASS" } },

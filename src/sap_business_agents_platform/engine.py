@@ -352,6 +352,10 @@ class RunCoordinator:
                 agent = agent_package["manifest"]
             except (KeyError, PluginError) as exc:
                 raise RunExecutionError("Agent not found.", code="agent_not_found") from exc
+            from .publication_evidence import runtime_eligible
+            if "publication_evidence" in agent_package and not runtime_eligible(agent_package["publication_evidence"]):
+                raise RunExecutionError("Publication evidence is not confirmed for this Agent version.",
+                                        code="agent_publication_unverified")
             if agent_package.get("active") is False:
                 raise RunExecutionError(
                     "The fixed Agent is inactive and cannot accept new runs.",
@@ -883,6 +887,58 @@ class RunCoordinator:
         await self._schedule_run(run_id, request.mode)
         return run_id
 
+    async def _verify_answer_binding(self, record):
+        if not record.runtime or record.runtime.provider_id != 'workbuddy':
+            return
+        auth = getattr(getattr(self.planner, 'manager', None), 'authentication_service', None)
+        if auth is None:
+            return  # Injected offline planners have no authentication adapter.
+        from .sdk_manager import SDKManagerError
+        try:
+            await auth.verify_input_resume(record.runtime.model_dump(mode='json'))
+        except SDKManagerError as exc:
+            raise RunExecutionError('Runtime verification required before continuing.',
+                                    code=exc.code, detail=exc.detail) from exc
+
+    async def review_saved_quantity(self, run_id, request_id, broker):
+        """Recompute a saved aggregate, without restarting or changing a failed run."""
+        from .numeric_aggregation import review_control, saved_quantity_review
+        from .sdk_manager import SDKManagerError
+        record = self.store.get_run(run_id)
+        item = review_control(record, self.store.get_harness_state(run_id))
+        if not item or item["id"] != request_id:
+            raise RunExecutionError('No matching stored answer.', code='saved_review_unavailable')
+        self._require_harness_history(record)
+        def check_idle():
+            current = self.store.get_run(run_id)
+            task = self._active_execution_tasks.get(run_id)
+            if (not review_control(current, self.store.get_harness_state(run_id))
+                    or current.runtime != record.runtime or current.query != record.query
+                    or self.store.latest_execution_job_for_subject(run_id, statuses=('queued', 'running'))
+                    or (task is not None and not task.done())):
+                raise RunExecutionError('Saved review is not available.', code='saved_review_unavailable')
+        check_idle()
+        await self._verify_answer_binding(record)
+        try:
+            manager = self.planner.manager
+            snapshot = record.runtime.model_dump(mode='json')
+            async with manager.authentication_service.use('workbuddy', snapshot):
+                def checked():
+                    from .workbuddy_inspection import inspect
+                    environment = manager.workbuddy.environment
+                    with inspect(environment):
+                        manager.authentication_service.assert_binding("workbuddy", snapshot)
+                        environment.assert_operation(snapshot, 'free_query')
+                        return saved_quantity_review(broker, record, request_id)
+                result = await asyncio.to_thread(checked)
+                manager.authentication_service.assert_binding("workbuddy", snapshot)
+                check_idle()
+                return result
+        except SDKManagerError as exc:
+            raise RunExecutionError('Runtime verification required.', code=exc.code, detail=exc.detail) from exc
+        except (ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
+            raise RunExecutionError('Cannot verify this saved quantity.', code='saved_review_unavailable') from exc
+
     async def provide_input(
         self,
         run_id: str,
@@ -902,6 +958,15 @@ class RunCoordinator:
         from .runtime_input_control import pending, resume, InputControlError
         control = pending(self.store, run_id)
         if control or input_request_id is not None or self.store.get_harness_state(run_id).get("terminal_protocol") == 2 and self.store.get_harness_state(run_id).get("input_control"):
+            from .runtime_clarification import explicitly_unknown
+            if (control and control.get('status') == 'waiting' and record.status == RunStatus.waiting_input
+                    and not record.cancel_requested and (input_request_id is None or input_request_id == control['id'])
+                    and clarification_disposition != 'defer' and not (input_request_id and not sensitive_inputs and explicitly_unknown(value))
+                    and record.mode == RunMode.free_query):
+                if self.store.get_harness_state(run_id).get('cleanup_incomplete'):
+                    raise RunExecutionError('Cleanup is pending.', code='runtime_cleanup_incomplete')
+                await self._verify_answer_binding(record)
+                input_request_id = control['id']  # Bind legacy callers too across the await.
             try:
                 query = resume(self.store, run_id, request_id=input_request_id, value=value,
                                sensitive=sensitive_inputs, protector=self.secret_protector, disposition=clarification_disposition)
@@ -2156,6 +2221,9 @@ class RunCoordinator:
                 # Compatibility for immutable historical runs created before snapshots existed.
                 agent = self.agents.get(str(record.agent_id))
             validate_execution(agent, f"agent:{record.agent_id}")
+            if ((agent.get("authoring") or {}).get("conversion") or {}).get("gaps"):
+                raise RunExecutionError("Resolve free-query conversion gaps before execution.",
+                                        code="conversion_review_required")
             if (
                 self.settings.enforce_agent_acceptance
                 and run_id not in self._acceptance_runs
@@ -2712,6 +2780,10 @@ class RunCoordinator:
                 skill = self.skills.get(skill_id)
             except (KeyError, SkillError):
                 skill = {}
+            if step.get("sourceContractDigest"):
+                from .query_conversion import skill_matches
+                if not skill_matches(step, skill):
+                    raise RunExecutionError("Converted Skill contract changed.", code="conversion_skill_contract_changed")
             rendered = self.normalizer.normalize_input(
                 rendered, skill.get("input_schema") or {"type": "object"}
             )
@@ -2729,6 +2801,12 @@ class RunCoordinator:
             )
             return await self.skills.execute(skill_id, rendered)
         if executor == "rule":
+            if operation == "replay_verified_query_v1":
+                from .converted_query import execute
+                try:
+                    return await asyncio.to_thread(execute, self.store, run_id, step, self.normalizer)
+                except ValueError as exc:
+                    raise RunExecutionError(str(exc), code="conversion_evidence_invalid") from exc
             if str(operation) == "managed_agent_rule":
                 try:
                     from .deterministic_evidence import owned_reads, verify_inputs
@@ -6161,6 +6239,7 @@ def _default_presentation(
                             else _text_pair(item.get("label") or metric_id)
                         ),
                         value=metric_value,
+                        evidence_refs=list(item.get("evidence_refs") or []),
                     )
                 )
             blocks.append(
@@ -6330,7 +6409,8 @@ def _default_presentation(
                             record.get(column.key), column.format, column_schemas[index]
                         )
                         for index, column in enumerate(columns)
-                    ]
+                    ],
+                    evidence_refs=list(record.get("evidence_refs") or record.get("_evidence_refs") or []),
                 )
                 for record in records[:200]
             ]
@@ -6341,7 +6421,8 @@ def _default_presentation(
                         title=LocalizedText(zh="业务记录", en="Business record"),
                         claim_scope="customer_business_fact",
                         entries=[
-                            PresentationEntry(label=column.label, value=rows[0].values[index])
+                            PresentationEntry(label=column.label, value=rows[0].values[index],
+                                              evidence_refs=rows[0].evidence_refs)
                             for index, column in enumerate(columns)
                         ],
                     )
@@ -6537,7 +6618,7 @@ def presentation_table_page(
             ],
             evidence_refs=[
                 str(ref)
-                for ref in record.get("_evidence_refs") or []
+                for ref in record.get("evidence_refs") or record.get("_evidence_refs") or []
                 if str(ref)
             ],
         )

@@ -1,0 +1,2 @@
+# Reproducible first install. The isolated updater does not install into this environment.
+openai-codex==0.163.0

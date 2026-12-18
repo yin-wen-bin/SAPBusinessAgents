@@ -57,7 +57,7 @@ def orchestration_digest(operation: str) -> str:
 
 
 ORCHESTRATION_FILES = ("runtime_clarification.py", "agent_feedback_context.py", "database.py", "runtime_legacy_protocol.py", "runtime_input_control.py", "runtime_contract.py", "runtime_policy.py", "runtime_prompts.py", "shared_planner.py",
-             "runtime_report_contract.py", "runtime_report_convergence.py", "runtime_money.py",
+             "runtime_report_contract.py", "runtime_report_delivery.py", "runtime_report_convergence.py", "runtime_money.py",
              "runtime_query_contract.py", "runtime_evidence_bindings.py", "source_reassessment.py", "../../config/runtime-evidence-bindings.json",
              "business_definitions.py", "../../config/business-definitions.json",
              "runtime_workflow_contract.py", "runtime_agent_authoring.py",
@@ -68,7 +68,8 @@ ORCHESTRATION_FILES = ("runtime_clarification.py", "agent_feedback_context.py", 
              "workbuddy_sample.py", "workbuddy_diagnostics.py", "workbuddy_supervisor.py",
              "runtime_execution.py", "runtime_query_history.py", "runtime.py", "engine.py",
              "workbuddy_environment.py", "workbuddy_verification.py",
-             "workflow_factory.py", "workflow_assistant.py", "workflow_candidate.py", "runtime_stage.py", "factory.py")
+             "workflow_factory.py", "workflow_assistant.py", "workflow_candidate.py", "runtime_stage.py", "factory.py",
+             "workflow_context_boundary.py", "work_assistant_runtime.py", "work_assistant_codex.py")
 
 
 def orchestration_digests(operations=OPERATIONS) -> dict[str, str]:

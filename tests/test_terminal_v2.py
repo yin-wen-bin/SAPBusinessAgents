@@ -158,7 +158,10 @@ def test_real_broker_authenticates_controls_and_fences_subsequent_business_reads
     async def run():
         denied = await broker.handle(run_id, "not-a-capability", "request_query_clarification", {"question": "Company?"})
         assert denied["ok"] is False and pending(store, run_id) is None
-        control = await broker.handle(run_id, token, "request_query_clarification", {"question": "Company?"})
+        invalid = await broker.handle(run_id, token, "request_query_clarification", {"question": "Company?", "unexpected": 1})
+        assert invalid == {"ok": False, "code": "input_request_invalid"}
+        control = await broker.handle(run_id, token, "request_query_clarification",
+                                      {"question": "Company?", "tool_call_id": "native-call"})
         assert control["ok"] and pending(store, run_id)
         read = await broker.handle(run_id, token, "sap_catalog_search", {"query": "must not execute"})
         assert read == {"ok": False, "code": "input_request_pending"}

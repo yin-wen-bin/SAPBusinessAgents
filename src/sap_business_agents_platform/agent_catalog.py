@@ -156,7 +156,7 @@ def management_catalog(service, state='all', agent_id=None):
         owned.store = CatalogStore(service.store)
         owned._read_json = context.json
         dependencies = defaultdict(list)
-        for path in (service.settings.repository_root / 'workflows').glob('*/*/workflow.json'):
+        for path in (service.settings.catalog_root / 'workflows').glob('*/*/workflow.json'):
             try:
                 workflow = context.json(path)
             except (OSError, ValueError):
@@ -249,6 +249,12 @@ class AgentCatalogProjection:
             locked = time.perf_counter()
             context = CatalogReadContext(self.service.agents, snapshots=self.snapshots)
             values = []
+            # The management page reads the lightweight catalog, not the full detail route.
+            # Load local provenance once per display snapshot; never infer publication from PASS.
+            store = getattr(self.service.agents, 'publication_store', None)
+            if store is not None:
+                from .publication_evidence import agent_receipts
+                publication = agent_receipts(store)
             for manifest in context.list_all():
                 if manifest.get('kind') == 'platform_assistant' or not isinstance(manifest.get('execution'), dict):
                     continue
@@ -260,12 +266,14 @@ class AgentCatalogProjection:
                     'repository_module': context.repository_module(key),
                     'title': manifest.get('title'), 'summary': manifest.get('summary'),
                     'version': manifest.get('version'), 'digest': agent_digest(manifest),
-                    'validation': copy.deepcopy(manifest.get('validation') or {}), 'lifecycle': lifecycle})
+                    'validation': copy.deepcopy(manifest.get('validation') or {}), 'lifecycle': lifecycle,
+                    **({'publication_evidence': self.service.agents.publication_evidence(manifest, publication)}
+                       if store is not None else {})})
             context.finish()
         timings = {name: round(value * 1000, 2) for name, value in context.timings.items()}
         timings.update(lock_wait=round((locked - start) * 1000, 2), total=round((time.perf_counter() - start) * 1000, 2),
             manifest_loads=len(context.loaded), manifest_validations=self.snapshots.validation_count-context.validation_before,
-            database_reads=0)
+            database_reads=int(store is not None))
         return values, context, timings
 
     def close(self):

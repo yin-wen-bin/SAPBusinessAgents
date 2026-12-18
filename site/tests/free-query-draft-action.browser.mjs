@@ -8,9 +8,9 @@ const dist=path.resolve(process.env.SAPBA_BROWSER_DIST),out=path.resolve(process
 await mkdir(out,{recursive:true});
 const browser=await chromium.launch({headless:true,channel:process.platform==='win32'?'msedge':undefined}),results=[];
 try {
- for(const provider of ['codex','workbuddy'])for(const locale of ['zh','en'])for(const width of [642,390])for(const scenario of ['create','existing','rejected','import_failed','blocked','accept_blocked','accept_ready','pending','accept_pending','pending_rejected']) {
+ for(const provider of ['codex','workbuddy'])for(const locale of ['zh','en'])for(const width of [642,390])for(const scenario of ['progress','failure','create','existing','rejected','import_failed','blocked','accept_blocked','accept_ready','pending','accept_pending','pending_rejected']) {
   const context=await browser.newContext({viewport:{width,height:800}}),page=await context.newPage();
-  const errors=[],escaped=[];page.on('pageerror',e=>errors.push(e.message));
+  page.setDefaultTimeout(9000);const errors=[],escaped=[];page.on('pageerror',e=>errors.push(e.message));
   await page.addInitScript(({scenario,provider})=>{
    const session=JSON.parse(sessionStorage.getItem('synthetic-session')||'null') || {
     session_id:'synthetic-session',status:scenario==='existing'?'draft_created':scenario.startsWith('accept_')?'reviewing':'satisfied',current_iteration:1,
@@ -30,19 +30,32 @@ try {
    window.fetch=async(url,options={})=>{
     if(options.method==='POST') {
      state.writes.push({url,body:JSON.parse(options.body||'{}')});
+     sessionStorage.setItem('writes',JSON.stringify([...JSON.parse(sessionStorage.getItem('writes')||'[]'),state.writes.at(-1)]));
      if(url.endsWith('/accept')) {
       session.status='satisfied';sessionStorage.setItem('synthetic-session',JSON.stringify(session));
       const {can_create_draft,draft_blocker,...ack}=session;
       return reply(ack); // Existing acceptance POST does not carry Factory eligibility.
-     } else if(url.endsWith('/agent-draft')) {
+     } else if(url.includes('/agent-draft?background=true')) {
       if(scenario==='rejected'||scenario==='pending_rejected')return reply({detail:{code:'source_ineligible',message:'Synthetic source is not eligible',blocker:'query_not_successful'}},409);
+      session.draft_creation={status:'creating',source_run_id:'synthetic-run',source_draft_id:'source-draft',updated_at:'bound-time',module:'MM'};
+      if(scenario==='failure'&&!url.includes('&retry='))Object.assign(session.draft_creation,{status:'failed',error_code:'draft_output_schema_invalid'});
+      if(scenario==='import_failed')Object.assign(session.draft_creation,{status:'generated'});
+      if(scenario==='progress'||session.draft_creation.status==='failed') {
+       sessionStorage.setItem('synthetic-session',JSON.stringify(session));
+       return reply({session_id:session.session_id,source_draft_id:'source-draft'},202);
+      }
       session.status='draft_created';session.draft_id='source-draft';session.can_create_draft=false;
       session.managed_draft_id=scenario==='import_failed'?null:'agent_draft_synthetic';
      } else if(url.endsWith('/import-to-management'))session.managed_draft_id='agent_draft_synthetic';
      else throw Error('Unexpected mutation');
      sessionStorage.setItem('synthetic-session',JSON.stringify(session));
+     if(url.includes('/agent-draft'))return reply({session_id:session.session_id,source_draft_id:'source-draft'},202);
      return reply({draft_id:session.draft_id,managed_draft_id:session.managed_draft_id,
       management_import_status:session.managed_draft_id?'complete':'failed',status:'validated'},201);
+    }
+    if(scenario==='progress'&&session.draft_creation&&sessionStorage.getItem('finish')) {
+     session.draft_id='source-draft';session.managed_draft_id='agent_draft_synthetic';session.status='draft_created';
+     sessionStorage.setItem('synthetic-session',JSON.stringify(session));
     }
     if(url.includes('/free-query-sessions/'))return reply(session);
     if(url.includes('integration-actions'))return reply([]);
@@ -72,7 +85,7 @@ try {
    assert.equal(await create.isVisible(),true);assert.equal(await create.isEnabled(),false);assert.equal(await view.isVisible(),false);
    await page.locator('[data-session-draft-blocker]').waitFor();
    assert.match(await page.locator('[data-session-draft-blocker]').textContent(),locale==='zh'?/业务证据仍不足/:/insufficient business evidence/);
-   assert.equal(await page.evaluate(()=>synthetic.writes.filter(w=>w.url.endsWith('/agent-draft')).length),0);
+   assert.equal(await page.evaluate(()=>synthetic.writes.filter(w=>w.url.includes('/agent-draft?background=true')).length),0);
    await page.locator('[data-free-query-session]').screenshot({path:path.join(out,`${provider}-${locale}-${width}-${scenario}-action.png`)});
   } else if(scenario!=='existing') {
    if(scenario==='accept_ready'||scenario==='accept_pending')await page.waitForFunction(()=>!document.querySelector('[data-session-draft]').disabled);
@@ -84,18 +97,36 @@ try {
    await create.click();
    if(scenario.includes('pending'))await page.locator('[data-draft-module-warning]').waitFor();
    await page.locator('[data-draft-module-confirm]').click();
-   await page.waitForFunction(()=>synthetic.writes.filter(w=>w.url.endsWith('/agent-draft')).length===1);
-   const posted=await page.evaluate(()=>synthetic.writes.find(w=>w.url.endsWith('/agent-draft')).body);
-   assert.equal(posted.expectedIteration,1);assert.equal(posted.expectedResultDigest,'synthetic-digest');
+   const posts=()=>page.evaluate(()=>JSON.parse(sessionStorage.getItem('writes')||'[]').filter(x=>x.url.includes('/agent-draft?background=true')));
    if(scenario==='rejected'||scenario==='pending_rejected') {
     await page.waitForFunction(()=>!document.querySelector('[data-session-draft]').disabled);
     assert.equal(await create.textContent(),label);assert.equal(await view.isVisible(),false);
     assert.match(await page.locator('body').innerText(),locale==='zh'?/暂不能生成固定Agent草稿/:/cannot be generated yet/);
-   } else if(scenario==='import_failed') {
-    await page.locator('[data-import-draft]').waitFor();assert.equal(await view.isVisible(),false);
-    await page.locator('[data-import-draft]').click();await view.waitFor();
-    assert.equal(await page.evaluate(()=>synthetic.writes.filter(w=>w.url.endsWith('/agent-draft')).length),1);
+   } else {
+    if(['progress','failure','import_failed'].includes(scenario)){
+     await page.waitForURL('**/agent-management/?creation=source-draft&session=synthetic-session');
+     const panel=page.locator('main.agent-management .agent-panel');
+     await panel.waitFor();
+     if(scenario==='progress'){
+      await page.getByText(/正在编写草稿|Writing draft/).waitFor();
+      await page.evaluate(()=>sessionStorage.setItem('finish','yes'));
+     } else if(scenario==='failure'){
+      const retry=page.getByRole('button',{name:/重新生成|Regenerate/});
+      await retry.waitFor();
+      await page.getByRole('button',{name:/移除失败记录|Dismiss failed entry/}).waitFor();
+      await page.reload();await retry.waitFor();
+      assert.equal((await posts()).length,1);
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+      page.once('dialog',d=>d.accept());await retry.focus();await retry.press('Enter');
+     } else await page.getByRole('button',{name:/重试接入|Retry import/}).click();
+    }
+    await page.waitForURL(`**/${locale}/agent-management/?draft=agent_draft_synthetic`);
+    await page.goto(url);await view.waitFor();
    }
+   const sent=await posts(),posted=sent[0].body;
+   assert.equal(sent.length,scenario==='failure'?2:1);
+   if(scenario==='failure')assert.equal(new URL(sent[1].url).searchParams.get('retry'),'source-draft@bound-time');
+   assert.equal(posted.expectedIteration,1);assert.equal(posted.expectedResultDigest,'synthetic-digest');
   }
   assert.doesNotMatch(await page.locator('body').innerText(),/\[object Object\]/);
   if(!['rejected','pending_rejected','blocked','accept_blocked'].includes(scenario)) {

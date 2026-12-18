@@ -53,7 +53,7 @@ def infer_catalog_module(value: Any) -> str:
     keyword_groups = (
         ("CO", ("controlling", "cost center", "cost_center", "internal order", "internal_order")),
         ("FI", ("accounting document", "accounting_document", "acctgdoc", "operationalacctg", "glaccount", "journal entry", "bank accounting")),
-        ("MM", ("purchase order", "purchase_order", "purchaseorder", "material document", "material_document", "supplier invoice", "supplierinvoice", "goods receipt")),
+        ("MM", ("purchase order", "purchase_order", "purchaseorder", "material document", "material_document", "supplier invoice", "supplierinvoice", "goods receipt", "api_material_stock_srv")),
         ("PP", ("production order", "production_order", "productionorder", "planned order", "planned_order", "plannedorder", "mrp", "capacity requirement")),
         ("SD", ("sales order", "sales_order", "salesorder", "outbound delivery", "billing document", "billing_document")),
     )
@@ -70,6 +70,38 @@ class AgentDraftService:
         self.author = author
         self.history: Any = None
         self._creation_locks: dict[str, asyncio.Lock] = {}
+        self._background: dict[asyncio.Task, tuple[asyncio.Future, str | None]] = {}
+
+    async def start_creation(self, session_id, payload, attach, retry=None):
+        """Acknowledge only a persisted reservation. Never dispatch from a GET."""
+        if not payload or not payload.expected_iteration or not payload.expected_result_digest or not payload.module:
+            raise DraftError("Confirm the source and module.", code="confirmed_source_required")
+        started = asyncio.get_running_loop().create_future()
+
+        async def create():
+            draft = await self.create_from_session(session_id, module=payload.module,
+                expected_iteration=payload.expected_iteration, expected_result_digest=payload.expected_result_digest)
+            return attach(draft)
+
+        def finished(task):
+            self._background.pop(task, None)
+            if not task.cancelled():
+                task.exception()  # The persisted creation progress owns asynchronous failures.
+
+        task = asyncio.create_task(create())
+        self._background[task] = started, retry
+        task.add_done_callback(finished)
+        await asyncio.wait({started, task}, return_when=asyncio.FIRST_COMPLETED)
+        if started.done():
+            return {"source_draft_id": started.result(), "session_id": session_id}
+        return task.result()
+
+    async def stop_creations(self):
+        tasks = list(self._background)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def source_eligibility(self, run_id: str, session_id: str | None = None) -> str | None:
         """One conversion gate shared by API creation and history summaries."""
@@ -184,6 +216,18 @@ class AgentDraftService:
     ) -> DraftRecord:
         key = _content_digest({"run_id": run_id, "correction": correction, "origin": origin or {}, "plan": execution_plan, "module": module})
         async with self._creation_locks.setdefault(key, asyncio.Lock()):
+            background = self._background.get(asyncio.current_task())
+            retry_at = None
+            if background:
+                previous = self.store.draft_creation_progress(key)
+                retry = background[1]
+                if retry is not None:
+                    if (not previous or previous["status"] != "failed" or
+                            retry != previous["draft_id"] + "@" + previous["updated_at"]):
+                        raise DraftError("This attempt has changed.", code="draft_creation_changed")
+                    retry_at = previous["updated_at"]
+                elif previous and previous["status"] in ("failed", "creating"):
+                    raise DraftError("Review the existing attempt.", code="draft_creation_changed")
             draft_id, claimed = self.store.reserve_draft_creation(key, f"draft_{uuid.uuid4().hex[:12]}")
             if not claimed:
                 try:
@@ -192,7 +236,7 @@ class AgentDraftService:
                     # Retry only a known failed attempt with no partial package.
                     # Unknown/in-flight work is never dispatched a second time.
                     if ((self.settings.draft_root / draft_id).exists()
-                            or not self.store.retry_failed_draft_creation(key, draft_id)):
+                            or not self.store.retry_failed_draft_creation(key, draft_id, expected=retry_at)):
                         raise DraftError("Draft generation is already pending; retry the same request later.") from exc
             try:
                 result = await self._create_from_run(run_id, correction, origin=origin,
@@ -269,10 +313,17 @@ class AgentDraftService:
             "title": manifest["title"], "target_version": manifest["version"],
             "phase": "authoring",
         })
+        background = self._background.get(asyncio.current_task())
+        if background and not background[0].done():
+            background[0].set_result(draft_id)
         author_draft = getattr(self.author, "author_draft", None)
         safe_skeleton = copy.deepcopy(authored)
         supports = getattr(self.author, "supports", None)
-        authoring_supported = not review and (not callable(supports) or bool(supports("author_draft")))
+        # A verified final report already specifies its business facts. Neither a
+        # new model turn nor inferred prose can supply a missing computation.
+        from .query_conversion import analyze, install, scope_receipt
+        authoring_supported = (not review and not scope_receipt(run)
+                               and (not callable(supports) or bool(supports("author_draft"))))
         if not review and callable(author_draft) and authoring_supported and run.thread_id:
             try:
                 pin = getattr(self.author, "pin", None)
@@ -291,10 +342,17 @@ class AgentDraftService:
                         correction=correction,
                     )
             except Exception as exc:
-                raise DraftError(
-                    "The selected Agent Runtime could not author the bilingual draft content; "
-                    "no draft files were written."
-                ) from exc
+                code = getattr(exc, "code", "")
+                detail = getattr(exc, "detail", None) or {}
+                check = detail.get("last_output_check") if isinstance(detail, dict) else None
+                if isinstance(check, dict) and check.get("schema_valid") is False:
+                    code = "draft_output_schema_invalid"
+                elif code not in {"workbuddy_structured_output_invalid", "workbuddy_structured_output_missing",
+                                   "workbuddy_terminal_correction_stalled", "workbuddy_deadline_exceeded",
+                                   "runtime_authentication_check_timeout", "runtime_authentication_check_required"}:
+                    code = "draft_authoring_failed"
+                raise DraftError("The runtime did not deliver a verified bilingual draft. No files were written.",
+                                 code=code) from exc
         if authored.get("action") == "clarify":
             from .agent_feedback_context import clarification_state
             question = clarification_state({"question": authored.get("clarification"), "answer_mode": "text", "options": []},
@@ -306,6 +364,24 @@ class AgentDraftService:
         origin["clarification_history"] = clarification_context(self.store, run_id)
         if review and self._pending_source(run_id) != review:
             raise DraftError("The accepted source changed before creation.", blocker="confirmed_source_required")
+        from .converted_query import OPERATION
+        info, recipe = await asyncio.to_thread(analyze, self.settings, self.store, run, draft_plan,
+            incomplete=bool(review), clarification=bool(origin.get("pending_clarification")))
+        if self.store.get_run(run_id).result != run.result:
+            raise DraftError("The accepted report changed before creation.", blocker="confirmed_source_required")
+        samples = {}
+        if recipe or origin.get("free_query_session") or draft_plan.get("kind") == "sap_business_agents_harness":
+            samples = _parameterize_manifest(manifest, draft_plan)
+        recipe = install(manifest, info, recipe, inputs=samples)
+        if recipe:
+            origin["conversion_refs"] = [s["evidence_ref"] for s in info["dependencies"]]
+            validate_execution(manifest)
+            authored = {**authored, "rule_notes": [OPERATION],
+                        **{"content_" + locale: "\n".join(
+                            "- " + op for step in manifest["workflow"] for op in step["operations"][locale])
+                           for locale in ("zh", "en")}}
+        elif draft_plan.get("kind") == "sap_business_agents_harness":
+            origin["conversion_gaps"] = info["gaps"]
         draft_dir.mkdir(parents=True, exist_ok=False)
         (draft_dir / "agent.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -319,11 +395,11 @@ class AgentDraftService:
              "Complete business output and deterministic rules; trial, acceptance and publication gates still apply.\n"), encoding="utf-8"
         )
         (draft_dir / "content.zh.md").write_text(
-            f"# {query[:80]}\n\n{authored['content_zh'].strip()}\n",
+            f"# {manifest['title']['zh']}\n\n{authored['content_zh'].strip()}\n",
             encoding="utf-8",
         )
         (draft_dir / "content.en.md").write_text(
-            f"# {query[:80]}\n\n{authored['content_en'].strip()}\n",
+            f"# {manifest['title']['en']}\n\n{authored['content_en'].strip()}\n",
             encoding="utf-8",
         )
         fixture_dir = draft_dir / "fixtures"
@@ -350,10 +426,14 @@ class AgentDraftService:
         )
         source_dir = draft_dir / "src"
         source_dir.mkdir()
-        (source_dir / "rules.py").write_text(
-            """\"\"\"Business-rule skeleton generated by Agent Factory.\n\nReplace this placeholder only with deterministic, reviewable rules.\n\"\"\"\n\n\ndef evaluate(evidence: dict) -> dict:\n    return {\n        \"status\": \"inconclusive\",\n        \"reason\": \"Business rule requires owner review.\",\n        \"evidence_count\": len(evidence),\n    }\n""",
-            encoding="utf-8",
-        )
+        if recipe:
+            (source_dir / "query-recipe.json").write_text(
+                json.dumps(recipe, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        else:
+            (source_dir / "rules.py").write_text(
+                """\"\"\"Business-rule skeleton generated by Agent Factory.\n\nReplace this placeholder only with deterministic, reviewable rules.\n\"\"\"\n\n\ndef evaluate(evidence: dict) -> dict:\n    return {\n        \"status\": \"inconclusive\",\n        \"reason\": \"Business rule requires owner review.\",\n        \"evidence_count\": len(evidence),\n    }\n""",
+                encoding="utf-8",
+            )
         (source_dir / "rule-review-notes.json").write_text(
             json.dumps(authored["rule_notes"], ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
@@ -367,6 +447,9 @@ class AgentDraftService:
                 {
                     "schema_version": "1.0",
                     "input_schema": manifest["execution"]["inputSchema"],
+                    "output_schema": manifest["execution"]["outputSchema"],
+                    "conversion": info,
+                    "recipe": recipe,
                     "evidence_sources": [
                         {
                             "step_id": step["id"],
@@ -389,6 +472,8 @@ class AgentDraftService:
                 json.dumps(origin["gap_contract"], ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
+        if manifest.get("authoring", {}).get("parameterization"):
+            _write_parameterized_files(draft_dir, manifest)
         draft = DraftRecord(
             draft_id=draft_id,
             run_id=run_id,
@@ -490,7 +575,6 @@ class AgentDraftService:
             execution_plan=execution_plan,
             module=module,
         )
-        _parameterize_session_draft(Path(draft.path), execution_plan)
         draft = self.validate(draft.draft_id)
         # Do not overwrite a concurrently reopened or newly accepted session.
         # A process interruption leaves the creation reservation/package intact,
@@ -542,6 +626,9 @@ class AgentDraftService:
         plan = json.loads(json.dumps(run.plan or {}))
         if plan.get("kind") != "sap_business_agents_harness":
             return plan
+        from .query_conversion import dependencies, safe_skill_input, scope_receipt
+        required = dependencies(run)
+        scoped = bool(required or scope_receipt(run).get("roles"))
         evidence_refs = {
             str(item.get("evidence_ref") or "")
             for item in (run.result.evidence if run.result else [])
@@ -552,7 +639,11 @@ class AgentDraftService:
             if call.get("status") != "completed":
                 continue
             evidence_ref = str(call.get("evidence_ref") or "")
-            if evidence_refs and evidence_ref not in evidence_refs:
+            if scoped and evidence_ref not in required:
+                continue
+            if (call.get("output") or {}).get("ok") is False:
+                continue
+            if not scoped and evidence_refs and evidence_ref not in evidence_refs:
                 continue
             safe_input = call.get("safe_input")
             if not isinstance(safe_input, dict):
@@ -572,13 +663,13 @@ class AgentDraftService:
             elif call.get("tool_name") == "sap_skill_execute":
                 skill_id = str(safe_input.get("skill_id") or "")
                 skill_input = safe_input.get("input")
-                if skill_id and isinstance(skill_input, dict):
+                if skill_id and isinstance(skill_input, dict) and not _contains_write_operation(skill_input):
                     steps.append(
                         {
                             "id": f"skill_{len(steps) + 1}",
                             "tool": "skill",
                             "skill_id": skill_id,
-                            "input": json.loads(json.dumps(skill_input)),
+                            "input": safe_skill_input(skill_input),
                             "source_evidence_ref": evidence_ref,
                         }
                     )
@@ -614,6 +705,7 @@ class AgentDraftService:
             session_origin = (draft.origin or {}).get("free_query_session")
             if draft.origin.get("pending_review"):
                 review_issues.append("Complete business output and deterministic rules, then run trial and formal acceptance; source confirmation grants no PASS.")
+            review_issues.extend(item["message"] for item in draft.origin.get("conversion_gaps", []))
             if isinstance(session_origin, dict):
                 if session_origin.get("requires_parameterization_review"):
                     review_issues.append(
@@ -819,28 +911,30 @@ def _execution_steps_from_plan(plan: dict[str, Any]) -> list[dict[str, Any]]:
     return execution_steps
 
 
-def _parameterize_session_draft(path: Path, source_plan: dict[str, Any]) -> None:
+def _parameterize_manifest(manifest: dict[str, Any], source_plan: dict[str, Any]) -> dict[str, Any]:
     """Remove discoverable sample keys from executable requests in a session draft.
 
     This is deliberately conservative. Literals whose business meaning cannot be
     identified remain visible to the reviewer and the draft stays needs_review.
     """
 
-    manifest_path = path / "agent.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     execution = manifest.get("execution") or {}
     specs: dict[str, dict[str, Any]] = {}
     source_keys: dict[tuple[str, str], str] = {}
-    sample_literals: dict[str, str] = {}
+    samples: dict[str, Any] = {}
     for step in execution.get("steps") or []:
         request = step.get("request")
         if isinstance(request, dict):
-            _parameterize_plan_filters(request, specs, source_keys, sample_literals)
-    for step in execution.get("steps") or []:
-        if isinstance(step.get("request"), dict):
-            step["request"] = _redact_parameter_samples(
-                step["request"], sample_literals
-            )
+            _parameterize_plan_filters(request, specs, source_keys, samples)
+            if step.get("executor") == "skill":
+                for field, sample in list(request.items()):
+                    if (_is_parameterizable_sap_field(field) and isinstance(sample, (str, int))
+                            and not isinstance(sample, bool) and sample != "" and not _is_template_value(sample)):
+                        name = _parameter_name(field, "eq", sample, specs, source_keys)
+                        samples[name] = sample
+                        request[field] = "{{input." + name + "}}"
+    # Only field-bound values become parameters. A global substring replacement
+    # can corrupt service names, constants or version numbers for short samples.
     if specs:
         properties = {
             name: {
@@ -856,9 +950,7 @@ def _parameterize_session_draft(path: Path, source_plan: dict[str, Any]) -> None
             "required": list(properties),
             "additionalProperties": False,
         }
-        # Inputs describe query scope, not the grain of business result records.
-        # A generated scaffold remains review-required until a business output
-        # and its corresponding acceptance contract are authored together.
+        # Query scope and the grain of the displayed rows are separate contracts.
         manifest["inputs"] = {
             "zh": [str(spec["title"]["zh"]) for spec in specs.values()],
             "en": [str(spec["title"]["en"]) for spec in specs.values()],
@@ -872,10 +964,13 @@ def _parameterize_session_draft(path: Path, source_plan: dict[str, Any]) -> None
             name: spec["sample_hash"] for name, spec in specs.items()
         },
     }
-    manifest_path.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    return samples
 
+
+def _write_parameterized_files(path, manifest):
+    execution = manifest["execution"]
+    specs = execution["inputSchema"]["properties"]
+    parameterization = manifest["authoring"]["parameterization"]
     fixture_path = path / "fixtures" / "validated-run.json"
     if fixture_path.is_file():
         fixture_path.write_text(
@@ -888,9 +983,7 @@ def _parameterize_session_draft(path: Path, source_plan: dict[str, Any]) -> None
                     "sample_inputs": {
                         name: _fixture_placeholder(spec) for name, spec in specs.items()
                     },
-                    "sample_value_hashes": {
-                        name: spec["sample_hash"] for name, spec in specs.items()
-                    },
+                    "sample_value_hashes": parameterization["sample_value_hashes"],
                     "completeness_policy": (
                         "Missing evidence remains missing; fixture values are redacted."
                     ),
@@ -916,7 +1009,7 @@ def _parameterize_plan_filters(
     value: Any,
     specs: dict[str, dict[str, Any]],
     source_keys: dict[tuple[str, str], str],
-    sample_literals: dict[str, str],
+    samples: dict[str, Any],
 ) -> None:
     if isinstance(value, dict):
         filters = value.get("filters")
@@ -941,31 +1034,12 @@ def _parameterize_plan_filters(
                     source_keys,
                 )
                 condition[value_key] = f"{{{{input.{name}}}}}"
-                samples = sample if isinstance(sample, list) else [sample]
-                for literal in samples:
-                    if isinstance(literal, str) and literal:
-                        sample_literals[literal] = f"<input:{name}>"
+                samples[name] = sample
         for child in value.values():
-            _parameterize_plan_filters(child, specs, source_keys, sample_literals)
+            _parameterize_plan_filters(child, specs, source_keys, samples)
     elif isinstance(value, list):
         for child in value:
-            _parameterize_plan_filters(child, specs, source_keys, sample_literals)
-
-
-def _redact_parameter_samples(value: Any, samples: dict[str, str]) -> Any:
-    if isinstance(value, dict):
-        return {
-            key: _redact_parameter_samples(child, samples)
-            for key, child in value.items()
-        }
-    if isinstance(value, list):
-        return [_redact_parameter_samples(child, samples) for child in value]
-    if isinstance(value, str) and "{{" not in value:
-        for sample, replacement in sorted(
-            samples.items(), key=lambda item: len(item[0]), reverse=True
-        ):
-            value = value.replace(sample, replacement)
-    return value
+            _parameterize_plan_filters(child, specs, source_keys, samples)
 
 
 def _parameter_name(
@@ -1104,7 +1178,7 @@ def _gap_contract_issues(manifest: dict[str, Any], gap_contract: Any) -> list[st
 
 
 def _contains_write_operation(value: Any) -> bool:
-    write_terms = {"POST", "PATCH", "PUT", "DELETE", "posting", "update", "create_document"}
+    write_terms = {"POST", "PATCH", "PUT", "DELETE", "POSTING", "UPDATE", "CREATE_DOCUMENT"}
     if isinstance(value, dict):
         return any(
             str(child).upper() in write_terms if key in {"http_method", "method", "operation"} else _contains_write_operation(child)

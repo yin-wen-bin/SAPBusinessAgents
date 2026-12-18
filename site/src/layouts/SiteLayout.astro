@@ -2,6 +2,7 @@
 import "@fontsource-variable/inter";
 import "../styles/global.css";
 import SiteHeader from "../components/SiteHeader.astro";
+import WorkAssistant from "../components/WorkAssistant";
 import type { Locale } from "../lib/types";
 
 interface Props {
@@ -29,6 +30,7 @@ const { title, description, locale, alternateHref } = Astro.props;
     <a class="skip-link" href="#main-content">{locale === "zh" ? "跳到主要内容" : "Skip to main content"}</a>
     <SiteHeader locale={locale} alternateHref={alternateHref} />
     <slot />
+    <WorkAssistant client:load locale={locale} apiBase={import.meta.env.PUBLIC_SAPBA_API_URL || "http://127.0.0.1:8765"} />
     <script is:inline>
       document.querySelectorAll("[data-language-link]").forEach((link) => {
         link.addEventListener("click", () => {

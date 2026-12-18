@@ -2,6 +2,21 @@ export type ResourceState = {
   data: any[]; loading: boolean; loaded: boolean; error: string; updatedAt: number | null;
 };
 
+/** Fold only at a sentence boundary; both parts are slices of the saved description. */
+export function detailDescription(text: string, locale: "zh" | "en"): [string, string] {
+  if (!text || typeof Intl.Segmenter !== "function") return [text, ""];
+  const first = new Intl.Segmenter(locale, { granularity: "sentence" }).segment(text).containing(0);
+  if (!first) return [text, ""];
+  const rest = text.slice(first.segment.length);
+  return rest.trim() ? [first.segment, rest] : [text, ""];
+}
+
+/** An explicitly authored "Label: text" may be styled as a heading; never infer one from the prose. */
+export function authoredDetailLabel(text: string): [string, string] {
+  const match = /^([\p{L}][\p{L}\p{M} \t-]{0,27}(?:：|:(?=\s)))([\s\S]+)$/u.exec(text);
+  return match && match[2].trim() ? [match[1], match[2]] : ["", text];
+}
+
 export class ListResource {
   state: ResourceState = { data: [], loading: false, loaded: false, error: "", updatedAt: null };
   private generation = 0;
@@ -77,7 +92,7 @@ export function acceptanceState(item: any): string {
 export function managementRows(catalog: any[], drafts: any[], locale: string) {
   const local = (value: any) => String(value?.[locale] || value?.zh || value?.en || value || "");
   return [
-    ...catalog.map((item) => ({ ...item, kind: "agent", rowKey: `agent:${item.id}`, state: item.lifecycle?.state || "unknown" })),
+    ...catalog.map((item) => ({ ...item, kind: "agent", rowKey: `agent:${item.id}`, state: item.publication_evidence === "legacy_runnable" && item.lifecycle?.state === "active" ? "legacy_runnable" : item.publication_evidence === "template" ? "template" : item.publication_evidence === "needs_review" ? "publication_needs_review" : item.lifecycle?.state || "unknown" })),
     ...drafts.map((item) => ({ ...item, kind: "draft", rowKey: `draft:${item.draft_id}`, state: "unpublished" })),
   ].map((item) => ({ ...item, acceptance: acceptanceState(item) })).sort((a, b) =>
     String(a.module || "").localeCompare(String(b.module || "")) ||
@@ -91,7 +106,7 @@ export function managementRows(catalog: any[], drafts: any[], locale: string) {
 export function filterManagementRows(rows: any[], filters: { module: string; state: string; acceptance: string }) {
   return rows.filter((item) =>
     (!filters.module || (item.module || "unknown") === filters.module) &&
-    (!filters.state || item.state === filters.state) &&
+    (!filters.state || item.state === filters.state || (filters.state === "active" && item.state === "legacy_runnable")) &&
     (!filters.acceptance || item.acceptance === filters.acceptance)
   );
 }

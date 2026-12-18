@@ -43,12 +43,23 @@ def run_diagnostics(store: Any, run_id: str) -> dict[str, Any]:
     if not resolved and not unresolved and safe_code(output.get("code")):
         unresolved = [{"code": safe_code(output["code"])}]
     state = store.get_harness_state(run_id)
+    from .runtime_harness_result import safe_runtime_failure
+    runtime_failure = safe_runtime_failure(state['runtime_failure']) if state.get('runtime_failure') else None
+    # Status only: never surface SAP response HTML, endpoints or credentials.
+    http_status = detail.get('http_status')
+    if http_status is None:
+        http_status = next((item.get('detail', {}).get('http_status') for item in issues
+            if isinstance(item, dict) and isinstance(item.get('detail'), dict)), None)
+    tool_error_code = safe_code(output.get("code") or (issues[0].get("code") if issues and isinstance(issues[0], dict) else None))
     return {
         "terminal_protocol": state.get("terminal_protocol", 1),
         "terminal_handoff_failure": state.get("terminal_handoff_failure"),
         "cleanup_pending": state.get("cleanup_incomplete") is True,
         "last_failed_tool": safe_code(last.get("tool_name")),
-        "last_error_code": safe_code(output.get("code") or (issues[0].get("code") if issues and isinstance(issues[0], dict) else None)),
+        "last_error_code": runtime_failure['code'] if runtime_failure else tool_error_code,
+        "runtime_failure": runtime_failure,
+        "last_tool_error_code": tool_error_code,
+        "last_tool_http_status": http_status if isinstance(http_status, int) and 400 <= http_status <= 599 else None,
         "last_completed_tool": safe_code(completed[-1].get("tool_name")) if completed else None,
         "actual_phase": safe_code(store.get_run(run_id).progress.phase),
         "unresolved_issues": unresolved,

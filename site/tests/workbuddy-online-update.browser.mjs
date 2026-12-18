@@ -40,7 +40,7 @@ try {
      }else if(u.pathname.endsWith('/codebuddy-agent-sdk/update')){
       if(options.headers?.['X-SAPBA-Action']!=='sdk-update')throw Error('Missing confirmation');
       if(u.searchParams.get('expectedTargetVersion')!=='1.1.0')throw Error('Missing frozen target');
-      sdk.update_status={operation_id:'update_'+'a'.repeat(32),status:'running',phase:'downloading',
+      sdk.update_status={operation_id:'update_'+'a'.repeat(32),request_id:u.searchParams.get('requestId'),status:'running',phase:'downloading',
        target_version:'1.1.0',before_version:'1.0.0',started_at:new Date().toISOString(),updated_at:new Date().toISOString()};
       sessionStorage.setItem('fixture-sdk',JSON.stringify(sdk));
       if(scenario==='lost')throw Error('Synthetic response loss');
@@ -77,9 +77,9 @@ try {
    await page.reload();await card.waitFor();if(!await maintenance.evaluate(n=>n.open))await maintenance.locator(':scope > summary').click();
    assert.equal(await page.evaluate(()=>window.fixture.posts.length),2,'Reload must not replay a POST');
    // Init scripts create a fresh server fixture on navigation; rehydrate the owned server job without a POST.
-   await page.evaluate(()=>{window.fixture.stage('model_verification');document.dispatchEvent(new Event('visibilitychange'));});
+   await page.evaluate(()=>{window.fixture.stage('model_verification');document.querySelector('[data-environment=workbuddy] [data-reread]').click();});
    await page.waitForFunction(()=>document.querySelector('.settings-maintenance-versions')?.textContent.includes(document.documentElement.lang.startsWith('zh')?'仅一次':'once'));
-   await page.evaluate(scenario=>{window.fixture.stage(scenario==='model_failure'?'model_verification':'completed',scenario==='model_failure'?'failed':'completed');document.dispatchEvent(new Event('visibilitychange'));},scenario);
+   await page.evaluate(scenario=>{window.fixture.stage(scenario==='model_failure'?'model_verification':'completed',scenario==='model_failure'?'failed':'completed');document.querySelector('[data-environment=workbuddy] [data-reread]').click();},scenario);
    if(scenario==='model_failure') {
     await page.waitForFunction(()=>document.querySelector('.settings-maintenance-versions')?.textContent.includes('workbuddy_update_model_failed'));
     await section.locator('.settings-maintenance-error > summary').click();

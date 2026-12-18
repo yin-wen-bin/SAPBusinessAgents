@@ -29,7 +29,7 @@ try {
         if (url.includes('/models')) {
           window.synthetic.catalogs++;
           return {ok: true, json: async () => ({items: [{model_id: 'deepseek-v4.1-flash', display_name: 'deepseek-v4.1-flash',
-            selected: true, selectable: true, check_status: 'compatible'}], catalog_status: 'incomplete'})};
+            selected: true, selectable: true, check_status: 'compatible'}, {model_id: 'unsaved-model', selected: false, check_status: 'not_checked'}], catalog_status: 'incomplete'})};
         }
         window.synthetic.lists++;
         const pending = window.synthetic.phase !== 'ready';
@@ -57,22 +57,23 @@ try {
     await page.goto('http://127.0.0.1:4339/');
     // Navigation is view-only; the hidden Provider is initialized on first visit.
     await page.locator('[data-runtime-tab="codex"]').waitFor({state: 'attached'});
-    if (width <= 820) await page.locator('[data-runtime-picker]').selectOption('workbuddy');
-    else await page.locator('[data-runtime-tab="workbuddy"]').click();
-    const card = page.locator('.sdk-card').filter({has: page.getByRole('heading', {name: 'WorkBuddy', exact: true})});
+    const toggle = page.locator('[data-runtime-tab="workbuddy"]');
+    if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
+    const card = page.locator('[data-provider-panel="workbuddy"]');
     await card.locator('.settings-maintenance > summary').click();
-    await card.getByRole('combobox', {name: locale === 'zh' ? 'WorkBuddy · 选择模型' : 'WorkBuddy · Choose model', exact: true}).selectOption('__custom__');
-    const input = card.locator('.sdk-model-section input').first();
-    await input.waitFor();
-    await input.focus(); await page.keyboard.press('Control+A'); await page.keyboard.type('unsaved-model');
-    await page.evaluate(() => {window.preservedInput = document.activeElement; window.synthetic.phase = 'pending'; document.dispatchEvent(new Event('visibilitychange'));});
-    await card.getByRole('status').filter({hasText: locale === 'zh' ? '资格核对中' : 'qualification pending'}).waitFor();
+    const row = page.locator('[data-environment="workbuddy"]');
+    const input = card.locator('.sdk-model-section .sdk-model-picker select');
+    await input.selectOption('unsaved-model');
+    await input.focus();
+    await page.evaluate(() => {window.preservedInput = document.activeElement; window.synthetic.phase = 'pending';});
+    await row.locator('[data-reread]').evaluate(button => button.click());
+    await row.locator('[data-runtime-status]').filter({hasText: locale === 'zh' ? '认证待核对' : 'Verification pending'}).waitFor();
     const disable = card.getByRole('button', {name: locale === 'zh' ? '停用 Runtime' : 'Disable Runtime', exact: true});
     assert.equal(await disable.isEnabled(), true);
     assert.equal(await card.getByRole('button', {name: locale === 'zh' ? '启用 Runtime' : 'Enable Runtime', exact: true}).count(), 0);
     for (let i = 0; i < 12; i++) {
       const reads = await page.evaluate(() => {const reads = window.synthetic.lists; document.dispatchEvent(new Event('visibilitychange')); return reads;});
-      await page.waitForFunction(reads => window.synthetic.lists > reads, reads);
+      assert.equal(await page.evaluate(() => window.synthetic.lists), reads);
     }
     assert.equal(await input.inputValue(), 'unsaved-model');
     assert.equal(await page.evaluate(() => window.preservedInput === document.activeElement && window.preservedInput.isConnected), true);
@@ -81,6 +82,7 @@ try {
     await page.evaluate(() => window.scrollTo(0, 0));
     await page.screenshot({path: path.join(destination, `${locale}-${width}.png`), fullPage: true});
     await page.evaluate(() => {window.synthetic.phase = 'unknown'; document.dispatchEvent(new Event('visibilitychange'));});
+    await row.locator('[data-reread]').click();
     const enable = card.getByRole('button', {name: locale === 'zh' ? '启用 Runtime' : 'Enable Runtime', exact: true});
     await enable.waitFor(); assert.equal(await enable.isDisabled(), true);
     assert.deepEqual(await page.evaluate(() => window.synthetic.writes), []);

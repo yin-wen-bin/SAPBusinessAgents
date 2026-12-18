@@ -5,7 +5,7 @@ import time
 from .harness import AcceptanceReportValidationError
 
 
-def budgeted_tool_response(result, *, broker, run_id, deadline, tool_name):
+def budgeted_tool_response(result, *, broker, run_id, deadline, tool_name, platform_delivery=False):
     """Encode the platform's existing deadline for a non-steerable SDK turn.
 
     No new budget, permission or business fact is issued. Recompute after the
@@ -37,6 +37,11 @@ def budgeted_tool_response(result, *, broker, run_id, deadline, tool_name):
         notice['instruction'] = ('Report validation passed. Copy native_validated_report unchanged into the full native '
             'terminal presentation, using the declared lossless strict-output transport. All evidence bindings '
             'and platform proof values are retained. A candidate is not a native terminal. No new external reads.')
+    if platform_delivery and (phase == "finalizing" or tool_name == "sap_final_report_validate"):
+        notice["instruction"] = ("Final submission recorded; the platform will check cleanup and deliver it."
+            if result.get("control") == "report_submitted" else
+            "Submit report and delivery through sap_final_report_validate. A preview is not a final submission."
+            + (" No new external reads." if phase == "finalizing" else ""))
     return {**result, "platform_time_budget": notice}
 
 

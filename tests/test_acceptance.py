@@ -249,8 +249,22 @@ def test_versioned_free_query_visible_report_uses_report_adapter() -> None:
     )
     assert mismatch.verdict == "MISMATCH"
     assert mismatch.differences == (
-        {"code": "acceptance_projection_visible_records_mismatch"},
+        {
+            "code": "acceptance_projection_visible_records_mismatch",
+            "field": "sales_order",
+            "locale": "zh",
+            "path": "/report/blocks/0/rows/0/values/0/zh",
+            "projection_path": "/acceptance_projection/records/0/sales_order",
+            "constraint": "canonical_value_mismatch",
+            "expected_type": "str",
+            "actual_type": "str",
+            "actual_kind": "noncanonical_value",
+            "repair_action": "Render exactly the canonical value at projection_path in both locale cells. Do not modify the projection, source rows, scope or evidence to make the display agree.",
+        },
     )
+    diagnostic = json.dumps(mismatch.differences)
+    assert "5706" not in diagnostic
+    assert "5707" not in diagnostic
 
 
 def test_acceptance_prompt_declares_business_status_domain():

@@ -125,7 +125,11 @@ export interface AgentValidation {
   summary: LocalizedText;
   reportPath: string;
   executable?: boolean;
-  acceptanceMode?: "three_stage" | "deterministic_runtime";
+  acceptanceMode?: "three_stage" | "deterministic_runtime" | "codex_trial_review" | "runtime_trial_review";
+  reviewDigest?: string;
+  reviewProvider?: "codex" | "workbuddy";
+  reviewModel?: string;
+  trialReportDigest?: string;
   caseId?: string;
   baselineRuntime?: "codex_app_direct_sap" | "codex_sdk_direct_sap" | "embedded-odata" | "embedded_direct_sap";
   runtimeCaseIds?: string[];
@@ -160,6 +164,14 @@ export interface AgentValidation {
 }
 
 export interface AgentAcceptance {
+  businessDefinitions?: string[];
+  sourceSemantics?: {
+    version: "1.0";
+    view: "account_items" | "ledger_lines" | "ledger_account_summary";
+    ledgerScope: string[] | null;
+    categories: string[];
+    configurationTime: "current" | "posting_date";
+  };
   contractVersion?: "1.0";
   schemaVersion?: "1.0" | "2.0";
   comparisonMode: "business_semantic";

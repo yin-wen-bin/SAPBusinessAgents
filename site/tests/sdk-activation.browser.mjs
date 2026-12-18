@@ -58,7 +58,7 @@ try {
   const card=page.locator(`[data-provider-panel=${provider}]`),maintenance=card.locator('.settings-maintenance');await card.waitFor();
   const open=async()=>{if(!await maintenance.evaluate(n=>n.open))await maintenance.locator(':scope > summary').click();};await open();
   const section=card.locator('.settings-maintenance-versions'),button=section.locator('.sdk-update-button:not(.sdk-recovery-button)');
-  const readCurrent=async()=>{const tab=page.locator(`[data-runtime-tab="${provider}"]`);if(await tab.isVisible())await tab.click();else await page.locator('[data-runtime-picker]').selectOption(provider);};
+  const readCurrent=async()=>page.locator(`[data-environment="${provider}"] [data-reread]`).click();
   assert.equal(await page.evaluate(()=>window.fixture.posts.length),0);await button.click();
   await page.waitForFunction(()=>window.fixture.posts.length===1);
   const modal=page.locator('.sdk-update-progress-dialog');await modal.waitFor({state:'visible'});

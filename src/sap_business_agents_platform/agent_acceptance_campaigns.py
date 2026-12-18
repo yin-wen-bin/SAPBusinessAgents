@@ -91,7 +91,7 @@ class AgentAcceptanceJobs:
         self.tasks: dict[str, asyncio.Task[None]] = {}
         self.active_runs: dict[str, str] = {}
 
-    def start(self, draft_id: str, payload: Any) -> dict[str, Any]:
+    def start(self, draft_id: str, payload: Any, *, managed_publication: bool = False) -> dict[str, Any]:
         draft = self.store.get_agent_authoring_draft(draft_id)
         self.lifecycle.require_technical_identity(draft)
         revision = int(payload.expected_revision)
@@ -101,6 +101,10 @@ class AgentAcceptanceJobs:
             raise AgentLifecycleError("The Agent draft is already published.", code="agent_draft_published")
         package = self.store.get_agent_authoring_revision(draft_id, revision)["package"]
         manifest = copy.deepcopy(package["manifest"])
+        if managed_publication:
+            from .trial_review import applies
+            if applies(manifest) and not any(c["request_id"] == payload.request_id for c in self.store.list_agent_acceptance_campaigns(draft_id)):
+                raise AgentLifecycleError("Start a review of the saved trial with the configured Runtime instead.", code="trial_review_replaces_campaign")
         mode = _acceptance_mode(manifest)
         contract = _contract(manifest)
         if not contract.get("business_keys"):
@@ -731,13 +735,26 @@ class AgentAcceptanceJobs:
             if record.status in TERMINAL_STATUSES:
                 value = record.model_dump(mode="json")
                 result = value.get("result") or {}
-                terminal_failure = self.store.get_harness_state(run_id).get("terminal_handoff_failure") or {}
+                state = self.store.get_harness_state(run_id)
+                terminal_failure = state.get("terminal_handoff_failure") or {}
                 if terminal_failure.get("code") in {"runtime_terminal_correction_stalled", "runtime_structured_output_missing", "runtime_structured_output_invalid"}:
                     raise AcceptanceCampaignOperationalError(terminal_failure["code"], failure_category="contract",
                         failure_stage=self.get(draft_id, campaign_id).get("phase"),
                         issues=list(terminal_failure.get("validation_issues") or []),
                         diagnostics={**self._run_diagnostics(run_id), "terminal_handoff_failure": terminal_failure,
                             "last_error_code": terminal_failure["code"]})
+                # V2 formal tasks commit a non-interactive missing-input control
+                # and finish inconclusive; they never return waiting_input.
+                control = state.get("input_control") or {}
+                if (state.get("terminal_protocol") == 2
+                        and control.get("status") == "missing_input"
+                        and control.get("tool") == "request_query_clarification"):
+                    diagnostics = self._run_diagnostics(run_id)
+                    if isinstance(control.get("question"), str):
+                        diagnostics["clarification_question"] = control["question"][:2000]
+                    raise AcceptanceCampaignOperationalError("agent_acceptance_business_input_required",
+                        failure_category="input", failure_stage=self.get(draft_id, campaign_id).get("phase"),
+                        diagnostics=diagnostics)
                 stop_reason = (result.get("harness") or {}).get("stop_reason")
                 if stop_reason in {"limit_reached", "interrupted", "capability_unavailable"}:
                     raise AcceptanceCampaignOperationalError(

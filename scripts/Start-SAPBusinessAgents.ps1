@@ -576,7 +576,10 @@ try {
     if (-not $PrepareSiteOnly) {
         if ($RestartSiteOnly -and ($Restart -or $Dev -or $RebuildSite)) { throw '-RestartSiteOnly cannot be combined with restart, rebuild or development.' }
         if ($Dev -and $RebuildSite) { throw '-RebuildSite cannot be combined with -Dev.' }
-        $launcherArguments = @('-I', '-B', (Join-Path $ProjectRoot 'scripts\start-active.py'), 'ensure', '--root', $ProjectRoot, '--port', [string]$ApiPort, '--site-port', [string]$SitePort, '--timeout', [string]$StartupTimeoutSeconds)
+        $launcherArguments = @('-I', '-B', (Join-Path $ProjectRoot 'scripts\start-active.py'), 'ensure', '--root', $ProjectRoot, '--port', [string]$ApiPort, '--site-port', [string]$SitePort)
+        if ($PSBoundParameters.ContainsKey('StartupTimeoutSeconds') -or $Restart -or $RestartSiteOnly -or $Dev -or $RebuildSite) {
+            $launcherArguments += @('--timeout', [string]$StartupTimeoutSeconds)
+        }
         if ($RestartSiteOnly) { $launcherArguments += '--site-only' }
         if ($Restart) { $launcherArguments += '--restart' }
         if ($RebuildSite) { $launcherArguments += '--rebuild' }

@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 import time
 import re
+import runpy
 import uuid
 import zipfile
 
@@ -76,7 +77,34 @@ class WorkBuddyPackageUpdate(CodexPackageUpdate):
         if self._cli_contract(sdk,bundle['files'])!={'cli_version':bundle['cli_version'],'cli_binding':bundle['cli_binding']}:
             raise ValueError('cli_mismatch')
 
-    def prepare_candidate(self,bundle,binding,progress,*,operation_id=None):
+    def worker_refresh_binding(self,source_digest,binding,bundle):
+        """Bind an explicit private worker refresh to frozen code and old binaries.
+
+        This only prepares a proof; it grants no authentication, model, SDK or
+        activation qualification. Normal upgrade requests retain old semantics.
+        """
+        key=binding.get('environment_digest')
+        if any(not isinstance(v,str) or not re.fullmatch(r'[a-f0-9]{64}',v) for v in (key,source_digest)):
+            raise failure('sdk_update_plan_invalid','preparing')
+        manifest=self.repository/'.local-data/startup-releases'/source_digest/'manifest.json'
+        environment=self.repository/'.local-data/runtimes/workbuddy/releases'/key/'environment.json'
+        proof={'contract':'sapba.workbuddy.worker-refresh/1','source_digest':source_digest,
+               'source_manifest_sha256':sha(manifest),'source_environment_digest':key,
+               'environment_manifest_sha256':sha(environment),'worker_sha256':self.worker_hash,
+               'source_binding_digest':digest(binding)}
+        self._validate_refresh(proof,bundle,binding)
+        return proof
+
+    def _validate_refresh(self,proof,bundle,binding):
+        helper=Path(__file__).parents[2]/'scripts/prepare-workbuddy-package.py'
+        try:
+            return runpy.run_path(str(helper))['validate_worker_refresh']({
+                'repository':str(self.repository),'worker':str(self.worker),'worker_sha256':self.worker_hash,
+                'python_sha256':self.bootstrap_hash,'source_binding':binding,'bundle':bundle,'worker_refresh':proof})
+        except (KeyError,TypeError,ValueError,OSError):
+            raise failure('sdk_update_binding_changed','preparing') from None
+
+    def prepare_candidate(self,bundle,binding,progress,*,operation_id=None,worker_refresh=None):
         if sha(self.python)!=self.bootstrap_hash:raise failure('sdk_update_binding_changed','preparing')
         directory=Path(bundle['directory']).resolve()
         if directory!=self._cache(bundle['target']):raise failure('sdk_download_integrity_failed','verification')
@@ -88,6 +116,9 @@ class WorkBuddyPackageUpdate(CodexPackageUpdate):
         if sha(self.worker)!=self.worker_hash:raise failure('sdk_update_binding_changed','preparing')
         request={'repository':str(self.repository),'python':str(self.python),'python_sha256':self.bootstrap_hash,
                  'worker':str(self.worker),'worker_sha256':self.worker_hash,'bundle':bundle,'source_binding':binding,'operation_id':operation_id}
+        if worker_refresh is not None:
+            self._validate_refresh(worker_refresh,bundle,binding)
+            request['worker_refresh']=copy.deepcopy(worker_refresh)
         if transaction.exists():
             if (json.loads((transaction/'request.json').read_bytes())!=request or not (transaction/'result.json').is_file()):
                 raise failure('sdk_update_outcome_unconfirmed','preparing')
@@ -110,6 +141,15 @@ class WorkBuddyPackageUpdate(CodexPackageUpdate):
                 or receipt.get('operation_id')!=request['operation_id']):
             raise failure('sdk_update_not_applied','version_confirmation')
         release=self.verify_candidate(receipt)
+        if 'worker_refresh' in request:
+            old=self._validate_refresh(request['worker_refresh'],bundle,binding)
+            normalize=lambda values:{canonicalize_name(k):v for k,v in values.items()}
+            if (receipt.get('worker_refresh')!=request['worker_refresh']
+                    or release.get('worker_refresh')!=request['worker_refresh']
+                    or release['sdk_version']!=old['sdk_version'] or release['cli_version']!=old['cli_version']
+                    or normalize(release['dependencies'])!=normalize(old['dependencies'])
+                    or release['dependency_lock_digest']!=old['dependency_lock_digest']):
+                raise failure('sdk_update_not_applied','version_confirmation')
         if (release['sdk_wheel_digest']!=next(v['sha256'] for v in bundle['files'].values() if v['name']==self.package)
                 or release['files'][release['cli']]!=bundle['cli_binding']['sha256']
                 or release['files']['worker.py']!=request['worker_sha256']

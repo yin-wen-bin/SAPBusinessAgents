@@ -271,6 +271,7 @@ def test_workflow_feedback_reserves_before_shared_3600_deadline(monkeypatch):
 @pytest.mark.parametrize("bad", ["unknown", "missing", "normalized"])
 def test_harness_denies_before_business_read_and_uses_native_schema(tmp_path, monkeypatch, bad):
     from sap_business_agents_platform import workbuddy_harness as module
+    from sap_business_agents_platform import runtime_contract, runtime_harness
     from sap_business_agents_platform.config import Settings
     from sap_business_agents_platform.database import RunStore
     from sap_business_agents_platform.models import RunCreate, RunMode
@@ -278,6 +279,13 @@ def test_harness_denies_before_business_read_and_uses_native_schema(tmp_path, mo
     from sap_business_agents_platform.runtime_report_contract import freeze
     from sap_business_agents_platform.runtime_strict_schema import NativeContract
     from tests.runtime_native_trace_fixture import inconclusive_terminal
+    # Advance only the owning modules' clock, leaving asyncio's clock intact.
+    # Preparation must consume the request budget even when it exceeds a second.
+    clock = [time.monotonic()]
+    preparation_seconds = 1.25
+    controlled_time = SimpleNamespace(monotonic=lambda: clock[0])
+    for timed_module in (module, runtime_contract, runtime_harness):
+        monkeypatch.setattr(timed_module, "time", controlled_time)
     settings = Settings(repository_root=tmp_path, data_root=tmp_path / "data")
     store = RunStore(settings.database_path)
     query = "查询采购订单4500001466"
@@ -289,7 +297,10 @@ def test_harness_denies_before_business_read_and_uses_native_schema(tmp_path, mo
     append_event = store.append_event
     def record_event(*args, **kwargs):
         events.append(args)
-        return append_event(*args, **kwargs)
+        result = append_event(*args, **kwargs)
+        if args[1] == "harness_started":
+            clock[0] += preparation_seconds
+        return result
     monkeypatch.setattr(store, "append_event", record_event)
     native = NativeContract(terminal_schema(version=2))
     broker = SimpleNamespace(open_session=lambda _: "cap", close_session=lambda _: None,
@@ -308,7 +319,9 @@ def test_harness_denies_before_business_read_and_uses_native_schema(tmp_path, mo
     broker.handle, broker.cancel_tools = handle, cancel
     async def run(**kwargs):
         assert kwargs["payload"]["output_schema"] == native.schema
-        assert 599000 <= kwargs["payload"]["timeout_ms"] <= 600000
+        assert 0 < kwargs["seconds"] <= 600
+        assert kwargs["seconds"] == pytest.approx(600 - preparation_seconds)
+        assert kwargs["payload"]["timeout_ms"] == int(kwargs["seconds"] * 1000) == 598750
         assert kwargs["snapshot"] == snapshot
         candidate = {**PLAN, "filter": "private"} if bad == "unknown" else {**PLAN, "filters": []} if bad == "missing" else PLAN
         result = await kwargs["tool_handler"]("sap_query_execute", {"plan": candidate})

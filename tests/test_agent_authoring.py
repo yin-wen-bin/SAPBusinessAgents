@@ -656,11 +656,37 @@ def test_invalid_runtime_package_never_changes_draft(tmp_path, mutation):
     assert result["conversation"][-1]["status"] == "failed"
 
 
-def test_planner_rejects_oversized_context_before_sdk_and_preserves_explicit_model(tmp_path):
+@pytest.mark.parametrize("metadata", ["unavailable", "missing_local_catalog", "catalog_estimate"])
+def test_planner_large_complete_inline_request_without_known_window_and_explicit_model(tmp_path, monkeypatch, metadata):
+    from contextlib import asynccontextmanager
     from sap_business_agents_platform.codex_planner import CodexPlanner
     planner = CodexPlanner(tmp_path, "gpt-5.6-sol")
-    with pytest.raises(ValueError, match="agent_authoring_context_too_large"):
-        asyncio.run(planner.review_agent_feedback(feedback="modify", locale="en", package={"readme": "x" * 300_001}))
+    turns = []
+    @asynccontextmanager
+    async def session(**options):
+        assert options["workspace"] is None and options["tool_session"] is None
+        yield {}
+    async def send(_session, prompt, **options):
+        assert options["workspace"] is None
+        turns.append(prompt)
+        return {"action": "reply", "summary": {"en": "saved", "zh": "说明"}}, None
+    monkeypatch.setattr(planner._driver, "feedback_session", session)
+    monkeypatch.setattr(planner._driver, "feedback_turn", send)
+    def measure(*args, **options):
+        if metadata == "missing_local_catalog":
+            raise FileNotFoundError()
+        return {"source": "bundled_catalog", "window_tokens": 1000, "estimated_input_tokens": 999999}
+    if metadata != "unavailable":
+        monkeypatch.setattr(planner._driver, "feedback_request_capacity", measure, raising=False)
+    body = "x" * 300_001 + "MANDATORY_RULE_AT_END"
+    decision = asyncio.run(planner.review_agent_feedback(feedback="Explain", locale="en",
+        intent="explain", package={"manifest": {"example":{"$sapba_content_ref":"/not-an-alias"}},
+                                   "rules": body, "files": {"src/rules.py": body}}))
+    assert decision["action"] == "reply" and len(turns) == 1
+    assert turns[0].count(body) == 1 and "src/rules.py" in turns[0]
+    index = turns[0].split("Controller-generated draft body aliases (JSON Pointers relative to this draft):\n", 1)[1].splitlines()[0]
+    assert json.loads(index) == {"/files/src~1rules.py": "/rules"}
+    assert "/not-an-alias" in turns[0]
     planner.model = None
     with pytest.raises(ValueError, match="agent_runtime_binding_missing"):
         asyncio.run(planner.review_agent_feedback(feedback="modify", locale="en", package={}))
@@ -688,6 +714,38 @@ def test_planner_response_discriminator_and_empty_isolated_workspace(tmp_path, a
     assert calls[0]["model"] == "gpt-5.6-sol" and calls[0]["cwd"] == str(tmp_path / "empty")
 
 
+@pytest.mark.parametrize("full", [False, True])
+def test_codex_allowed_file_turn_reads_exact_frozen_text_without_inlining(tmp_path, monkeypatch, full):
+    from contextlib import asynccontextmanager
+    from sap_business_agents_platform.authoring_workspace import AuthoringWorkspace
+    from sap_business_agents_platform.codex_planner import CodexPlanner
+    from sap_business_agents_platform.runtime_execution import FULL_ACCESS_POLICY, LEGACY_TOOL_POLICY
+    planner = CodexPlanner(tmp_path, "bound-offline-model")
+    package = {"manifest": {"slug":"test"}, "rules": "# ORIGINAL\r\n# rule\n",
+               "readme":"说明\r\n", "files":{"rule-copy.py":"# ORIGINAL\n# rule\n"}}
+    def prepare(ws, candidate, **opts):
+        ws.source.mkdir(parents=True)
+        ws.base_digest = "synthetic"
+        ws.write_package(candidate)
+    monkeypatch.setattr(AuthoringWorkspace, "prepare", prepare)
+    @asynccontextmanager
+    async def session(**options):
+        assert options["profile"]["full_access"] == full
+        yield {"preflight":"fixture"}
+    async def send(_, prompt, *, workspace, **options):
+        assert "rule-copy.py" in prompt and "# ORIGINAL" not in prompt
+        assert (workspace.agent / "rules.py").read_bytes() == package["rules"].encode("utf-8")
+        assert (workspace.agent / "README.md").read_bytes() == package["readme"].encode("utf-8")
+        assert (workspace.agent / "files/rule-copy.py").read_bytes() == package["files"]["rule-copy.py"].encode("utf-8")
+        assert workspace.read_package() == workspace.read_package(exclude_test_artifacts=True) == package
+        return {"action": "reply", "summary": {"en": "Checked", "zh": "已查看"}}, None
+    monkeypatch.setattr(planner._driver, "feedback_session", session)
+    monkeypatch.setattr(planner._driver, "feedback_turn", send)
+    decision = asyncio.run(planner.review_agent_feedback(feedback="Review", locale="en", package=package,
+        intent="revise", tool_policy=FULL_ACCESS_POLICY if full else LEGACY_TOOL_POLICY))
+    assert decision["action"] == "reply"
+
+
 def test_targeted_edits_preserve_complete_package_and_pointer_escaping():
     package = {"manifest": {"title": {"zh": "旧名称"}, "tags": ["one", "two"], "validation": {"verdict": "PASS"}}, "readme": "Complete long README", "rules": None, "files": {"docs/a~b.md": "old"}}
     edited = apply_package_edits(package, [
@@ -702,6 +760,48 @@ def test_targeted_edits_preserve_complete_package_and_pointer_escaping():
     assert edited["readme"] == package["readme"]
     assert edited["manifest"]["validation"] == package["manifest"]["validation"]
     assert package["manifest"]["title"]["zh"] == "旧名称"
+
+
+def test_workspace_file_limit_precedes_native_session_not_context_limit(tmp_path, monkeypatch):
+    from sap_business_agents_platform.authoring_harness import AuthoringHarnessError
+    from sap_business_agents_platform.authoring_workspace import AuthoringWorkspace
+    from sap_business_agents_platform.codex_planner import CodexPlanner
+    from sap_business_agents_platform.runtime_execution import LEGACY_TOOL_POLICY
+    planner = CodexPlanner(tmp_path, "bound-offline-model")
+    def prepare(ws, candidate, **opts):
+        ws.source.mkdir(parents=True)
+        ws.write_package(candidate)
+    monkeypatch.setattr(AuthoringWorkspace, "prepare", prepare)
+    monkeypatch.setattr(planner._driver, "feedback_session", lambda **kw: pytest.fail("native session opened"))
+    with pytest.raises(AuthoringHarnessError, match="agent_harness_source_too_large"):
+        asyncio.run(planner.review_agent_feedback(feedback="Modify", locale="en",
+            package={"manifest": {}, "readme": "x" * (2 * 1024 * 1024 + 1)}, tool_policy=LEGACY_TOOL_POLICY))
+
+
+def test_trial_prompt_indexes_only_controller_generated_aliases(tmp_path, monkeypatch):
+    from contextlib import asynccontextmanager
+    from sap_business_agents_platform.codex_planner import CodexPlanner
+    planner = CodexPlanner(tmp_path, "bound-offline-model")
+    @asynccontextmanager
+    async def session(**options):
+        assert options["workspace"] is None and options["tool_session"] is None
+        yield {}
+    row = {"amount": "22.00", "$sapba_content_ref": "/literal/business/reference"}
+    trial = {"output": {"rows":[row, row]}, "presentation": {"rows":[row, row]}}
+    body = "x" * 300_001 + "trailing rule"
+    async def send(_, prompt, **options):
+        payload = json.loads(prompt.split("\nReview request JSON:\n", 1)[1])
+        assert payload["body_aliases"] == {"draft": {"/files/rules.py": "/rules"},
+                                           "saved_trial": {"/presentation": "/output"}}
+        assert payload["saved_trial"]["output"]["rows"] == [row, row]
+        assert payload["draft"]["rules"] == body
+        return {"state":"question", "summary":{"en":"Which scope?", "zh":"哪个范围？"},
+                "edits_json":"", "dispositions":[]}, None
+    monkeypatch.setattr(planner._driver, "feedback_session", session)
+    monkeypatch.setattr(planner._driver, "feedback_turn", send)
+    result = asyncio.run(planner.review_agent_feedback(feedback="Review", locale="en", intent="review_trial",
+        package={"rules":body, "files":{"rules.py":body}}, feedback_context=trial))
+    assert result["state"] == "question"
 
 
 @pytest.mark.parametrize("edits", [
@@ -720,7 +820,8 @@ def test_targeted_edits_preserve_complete_package_and_pointer_escaping():
     [{"op": "replace", "path": "/manifest/title", "value": {}}, {"op": "add", "path": "/manifest/title/zh", "value": "x"}],
     [{"op": "copy", "path": "/readme", "value": "x"}],
     [{"op": "remove", "path": "/readme", "value": None}],
-    [{"op": "replace", "path": "/readme", "value": "x" * 100_001}],
+    [{"op": "replace", "path": "/readme", "value": float("nan")}],
+    [{"op": "replace", "path": "/readme", "value": "\ud800"}],
     [{"op": "replace", "path": "/readme", "value": "x"}] * 101,
 ])
 def test_invalid_targeted_edits_fail_without_mutating_source(edits):
@@ -730,6 +831,23 @@ def test_invalid_targeted_edits_fail_without_mutating_source(edits):
         apply_package_edits(package, edits)
     assert error.value.code == "runtime_agent_feedback_invalid"
     assert package == original
+
+
+def test_large_utf8_targeted_edits_pass_legacy_decode_and_shared_validator_without_truncation():
+    from sap_business_agents_platform.runtime_agent_authoring import decode_feedback
+
+    package = {"manifest": {}, "rules": "old", "files": {"src/rules.py": "old", "tests/check.py": "old"}}
+    rule = "# 合成规则\n" * 3100
+    edits = [{"op": "replace", "path": p, "value": rule} for p in ("/rules", "/files/src~1rules.py")]
+    edits.append({"op": "replace", "path": "/files/tests~1check.py", "value": "# synthetic test\n" * 2000})
+    encoded = json.dumps(edits, ensure_ascii=False)
+    assert len(encoded.encode("utf-8")) > 100_000
+    decoded = decode_feedback({"action": "revise_agent", "summary": "synthetic", "edits_json": encoded}, package, None)
+    assert decoded["edits"] == edits
+    changed = apply_package_edits(package, decoded["edits"])
+    assert changed["rules"] == changed["files"]["src/rules.py"] == rule
+    assert changed["files"]["tests/check.py"] == edits[-1]["value"]
+    assert package["rules"] == package["files"]["src/rules.py"] == "old"
 
 
 def test_targeted_runtime_rename_produces_exactly_one_revision_and_real_diff(tmp_path):

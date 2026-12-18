@@ -5,11 +5,12 @@ import hashlib
 import json
 import os
 import sqlite3
+import sys
 import time
 import threading
 import uuid
 from contextvars import ContextVar
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 
@@ -150,7 +151,7 @@ def activity(data_root):
         with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=1) as connection:
             tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             terminals = ("completed", "failed", "cancelled", "interrupted", "passed", "blocked", "superseded", "saved", "done", "applied", "answered", "expired", "inconclusive", "needs_input", "ready", "unavailable")
-            for table in ("runs", "execution_jobs", "agent_draft_operations", "agent_acceptance_campaigns", "role_matching_jobs", "workflow_conversation_turns"):
+            for table in ("runs", "execution_jobs", "agent_draft_operations", "agent_acceptance_campaigns", "role_matching_jobs", "workflow_conversation_turns", "work_assistant_turns"):
                 if table not in tables:
                     continue
                 columns = {row[1] for row in connection.execute(f'PRAGMA table_info("{table}")')}
@@ -169,18 +170,53 @@ def activity(data_root):
     return busy
 
 
+def has_startup_dispatch_work(database_path):
+    """Match the coordinator's run/feedback recovery and the scheduler's jobs."""
+    try:
+        url = Path(database_path).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(url, uri=True, timeout=1)) as connection:
+            row = connection.execute(
+                """SELECT EXISTS (SELECT 1 FROM runs WHERE status IN ('queued', 'planning', 'validating', 'running'))
+                       OR EXISTS (SELECT 1 FROM free_query_feedback_requests WHERE status IN ('queued', 'reviewing'))
+                       OR EXISTS (SELECT 1 FROM execution_jobs WHERE status IN ('queued', 'running'))"""
+            ).fetchone()
+        return bool(row[0])
+    except sqlite3.Error:
+        # An unavailable/unknown snapshot may not be treated as an empty queue.
+        return True
+
+
 def startup_projection():
     # Set only by the verified frozen-source bootstrap, not an environment claim.
-    return dict(_binding) if _binding is not None else {"verified": False, "status": "version_unknown"}
+    if _binding is None:
+        return {"verified": False, "status": "version_unknown"}
+    value = dict(_binding)
+    if "phases_ms" in value:
+        value["phases_ms"] = dict(value["phases_ms"])
+    return value
 
 
 @contextmanager
-def startup_phase(name):
+def startup_phase(name, *, phases=None):
+    """Record local wall time, including phases before the API can serve health."""
+    if phases is None and _binding is not None:
+        phases = _binding.setdefault("phases_ms", {})
+    if phases is None:
+        yield
+        return
     began = time.monotonic()
-    try: yield
+    outcome = "incomplete"
+    try:
+        yield
+        outcome = "completed"
     finally:
-        if _binding is not None:
-            _binding.setdefault("phases_ms", {})[name] = round((time.monotonic() - began) * 1000, 2)
+        elapsed = round((time.monotonic() - began) * 1000, 2)
+        phases[name] = elapsed
+        try:
+            print(f"[SAPBusinessAgents] API startup {name}: {elapsed:.2f} ms ({outcome})",
+                  file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass  # Failure to log must not change the phase result.
 
 
 _binding = None

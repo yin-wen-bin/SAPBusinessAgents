@@ -33,7 +33,8 @@ def handoff_requirements(schema):
         item = {k: copy.deepcopy(v) for k, v in definition.items() if k in {'type', 'enum', 'description'}}
         if 'type' not in item and isinstance(definition.get('anyOf'), list):
             types = [branch.get('type') for branch in definition['anyOf']]
-            if types and all(isinstance(kind, str) for kind in types): item['type'] = types
+            if types and all(isinstance(kind, str) for kind in types):
+                item['type'] = list(dict.fromkeys(types))
         result[name] = item
     return result
 

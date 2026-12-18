@@ -434,7 +434,11 @@ def assert_writers(root, server_pids):
     by_id = {row['ProcessId']: row for row in rows}
     # A module name alone is never an exemption: the maintenance scope owns the
     # exclusive operation lock and requires a live, source-bound acknowledgement.
-    allowed = {os.getpid(), *server_pids, *control.mcp_quiescent_pids(root, rows, ROOT)}
+    # Only Python processes can be registered MCP participants. Do not open a
+    # protected Windows service's process handle just because its PID was once
+    # used by Python. The writer scan below still examines ALL original rows.
+    participants = [r for r in rows if r.get('Name','').lower() in {'python.exe','pythonw.exe','python','python3'}]
+    allowed = {os.getpid(), *server_pids, *control.mcp_quiescent_pids(root, participants, ROOT)}
     for pid in list(allowed):
         visited = set()
         while pid in by_id and by_id[pid].get('ParentProcessId') and pid not in {0,4}:
@@ -500,6 +504,97 @@ def release_environment(root, archive):
     return binding
 
 
+_ASSISTANT_FLAGS = {p: f'SAPBA_WORK_ASSISTANT_{p.upper()}_NATIVE' for p in ('codex', 'workbuddy')}
+_api_defaults = ContextVar('startup_api_defaults', default=None)
+
+
+def assistant_binding(env):
+    return {p: env.get(name) == '1' for p, name in _ASSISTANT_FLAGS.items()}
+
+
+def assistant_defaults(flags):
+    return {name: '1' for p, name in _ASSISTANT_FLAGS.items() if flags.get(p) is True}
+
+
+def assistant_preferences(data):
+    path = data / 'work-assistant-native.json'
+    try:
+        if path.resolve() != path:
+            raise ValueError('linked preferences')
+        value = json.loads(path.read_bytes())
+        for record in (value, *([value['previous']] if isinstance(value, dict) and 'previous' in value else [])):
+            if (not isinstance(record, dict) or not isinstance(record.get('source_digest'), str)
+                    or not re.fullmatch('[0-9a-f]{64}', record['source_digest'])
+                    or any(type(record.get(p)) is not bool for p in _ASSISTANT_FLAGS)):
+                raise ValueError('invalid release preferences')
+        return value
+    except FileNotFoundError:
+        return None  # An unconfigured installation must never opt in implicitly.
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise control.StartupBlocked('startup_assistant_preferences_invalid') from exc
+
+
+def assistant_plan(before, previous, target):
+    """Only deliberate API handoffs can rebind the two local preferences."""
+    if before['source_digest'] != previous['source_digest']:
+        raise control.StartupBlocked('startup_assistant_preferences_unbound')
+    key = target['source_digest']
+    if not re.fullmatch('[0-9a-f]{64}', key):
+        raise control.StartupBlocked('startup_assistant_preferences_invalid')
+    if key == before['source_digest']:
+        return {'previous': before, 'target': before}
+    prior = before.get('previous', {})
+    selected = prior if prior.get('source_digest') == key else before
+    after = {**before, 'source_digest': key, **{p: selected[p] for p in _ASSISTANT_FLAGS},
+             'previous': {k: before[k] for k in ('source_digest', *_ASSISTANT_FLAGS)}}
+    return {'previous': before, 'target': after}
+
+
+def check_assistant_plan(data, switch, *, prepared=False):
+    plan = switch.get('assistant_preferences')
+    if plan is None:
+        return
+    expected = assistant_plan(plan['previous'], switch['previous'], switch['target'])
+    current = assistant_preferences(data)
+    if (control.digest(plan) != control.digest(expected) or current is None
+            or control.digest(current) not in {control.digest(v) for v in plan.values()}
+            or (prepared and current != plan['previous'])):
+        raise control.StartupBlocked('startup_assistant_preferences_changed')
+
+
+def assistants_match(switch, role, health):
+    # A rollback can target a frozen API that predates this health projection.
+    binding = health.get('startup_binding', {})
+    if 'assistant_preferences' not in switch or 'work_assistant_native' not in binding:
+        return True
+    return control.digest(binding['work_assistant_native']) == control.digest(switch['assistant_effective'][role])
+
+
+def commit_assistants(data, switch, role, health):
+    plan = switch.get('assistant_preferences')
+    if plan is None:
+        return  # Includes pre-upgrade recovery journals and frontend-only switches.
+    check_assistant_plan(data, switch)
+    if not assistants_match(switch, role, health):
+        raise control.StartupBlocked('startup_assistant_binding_mismatch')
+    path = data / 'work-assistant-native.json'
+    if assistant_preferences(data) != plan[role]:
+        control.atomic(path, plan[role])
+        if assistant_preferences(data) != plan[role]:
+            raise control.StartupBlocked('startup_assistant_preferences_changed')
+
+
+def launch_bound_api(switch, role, root, port, log):
+    # Keep the existing launch hook (including paired SDK updates). No process-
+    # wide mutation: the site, tools and subsequent launches get no defaults.
+    flags = switch.get('assistant_preferences', {}).get(role, {})
+    token = _api_defaults.set(assistant_defaults(flags))
+    try:
+        return launch_api(root, Path(switch[role]['archive']), port, log)
+    finally:
+        _api_defaults.reset(token)
+
+
 def launch_api(root, archive, port, log):
     binding = release_environment(root, archive)
     args = [binding['python'] if binding else sys.executable, "-I", "-B", str(archive / "source/scripts/service-startup.py"), "serve", "--root", str(root), "--port", str(port), "--archive", str(archive)]
@@ -511,7 +606,7 @@ def spawn(args, cwd, log):
     with log.with_suffix(".stdout.log").open("ab") as stdout, log.with_suffix(".stderr.log").open("ab") as stderr:
         # Local preview must use the same root URL as the frozen local build;
         # Astro otherwise falls back to the public GitHub Pages base path.
-        child_environment = {**os.environ, 'PUBLIC_SITE_BASE': '/', 'PYTHONDONTWRITEBYTECODE': '1'}
+        child_environment = {**(_api_defaults.get() or {}), **os.environ, 'PUBLIC_SITE_BASE': '/', 'PYTHONDONTWRITEBYTECODE': '1'}
         return subprocess.Popen(args, cwd=cwd, stdout=stdout, stderr=stderr, env=child_environment, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
@@ -538,9 +633,15 @@ def verify_loaded_sources(archive, manifest):
             raise control.StartupBlocked('startup_import_source_mismatch')
 
 
-def bind_frozen_imports(archive, manifest):
+def bind_frozen_imports(archive, manifest, *, phases=None):
     """Expose only the archived scripts namespace, never the mutable checkout."""
-    verify_archive(archive, manifest)
+    with control.startup_phase("source_archive_verification", phases=phases):
+        verify_archive(archive, manifest)
+    with control.startup_phase("campaign_helper_import", phases=phases):
+        _bind_verified_imports(archive, manifest)
+
+
+def _bind_verified_imports(archive, manifest):
     verify_loaded_sources(archive, manifest)
     source = (archive / 'source').resolve()
     sys.path.insert(0, str(source / 'src'))
@@ -569,29 +670,38 @@ def bind_frozen_imports(archive, manifest):
 
 
 def serve(args):
-    manifest = json.loads((args.archive / "manifest.json").read_text())
-    environment = release_environment(args.root, args.archive)
-    # release_environment just verified these bytes in this same synchronous
-    # boundary. Retain the interpreter check without hashing every package twice.
-    if environment and Path(sys.executable).resolve()!=Path(environment['python']).resolve():
-        raise environments.EnvironmentError('runtime_environment_interpreter_mismatch')
-    bind_frozen_imports(args.archive, manifest)
-    from sap_business_agents_platform import startup_control
-    from sap_business_agents_platform.cli import configure_internal_api_url
-    from sap_business_agents_platform.config import Settings
-    from sap_business_agents_platform.app import create_app
-    configure_internal_api_url("127.0.0.1", args.port)
-    verify_loaded_sources(args.archive, manifest)
+    phases = {}
+    with control.startup_phase("release_manifest", phases=phases):
+        manifest = json.loads((args.archive / "manifest.json").read_text())
+    with control.startup_phase("environment_verification", phases=phases):
+        environment = release_environment(args.root, args.archive)
+        # Keep the interpreter check without rehashing the verified environment.
+        if environment and Path(sys.executable).resolve()!=Path(environment['python']).resolve():
+            raise environments.EnvironmentError('runtime_environment_interpreter_mismatch')
+    bind_frozen_imports(args.archive, manifest, phases=phases)
+    with control.startup_phase("application_imports", phases=phases):
+        from sap_business_agents_platform import startup_control
+        from sap_business_agents_platform.cli import configure_internal_api_url
+        from sap_business_agents_platform.config import Settings
+        from sap_business_agents_platform.app import create_app
+    with control.startup_phase("loaded_source_verification", phases=phases):
+        configure_internal_api_url("127.0.0.1", args.port)
+        verify_loaded_sources(args.archive, manifest)
     startup_control._binding = {"verified": True, "source_digest": manifest["digest"], "boot_id": uuid.uuid4().hex, "pid": os.getpid(), "api_port": args.port,
-        "required_imports": {'scripts.run_three_stage_acceptance': manifest['files']['scripts/run_three_stage_acceptance.py']}}
+        "required_imports": {'scripts.run_three_stage_acceptance': manifest['files']['scripts/run_three_stage_acceptance.py']},
+        "phases_ms": phases}
     if environment:
         startup_control._binding['environment_digest'] = environment['digest']
         startup_control._binding['python'] = environment['python']
-    import uvicorn
-    settings = Settings.from_env(args.root)
-    constructed = time.monotonic()
-    application = create_app(settings)
-    startup_control._binding["phases_ms"] = {"application_construction": round((time.monotonic()-constructed)*1000, 2)}
+    with startup_control.startup_phase("server_import"):
+        import uvicorn
+    with startup_control.startup_phase("settings_loading"):
+        settings = Settings.from_env(args.root)
+    with startup_control.startup_phase("application_construction"):
+        application = create_app(settings)
+    # Read the final process environment after local settings have loaded,
+    # never the mutable preference file when serving a health request.
+    startup_control._binding['work_assistant_native'] = assistant_binding(os.environ)
     startup_control.install_barrier(application, settings)
     # A rollback may lack the additive health field. Only verified bootstrap
     # metadata is added; original business code and checks are unchanged.
@@ -718,7 +828,9 @@ def _ensure_core(args):
             phase("site_candidate_ready", lambda: probe_site(root, fingerprint, args, log))
         # Never hold the deployment lock while waiting for business tasks.
         while True:
-            if control.activity(activity_root) or pending_jobs():
+            busy=bool(control.activity(activity_root) or pending_jobs())
+            if getattr(args,'on_wait',None):args.on_wait(busy)
+            if busy:
                 print("[SAPBusinessAgents] Update pending: waiting for active tasks/cleanup; Ctrl+C leaves tasks running.", flush=True)
                 time.sleep(5); continue
             try:
@@ -792,16 +904,25 @@ def _ensure_core(args):
                                   'log':str(log)}
                         if initializing: switch['initialization'] = True
                         if not changed:switch['target']=previous
+                        if changed and previous and not args.dev:
+                            before = assistant_preferences(data)
+                            if before is not None:
+                                plan = assistant_plan(before, previous, switch['target'])
+                                switch['assistant_preferences'] = plan
+                                switch['assistant_effective'] = {
+                                    role: assistant_binding({**assistant_defaults(flags), **os.environ})
+                                    for role, flags in plan.items()}
                         control.atomic(pending_path, switch)
                         try:
                             if getattr(args,'on_switch',None):args.on_switch()
                             if changed:
+                                check_assistant_plan(data, switch, prepared=True)
                                 remove_marker = False
                                 switch['phase']='stopping'; control.atomic(pending_path,switch)
                                 if args.port in owned: stop_owned(owned[args.port], root)
                                 api_touched = True
                                 switch['phase']='starting'; control.atomic(pending_path,switch)
-                                process = launch_api(root, archive, args.port, log)
+                                process = launch_bound_api(switch, 'target', root, args.port, log)
                                 switch.update(phase='health',new_pid=process.pid)
                                 # Creation identity is recorded before health polling.
                                 switch['new_identity']=identity(process.pid,root)
@@ -819,7 +940,7 @@ def _ensure_core(args):
                                     del args._site_spawn_callback
                                 site_applied = True
                             if changed:
-                                phase("api_ready", lambda: wait_api(url, manifest["digest"], process, max(.1, ready_deadline-time.monotonic())))
+                                health = phase("api_ready", lambda: wait_api(url, manifest["digest"], process, max(.1, ready_deadline-time.monotonic())))
                                 if environment:
                                     health = request(url+'/api/health')
                                     if health.get('startup_binding',{}).get('environment_digest')!=environment['digest']:
@@ -851,6 +972,7 @@ def _ensure_core(args):
                                           "api_port":args.port,"site_port":args.site_port,
                                           'listener_identity':identity(listener_pid,root)}
                                 if environment: record['environment'] = environment
+                                commit_assistants(data, switch, 'target', health)
                                 if previous: control.atomic(data / "startup-api-previous.json", previous)
                                 control.atomic(data / "startup-api-current.json", record)
                             switch['phase']='committed'; control.atomic(pending_path,switch)
@@ -872,8 +994,9 @@ def _ensure_core(args):
                                     if previous:
                                         # Rollback resolves its own interpreter, not the target's.
                                         control.atomic(data/'startup-api-previous.json',previous)
-                                        rollback = launch_api(root, Path(previous["archive"]), args.port, log / "rollback")
-                                        wait_api(url, previous["source_digest"], rollback, args.timeout)
+                                        rollback = launch_bound_api(switch, 'previous', root, args.port, log / "rollback")
+                                        health = wait_api(url, previous["source_digest"], rollback, args.timeout)
+                                        commit_assistants(data, switch, 'previous', health)
                                         control.atomic(data/'startup-api-current.json',{**previous,'pid':rollback.pid})
                                 except BaseException as failure: rollback_errors.append('api:' + type(failure).__name__)
                             if rollback_errors:
@@ -1276,17 +1399,32 @@ def check_admission(root, archive):
     # prevent opening the application to repair it. Actual execution keeps its
     # complete, independent authentication/model/permission gates.
     command = ("import sys,runpy,json;from pathlib import Path;a=Path(sys.argv[1]);"
-               "boot=runpy.run_path(str(a/'source/scripts/service-startup.py'));"
-               "boot['bind_frozen_imports'](a,json.loads((a/'manifest.json').read_text()));"
+               "boot=runpy.run_path(str(a/'source/scripts/service-startup.py'));m=json.loads((a/'manifest.json').read_bytes());"
+               "boot['verify_archive'](a,m);name='scripts/check-platform-dependencies.py';"
+               "gate=a/'source'/name if name in m['files'] else Path(sys.argv[3]);"
+               "runpy.run_path(str(gate))['enforce'](a);boot['_bind_verified_imports'](a,m);"
                "from sap_business_agents_platform.workbuddy_manager import WorkBuddyManager;"
                "m=WorkBuddyManager(Path(sys.argv[2]));s=m.environment.state();"
                "c=m.integration(s,m.environment.release()) if s.get('enabled') else {'status':'disabled'};"
                "print(json.dumps({'status':c.get('status'),'reason':c.get('reason')}));"
                "sys.exit(3 if s.get('enabled') and c.get('status')!='certified' else 0)")
     binding = release_environment(root, archive)
-    result = subprocess.run([binding['python'] if binding else sys.executable, "-I", "-B", "-c", command, str(archive), str(root)],
+    result = subprocess.run([binding['python'] if binding else sys.executable, "-I", "-B", "-c", command, str(archive), str(root),
+                             str(ROOT/'scripts/check-platform-dependencies.py')],
                             capture_output=True, text=True, timeout=90)
     if result.returncode:
+        if result.returncode == 4:
+            try:
+                detail=json.loads(result.stdout.strip().splitlines()[-1])
+                if detail.get('code')=='startup_project_dependencies_unsatisfied':
+                    for item in detail['conflicts']:
+                        print(f"[SAPBusinessAgents] {item['requester']}: {item['package']} requires {item['required']}; installed: {item['installed'] or 'missing'}", flush=True)
+                    failure=control.StartupBlocked('startup_project_dependencies_unsatisfied')
+                    failure.changes={'dependencies':detail['conflicts']}
+                    raise failure
+            except (KeyError,TypeError,ValueError,IndexError):
+                pass
+            raise control.StartupBlocked('startup_project_dependencies_unverifiable')
         try: reason = json.loads(result.stdout.strip().splitlines()[-1]).get('reason')
         except (ValueError, IndexError): reason = None
         if result.returncode == 3 and reason == 'workbuddy_sdk_integration_required':
@@ -1301,7 +1439,7 @@ def wait_api(url, fingerprint, process, timeout):
         try:
             value = request(url + "/api/health", min(1, deadline-time.monotonic()))
             if valid_health(value) and valid_binding(value, fingerprint):
-                return
+                return value
         except (OSError, ValueError): pass
         time.sleep(.1)
     raise control.StartupBlocked("startup_api_ready_timeout")
@@ -1421,7 +1559,9 @@ def recover_switch(args):
             try:health=request(f'http://127.0.0.1:{args.port}/api/health')
             except (OSError,ValueError):pass
         target=saved['target'];previous=saved['previous']
+        check_assistant_plan(data, saved)
         healthy_target=(not saved['api_changed'] or valid_health(health) and valid_binding(health,target['source_digest'])
+                        and assistants_match(saved, 'target', health)
                         and health.get('startup_binding',{}).get('environment_digest')==target.get('environment',{}).get('digest'))
         if healthy_target and (not saved['site_changed'] or request(f'http://127.0.0.1:{args.site_port}/sapba-build.json').get('fingerprint')==saved['target_site']):
             if saved['api_changed'] and not listener_belongs_to(current,saved.get('new_identity'),root):
@@ -1431,6 +1571,7 @@ def recover_switch(args):
             if saved['api_changed']:
                 verify_archive(Path(target['archive']),json.loads((Path(target['archive'])/'manifest.json').read_bytes()))
                 if target.get('environment'):environments.verify(target['environment'])
+                commit_assistants(data, saved, 'target', health)
                 if previous:control.atomic(data/'startup-api-previous.json',previous)
                 control.atomic(data/'startup-api-current.json',{**target,'pid':current})
             if saved.get('initialization'):
@@ -1459,10 +1600,12 @@ def recover_switch(args):
                         stop_owned(owned,root);current=None
                 if not current:
                     control.atomic(data/'startup-api-previous.json',previous)
-                    process=launch_api(root,Path(previous['archive']),args.port,Path(saved['log'])/'recovery')
-                    wait_api(f'http://127.0.0.1:{args.port}',previous['source_digest'],process,args.timeout)
+                    process=launch_bound_api(saved,'previous',root,args.port,Path(saved['log'])/'recovery')
+                    health=wait_api(f'http://127.0.0.1:{args.port}',previous['source_digest'],process,args.timeout)
+                    commit_assistants(data, saved, 'previous', health)
                     control.atomic(data/'startup-api-current.json',{**previous,'pid':process.pid})
                 else:
+                    commit_assistants(data, saved, 'previous', health)
                     control.atomic(data/'startup-api-current.json',{**previous,'pid':current})
             if saved['site_changed']:
                 prior=saved['previous_site'];pid=listeners().get(args.site_port)
@@ -1487,6 +1630,62 @@ def recover_switch(args):
         control.atomic(Path(saved['log'])/'recovery.json',{'outcome':outcome,'operation_id':saved.get('operation_id')})
         path.unlink();marker.unlink(missing_ok=True)
         return {'status':'completed','outcome':outcome}
+
+
+def check_retention_idle(root, api, site):
+    data = root / '.local-data'
+    if (settings_for(root).data_root != data or control.maintenance_pending(data)
+            or (data/'startup/pending-switch.json').exists() or jobs_pending(root)
+            or control.activity(data) or control.has_startup_dispatch_work(data/'platform.sqlite3')):
+        raise control.StartupBlocked('retention_busy')
+    if active_records(root)[:2] != (api, site):
+        raise control.StartupBlocked('retention_pointers_changed')
+    port, web = api['api_port'], api['site_port']
+    health = request(f'http://127.0.0.1:{port}/api/health')
+    bound = health.get('startup_binding', {})
+    ports = listeners()
+    if (not valid_health(health) or not valid_binding(health, api['source_digest'])
+            or bound.get('environment_digest') != api['environment']['digest']
+            or ports.get(port) != bound['pid'] or ports.get(web) != site['pid']
+            or not same_process_identity(api['listener_identity'], identity(bound['pid'], root))
+            or request(f'http://127.0.0.1:{web}/sapba-build.json').get('fingerprint') != site['fingerprint']):
+        raise control.StartupBlocked('retention_live_binding_changed')
+    assert_writers(root, [bound['pid'], site['pid']])
+
+
+def cleanup_after_activation(args, result, previous, target):
+    """Best effort only after commit. Never called by ordinary startup/restart."""
+    if (not isinstance(result, dict) or result.get('status') != 'completed'
+            or result.get('api_reused') is not False or result.get('update_deferred')
+            or previous.get('source_digest') == target.get('source_digest')):
+        return
+    try:
+        root = args.root.resolve()
+        api, site, manifest = active_records(root)
+        if control.activity(root / '.local-data') or jobs_pending(root):
+            raise control.StartupBlocked('retention_busy')
+        if (api['source_digest'] != target['source_digest'] or api['environment'] != target['environment']
+                or result.get('source_digest') != api['source_digest']
+                or result.get('site_fingerprint') != site['fingerprint']):
+            raise control.StartupBlocked('retention_bindings_changed')
+        name = 'scripts/release_retention.py'
+        if name not in manifest['files']:
+            return  # Older rollback target; never load a checkout implementation.
+        path = Path(api['archive']) / 'source' / name
+        raw = path.read_bytes()
+        if path.resolve() != path or __import__('hashlib').sha256(raw).hexdigest() != manifest['files'][name]:
+            raise control.StartupBlocked('retention_module_changed')
+        scope = {'__name__': 'release_retention'}
+        exec(compile(raw, str(path), 'exec'), scope)
+        scope['retire'](root, args.attempt, api, previous, site, control,
+                        verify_archive, lambda: check_retention_idle(root, api, site))
+    except Exception as exc:
+        reason = str(exc) if re.fullmatch(r'[a-z_]+', str(exc)) else type(exc).__name__
+        print('[SAPBusinessAgents] API activated; archive cleanup deferred: ' + reason, flush=True)
+        try:
+            control.atomic(args.attempt / 'retention-error.json', {'status': 'deferred', 'reason': reason})
+        except OSError:
+            pass
 
 
 def activate_sdk(args):
@@ -1516,11 +1715,27 @@ def activate_sdk(args):
     args.frozen_site=json.loads((root/'.local-data/site-builds/current.json').read_text(encoding='utf-8-sig'))
     def check_operation():
         verify_activation_configuration(root,record)
+        from sap_business_agents_platform.codex_update_proof import proof_valid, site_profile
+        current_receipt=json.loads(path.read_bytes())
+        authpath=settings_for(root).data_root/'sdk-runtimes/authentication.json'
+        account=json.loads(authpath.read_bytes())['accounts']['codex']
+        profile=record.get('verification_profile') or {}
+        if (not proof_valid(record,area) or current_receipt.get('proof_digest')!=record.get('proof_digest')
+                or current_receipt.get('verification_profile')!=profile or profile.get('site')!=site_profile()
+                or profile.get('account')!=(account.get('confirmed_binding') or {}).get('identity_digest')
+                or profile.get('revision')!=account.get('revision') or account.get('authenticated') is not True):
+            raise control.StartupBlocked('sdk_candidate_proof_invalid')
         current=json.loads((root/'.local-data/startup-api-current.json').read_text(encoding='utf-8-sig'))
         if current.get('source_digest') not in {record['base']['source_digest'],record['target']['source_digest']}:
             raise control.StartupBlocked('sdk_update_binding_changed')
         environments.verify(record['base']['environment'])
     args.check_operation=check_operation
+    def on_wait(busy):
+        phase='waiting_maintenance' if busy else 'activation_checks'
+        if record.get('phase')!=phase:
+            record.update(phase=phase,error=None)
+            control.atomic(path,record)
+    args.on_wait=on_wait
     def on_switch():
         record.update(status='running',phase='switching',cleanup_complete=False)
         control.atomic(path,record)
@@ -1532,15 +1747,52 @@ def activate_sdk(args):
         if (not valid_health(health) or not valid_binding(health,record['target']['source_digest'])
                 or health.get('startup_binding',{}).get('environment_digest')!=record['target']['environment']['digest']):
             raise control.StartupBlocked('startup_environment_health_mismatch')
-        record.update(status='completed',phase='activated',outcome='activated',cleanup_complete=True,
-                      observed_versions={'sdk':record['target_version'],'environment':record['target']['environment']['digest']})
+        record.update(status='completed',phase='activated',outcome='activated',cleanup_complete=True,error=None,
+                      observed_versions={'sdk':record['target']['environment']['packages']['openai-codex'],
+                          'cli':record['target']['environment']['packages']['openai-codex-cli-bin'],
+                          'environment':record['target']['environment']['digest']})
     except BaseException as exc:
         record.update(status='needs_review',phase='switching',error={'code':str(exc) if isinstance(exc,control.StartupBlocked) else 'sdk_activation_failed','phase':'switching'})
     record['updated_at']=__import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat()
     control.atomic(path,record)
+    if record.get('outcome') == 'activated' and record['status'] == 'completed':
+        cleanup_after_activation(args, result, record['base'], record['target'])
 
 
-def activate_code(args):
+def verify_dependency_alignment(root, handoff):
+    """Only explicit, hash-locked platform dependency changes; never an SDK update."""
+    def require(condition):
+        if not condition:raise control.StartupBlocked('startup_dependency_alignment_invalid')
+    import tomllib
+    old=handoff['base']['environment']; target=handoff['target'];env=target['environment']
+    lock=handoff['dependency_lock']
+    require(handoff.get('tested_environment_digest')==env['digest'] and env['digest']!=old['digest']
+            and lock['version']==1 and lock['digest']==env['dependency_lock_digest']==control.digest({k:v for k,v in lock.items() if k!='digest'})
+            and lock['base_source']==handoff['base']['source_digest'] and lock['base_environment']==old['digest'])
+    area=root/'.local-data/api-environments'/('platform-'+lock['digest'][:32])
+    require(Path(env['path'])==area and area.resolve()==area and env['kind']=='candidate'
+            and env['base_sha256']==old['base_sha256'] and env['base_python']==old['base_python']
+            and Path(env['python'])==environments.python_path(area))
+    archive=root/'.local-data/startup-releases'/target['source_digest']
+    require(re.fullmatch('[a-f0-9]{64}',target['source_digest']) and Path(target['archive'])==archive and archive.resolve()==archive)
+    project=archive/'source/pyproject.toml';require(project.resolve()==project and control.sha(project)==lock['project_sha256'])
+    dependencies=tomllib.loads(project.read_text(encoding='utf-8'))['project']['dependencies']
+    before=dict(old['packages']);before.pop('sap-business-agents-platform',None)  # executed from frozen source, not an editable checkout
+    after=env['packages']
+    require(set(before)==set(after)==set(lock['wheels']) and all(
+        row['version']==after[n] and re.fullmatch('[a-f0-9]{64}',row['sha256']) for n,row in lock['wheels'].items()))
+    changes={k:v for k,v in after.items() if before[k]!=v}
+    require(changes and changes==lock['align'] and not set(changes).intersection(
+        {'openai-codex','openai-codex-cli-bin','codebuddy-agent-sdk','pip','setuptools'}))
+    # This maintenance action aligns *existing direct exact pins*, not optional
+    # packages, new dependencies, transitive upgrades or arbitrary constraints.
+    pins={environments.package_name(m[1]):m[2] for text in dependencies
+          if (m:=re.fullmatch(r'([A-Za-z0-9._-]+)\s*==\s*([A-Za-z0-9.+!-]+)',text.strip()))}
+    require(all(pins.get(name)==value for name,value in changes.items()))
+    verify_environment(old);verify_environment(env)
+
+
+def activate_code(args, *, align_dependencies=False):
     """Explicit tested-code handoff; receipts identify targets, never certify them."""
     if not args.target_record:raise control.StartupBlocked('startup_activation_target_missing')
     handoff=json.loads(args.target_record.read_text(encoding='utf-8-sig'))
@@ -1548,7 +1800,10 @@ def activate_code(args):
     if handoff['base']!=current or handoff.get('base_site',site)!=site:
         raise control.StartupBlocked('startup_activation_base_changed')
     target=handoff['target']
-    if target.get('environment')!=current['environment']:
+    if align_dependencies:
+        if handoff.get('site',site)!=site:raise control.StartupBlocked('startup_dependency_alignment_cannot_switch_site')
+        verify_dependency_alignment(args.root,handoff)
+    elif target.get('environment')!=current['environment']:
         raise control.StartupBlocked('startup_code_activation_cannot_change_environment')
     if handoff.get('tested_source_digest')!=target['source_digest']:
         raise control.StartupBlocked('startup_activation_test_binding_missing')
@@ -1563,10 +1818,16 @@ def activate_code(args):
         actual=json.loads((args.root/'.local-data/startup-api-current.json').read_bytes())
         if actual['source_digest'] not in {current['source_digest'],target['source_digest']}:
             raise control.StartupBlocked('startup_activation_base_changed')
+        if align_dependencies:
+            expected_env=current['environment'] if actual['source_digest']==current['source_digest'] else target['environment']
+            if actual['environment']!=expected_env:raise control.StartupBlocked('startup_activation_base_changed')
+            verify_dependency_alignment(args.root,handoff)
         if getattr(args, 'verified_update_check', None):
             args.verified_update_check()
     args.check_operation=unchanged
-    return ensure(args)
+    result = ensure(args)
+    cleanup_after_activation(args, result, current, target)
+    return result
 
 
 def development_site(args):
@@ -1604,7 +1865,7 @@ def activate_frontend(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("ensure", "initialize", "serve", "fingerprint", "activate-code", "activate-sdk", "recover-bytecode", "recover-switch"))
+    parser.add_argument("command", choices=("ensure", "initialize", "serve", "fingerprint", "activate-code", "activate-dependencies", "activate-sdk", "recover-bytecode", "recover-switch"))
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--site-port", type=int, default=4321)
@@ -1624,6 +1885,7 @@ def main(argv=None):
         if arguments.command == "serve": serve(arguments)
         elif arguments.command == 'initialize': initialize(arguments)
         elif arguments.command == 'activate-code': activate_code(arguments)
+        elif arguments.command == 'activate-dependencies': activate_code(arguments,align_dependencies=True)
         elif arguments.command == 'recover-bytecode': recover_bytecode(arguments)
         elif arguments.command == 'activate-sdk': activate_sdk(arguments)
         elif arguments.command == 'recover-switch': recover_switch(arguments)

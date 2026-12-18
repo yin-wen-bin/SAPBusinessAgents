@@ -13,6 +13,16 @@ from typing import Any
 from .models import RunPresentation, RunPresentationV2
 
 VERSION = "sapba.report-contract/2"
+DELIVERY = "sapba.platform-report/1"
+DELIVERY_INSTRUCTIONS = (
+    'Submit the final business report ONCE via sap_final_report_validate with report and '
+    'delivery={"status":"completed","missing_evidence":[]} only when fully supported. Otherwise use '
+    'status="inconclusive" and list the specific remaining gaps in missing_evidence. '
+    'Without delivery the call is a preview, not a submission. Use the clarification tools for missing input. '
+    'On rejection correct the reported issues. On accepted submission stop: the platform joins its exact '
+    'validated snapshot to this run’s read receipts. Do not copy the report or reconstruct executed_plans '
+    'in a second StructuredOutput or final message.'
+)
 HANDOFF_DEFINITION = (
     "For report handoff, 'unchanged presentation' means the successful platform-returned "
     "validated_report including its existing defaults and validation_ref, not the pre-normalization candidate."
@@ -27,6 +37,7 @@ CHECKER_FILES += ("source_population.py",)
 CHECKER_FILES += ("runtime_strict_schema.py",)
 CHECKER_FILES += ("runtime_query_clock.py", "financial_classification.py")
 CHECKER_FILES += ("business_definitions.py", "../../config/business-definitions.json")
+CHECKER_FILES += ("runtime_report_delivery.py", "numeric_aggregation.py", "technical_record_proof.py")
 
 
 def checker_binding():
@@ -84,9 +95,24 @@ def supported_presentation_schema(*, strict=False):
     return {"anyOf": [presentation_schema(strict=strict), presentation_schema(strict=strict, version=2)]}
 
 
-def tool_schema(spec=None):
+def tool_schema(spec=None, *, platform_delivery=False):
     properties = {"report": supported_presentation_schema(),
         "tool_call_id": {"type": "string", "description": "Optional idempotency key."}}
+    if platform_delivery:
+        if spec is not None:
+            raise ReportContractError()
+        from .numeric_aggregation import REQUESTS
+        properties["aggregations"] = copy.deepcopy(REQUESTS)
+        for shape in properties["report"]["anyOf"]:
+            fields = shape["properties"]
+            fields["financial_verification"]["description"] = "Host-derived. Omit on a new report."
+            if "verification" in fields:
+                fields["verification"]["description"] = "Host-derived evidence checks. Omit on a new report."
+        properties["delivery"] = {"type": "object", "additionalProperties": False,
+            "required": ["status", "missing_evidence"], "properties": {
+                "status": {"type": "string", "enum": ["completed", "inconclusive"]},
+                "missing_evidence": {"type": "array", "items": {"type": "string", "minLength": 1}}},
+            "description": "Include only to submit the final report. Omission validates a draft."}
     if spec is not None:
         from .acceptance_projection import AcceptanceProjectionSpec, projection_schema
         properties["acceptance_projection"] = projection_schema(AcceptanceProjectionSpec.model_validate(spec))
@@ -118,7 +144,7 @@ def acceptance_display_instructions() -> str:
     )
 
 
-def instructions(*, acceptance: bool = False) -> str:
+def instructions(*, acceptance: bool = False, platform_delivery=False) -> str:
     return (
         'For new reports use schema_version="2.0". Bind table cells using row.value_bindings keyed by column key. '
         'A source binding has kind=source, evidence_ref, the complete source_key, source_field and the exact currency_field for an amount. '
@@ -144,7 +170,8 @@ def instructions(*, acceptance: bool = False) -> str:
 
         'For text/notice use text_template with {{name}} slots in BOTH locales and value_bindings keyed by name; '
         'supply text equal to that template, or copy the canonical rendered text on handoff. Never invent prose amounts. '
-        'verification is host-owned: omit it on a candidate, then copy the entire validated_report unchanged. '
+        + ('verification is host-owned: omit it on a candidate. ' if platform_delivery else
+           'verification is host-owned: omit it on a candidate, then copy the entire validated_report unchanged. ') +
         'Unstructured narrative remains a business-proof limitation; changing claim_scope cannot verify it. '
         'Question scope is frozen: an extra filter cannot silently narrow the answer. Request a user clarification for an answer_scope change. '
         'Cross-service identities require reviewed mappings or sap_relation_resolve with owned complete evidence and authoritative metadata; never infer Supplier=InvoicingParty. '
@@ -158,12 +185,13 @@ def instructions(*, acceptance: bool = False) -> str:
         '{"report":{"title":{"zh":"结构示例","en":"Shape example"},"blocks":[]}}. '
         "Do not use this empty example as a business answer. On failure, use validation_issues "
         "and repair_feedback to correct the report without inventing fields or evidence. "
-        "A failed validation_ref is never usable. On success, use the returned validated_report "
+        "A failed validation_ref is never usable. "
+        + (DELIVERY_INSTRUCTIONS if platform_delivery else "On success, use the returned validated_report "
         "with ALL block fields (even empty arrays and null defaults); never regenerate a shorter copy. "
         "as the unchanged presentation in the full final envelope, including its validation_ref. "
         "Existing defaults in that canonical report are authoritative. Report validation is "
         "not proof that native terminal handoff, cleanup or platform persistence has completed. "
-        + HANDOFF_DEFINITION + " "
+        + HANDOFF_DEFINITION) + " "
         + "Financial metrics must use sap_money_aggregate and bind calculation_ref, calculation_item, "
           "calculation_field and currency to its exact canonical values in both locales. "
         "A count has currency=null. Put only the exact numeric string in value.zh/value.en, "
@@ -172,21 +200,34 @@ def instructions(*, acceptance: bool = False) -> str:
         "Business prose/tables are not arithmetic proofs even when all metric bindings pass. "
         "Use financial_verification_details to understand the scope; never claim the full report is verified. "
           "Do not recompute money in prose or present unverified amounts as verified. "
+        + ( "For query totals, pass aggregations beside report to sap_final_report_validate (v2). "
+            "The platform calculates and prepends these blocks; do NOT type or duplicate these values in report. "
+            'Example: "aggregations":[{"operation":"sum","evidence_ref":"<final read>",'
+            '"field":"MatlWrhsStkQtyInMatlBaseUnit","unit_field":"MaterialBaseUnit","group_by":[]}]. '
+            'For row count use operation=count and omit field and unit_field. Group by selected source keys. '
+            'Use complete direct reads matching confirmed scope, including Material and the approved quantity/unit pair. '
+            'Other supported pairs: purchase order OrderQuantity/PurchaseOrderQuantityUnit and sales order '
+            'RequestedQuantity/RequestedQuantityUnit. Do not use safe_compute or money tools as quantity proofs. '
+            'For mixed inventory ask request_query_clarification unless the scope is explicit. '
+            'Offer A) 全部库存记录合计 or A) All stock records and relevant alternatives. '
+            'If unresolved ask, or report the gap. Do not infer that A always means all. '
+            if platform_delivery else "")
         + ("Acceptance projection is required only under this run's frozen acceptance contract. "
            + acceptance_display_instructions()
            if acceptance else "Ordinary queries must omit acceptance_projection entirely.")
     )
 
 
-def freeze(run_id, request_digest, runtime, spec=None):
+def freeze(run_id, request_digest, runtime, spec=None, *, platform_delivery=False):
     from .acceptance_projection import AcceptanceProjectionSpec
     from .runtime_query_contract import frozen_contract
     spec = AcceptanceProjectionSpec.model_validate(spec).model_dump(mode="json") if spec is not None else None
     body = {"version": VERSION, "run_id": run_id, "request_digest": request_digest,
         "checker_binding": checker_binding(),
         "runtime_digest": digest(runtime), "acceptance_spec": spec,
-        "input_schema": tool_schema(spec), "presentation_schema": supported_presentation_schema(strict=True),
-        "instructions": instructions(acceptance=spec is not None),
+        **({"delivery_protocol": DELIVERY} if platform_delivery else {}),
+        "input_schema": tool_schema(spec, platform_delivery=platform_delivery), "presentation_schema": supported_presentation_schema(strict=True),
+        "instructions": instructions(acceptance=spec is not None, platform_delivery=platform_delivery),
         "query_contract": frozen_contract()}
     return {**body, "digest": digest(body)}
 
@@ -198,10 +239,12 @@ def verify(contract, *, run_id=None):
     if contract.get("digest") != digest(body) or run_id is not None and contract.get("run_id") != run_id:
         raise ReportContractError()
     from .runtime_legacy_protocol import supported
-    if (contract.get("input_schema") != tool_schema(contract.get("acceptance_spec"))
+    delivery = contract.get("delivery_protocol")
+    if (delivery not in (None, DELIVERY)
+            or contract.get("input_schema") != tool_schema(contract.get("acceptance_spec"), platform_delivery=bool(delivery))
             or (contract.get("checker_binding") != checker_binding() and not supported(contract.get("checker_binding")))
             or contract.get("presentation_schema") != supported_presentation_schema(strict=True)
-            or contract.get("instructions") != instructions(acceptance=contract.get("acceptance_spec") is not None)):
+            or contract.get("instructions") != instructions(acceptance=contract.get("acceptance_spec") is not None, platform_delivery=bool(delivery))):
         raise ReportContractError()
     from .runtime_query_contract import frozen_contract
     if contract.get("query_contract") != frozen_contract():

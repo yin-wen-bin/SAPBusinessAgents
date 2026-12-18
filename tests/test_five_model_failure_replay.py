@@ -16,16 +16,21 @@ from tests.test_workbuddy_post_use_auth_sync import fixture, drain
 from tests.test_workbuddy_harness_nullable import schema, envelope
 
 
-@pytest.mark.parametrize('field,value,allowed', [
-    ('schema_version', 'v1', ['1.0']), ('schema_version', 1, ['1.0']),
-    ('odata_version', 'V2', ['2.0', '4.0']), ('odata_version', 'v4', ['2.0', '4.0'])])
-def test_minimax_invalid_protocol_spelling_gets_safe_exact_feedback(field, value, allowed):
+@pytest.mark.parametrize('field,value,feedback', [
+    ('schema_version', 'v1', {'constraint': 'const', 'allowed_values': ['1.0'], 'expected_type': 'string'}),
+    # The Skill version integer fails the query plan's string type before its const.
+    ('schema_version', 1, {'constraint': 'type', 'expected_type': 'string'}),
+    ('odata_version', 'V2', {'constraint': 'enum', 'allowed_values': ['2.0', '4.0']}),
+    ('odata_version', 'v4', {'constraint': 'enum', 'allowed_values': ['2.0', '4.0']})])
+def test_minimax_invalid_protocol_spelling_gets_safe_exact_feedback(field, value, feedback):
     candidate = {'service_name': 'S', 'odata_version': '2.0', 'entity_set': 'Items', field: value}
     before = copy.deepcopy(candidate)
     with pytest.raises(RuntimeContractError) as caught:
         plans(candidate)
     issue = caught.value.detail['validation_issues'][0]
-    assert issue['path'] == '/' + field and issue['allowed_values'] == allowed
+    assert issue['code'] == 'runtime_plan_contract_invalid'
+    assert issue['path'] == '/' + field
+    assert {key: issue[key] for key in ('constraint', 'allowed_values', 'expected_type') if key in issue} == feedback
     assert 'external reads' in issue['repair_action']
     assert candidate == before  # No platform repair or inferred value.
 

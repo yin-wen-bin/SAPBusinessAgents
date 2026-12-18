@@ -159,10 +159,32 @@ def test_existing_check_route_has_explicit_version_scope_and_default_full_behavi
         calls.append(sdk_id)
         return {"sdk_id": sdk_id, "version_check": {"status": "checked"}}
     sdk.check_versions = versions
-    settings = Settings(repository_root=Path(__file__).resolve().parents[1], data_root=tmp_path / "data", draft_root=tmp_path / "drafts", skillhub_root=tmp_path / "skillhub")
+    settings = Settings(repository_root=tmp_path, data_root=tmp_path / "data", draft_root=tmp_path / "drafts", skillhub_root=tmp_path / "skillhub")
     app = create_app(settings, planner=object(), embedded_provider=HealthyEmbeddedProvider(), sdk_manager=sdk)
     with TestClient(app) as client:
         assert client.post("/api/system/sdks/codex-python-sdk/check?scope=versions").json()["item"]["version_check"]["status"] == "checked"
         assert calls == ["codex-python-sdk"]
         assert client.post("/api/system/sdks/codex-python-sdk/check").json()["item"]["check_status"] == "checked"
         assert client.post("/api/system/sdks/codex-python-sdk/check?scope=anything").status_code == 422
+
+
+def test_recovery_route_preserves_legacy_contract_and_explicit_consent(tmp_path):
+    sdk = FakeSDKManager()
+    calls = []
+    async def recover(sdk_id, operation, **options):
+        calls.append((sdk_id, operation, options))
+        return {"operation_id": operation}
+    sdk.recover_update = recover
+    settings = Settings(repository_root=tmp_path, data_root=tmp_path / "data", draft_root=tmp_path / "drafts", skillhub_root=tmp_path / "skillhub")
+    app = create_app(settings, planner=object(), embedded_provider=HealthyEmbeddedProvider(), sdk_manager=sdk)
+    h = {"X-SAPBA-Action": "sdk-update"}
+    url = "/api/system/sdks/codex-python-sdk/update-operations/update_fixture/recover?expectedTargetVersion=0.174.0"
+    with TestClient(app) as client:
+        assert client.post(url + "&action=verify_once&requestId=fixture").status_code == 403
+        assert client.post(url + "&action=force", headers=h).status_code == 422
+        assert not calls
+        assert client.post(url, headers=h).status_code == 202
+        assert calls[-1][2] == {"expected_target_version": "0.174.0"}
+        for action in ("verify_once", "keep_current"):
+            assert client.post(url + "&action=" + action + "&requestId=fixture", headers=h).status_code == 202
+            assert calls[-1] == ("codex-python-sdk", "update_fixture", {"action": action, "request_id": "fixture", "expected_target_version": "0.174.0"})

@@ -845,11 +845,13 @@ class SDKManager:
             self._persist_runtime_config()
         return self._snapshot(definition)
 
-    async def recover_update(self, sdk_id: str, parent_id: str, *, expected_target_version: str | None = None, retry_of: str | None = None):
+    async def recover_update(self, sdk_id: str, parent_id: str, *, expected_target_version: str | None = None, retry_of: str | None = None, action: str = 'continue', request_id: str | None = None):
         definition = self._get_sdk(sdk_id)
         if definition.provider_id == 'codex':
             if retry_of is not None:raise SDKManagerError('Original operation required.',code='sdk_update_request_conflict')
-            return await self.codex_activation.recover(definition,parent_id,expected_target_version)
+            return await self.codex_activation.recover(definition,parent_id,expected_target_version,action=action,request_id=request_id)
+        if action!='continue' or request_id is not None:
+            raise SDKManagerError('Recovery action is not supported for this SDK.',code='sdk_update_recovery_unsupported')
         if sdk_id != 'codebuddy-agent-sdk':
             raise SDKManagerError('Recovery is not supported for this SDK.', code='sdk_update_recovery_unsupported')
         return await self.online_update.submit_recovery(definition, parent_id, expected_target_version, retry_of=retry_of)
@@ -880,7 +882,11 @@ class SDKManager:
             recorded=self.codex_activation.status()
             if recorded is not None:return recorded
         with self._updates_lock:
-            return _copy_json(self._updates.get(definition.sdk_id))
+            recorded = _copy_json(self._updates.get(definition.sdk_id))
+        if provider_id == 'workbuddy' and recorded and recorded.get('status') in {'failed','rolled_back'}:
+            from .workbuddy_update_recovery import with_current_offer
+            return with_current_offer(self, recorded)
+        return recorded
 
     def _update_progress(self, definition, operation_id, **change):
         from .startup_control import atomic

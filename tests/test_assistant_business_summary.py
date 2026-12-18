@@ -9,13 +9,15 @@ import pytest
 from sap_business_agents_platform.runtime_agent_authoring import feedback_prompt, decode_feedback
 from sap_business_agents_platform.runtime_workflow_authoring import instructions, decode, OUTPUT_SCHEMA
 from sap_business_agents_platform.runtime_prompts import BUSINESS_SUMMARY_INSTRUCTIONS, BUSINESS_SUMMARY_VERSION
+from sap_business_agents_platform.runtime_clarification import POLICY as BUSINESS_CLARIFICATION_POLICY
 
 
 def test_both_authoring_prompts_share_final_reply_policy_only(tmp_path):
     package = {"manifest": {"slug": "sample", "module": "MM", "version": "1"}, "files": {}}
     for intent in ("revise", "explain"):
         text = feedback_prompt(tmp_path, feedback="name", locale="zh", package=package, intent=intent)
-        assert text.endswith(BUSINESS_SUMMARY_INSTRUCTIONS)
+        assert text.count(BUSINESS_SUMMARY_INSTRUCTIONS) == 1
+        assert text.endswith(BUSINESS_SUMMARY_INSTRUCTIONS + "\n" + BUSINESS_CLARIFICATION_POLICY)
         assert "Do not make a separate" in text
         assert "investigation, editing, tests, context, tools or safety checks" in text
         if intent == "explain":

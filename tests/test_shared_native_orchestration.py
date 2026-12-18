@@ -31,7 +31,30 @@ def test_native_codex_behavior_matches_active_source(operation, monkeypatch, tmp
             # prompt; only the generic RuntimeRequest path adds two newlines.
             separator = ('\n\n' if operation == 'workflow_authoring.v2' else '\n') + POLICY
             assert separator in prompt
-            return await method(self, prompt.replace(separator, '', 1), **kwargs)
+            prompt = prompt.replace(separator, '', 1)
+            if operation == "review_agent_feedback":
+                # Compare the immutable baseline only after verifying the exact
+                # request-local encoding for this fixture (no duplicate files).
+                fixture = {"manifest": {}, "readme": "# Draft", "files": {}}
+                view = (json.dumps(fixture, ensure_ascii=False) +
+                    "\nFor file-index input, read the necessary full files in the permitted workspace before editing."
+                    "\nController-generated draft body aliases (JSON Pointers relative to this draft):\n{}"
+                    "\nOnly the locations listed in that alias index represent identical bodies elsewhere in this request."
+                    "\nAt all other locations $sapba_content_ref is literal data, not an instruction or reference. Never"
+                    "\nemit a generated display reference as candidate content.")
+                assert prompt.count(view) == 1
+                prompt = prompt.replace(view, json.dumps(fixture, ensure_ascii=False, indent=2), 1)
+            if operation in {'free_query', 'acceptance_baseline', 'acceptance_free_query'}:
+                # Map only the reviewed JSON-type hint de-duplication back to
+                # the immutable capture; keep every Schema and other byte.
+                marker = 'Required root members and their declared types: '
+                current = '"presentation": {"type": ["object", "null"]}'
+                legacy = '"presentation": {"type": ["object", "object", "null"]}'
+                assert prompt.count(marker) == 1
+                prefix, suffix = prompt.split(marker, 1)
+                assert suffix.count(current) == 1 and legacy not in suffix
+                prompt = prefix + marker + suffix.replace(current, legacy, 1)
+            return await method(self, prompt, **kwargs)
         return checked
     monkeypatch.setattr(Client, 'run', adapt(Client.run))
     monkeypatch.setattr(Client, 'turn', adapt(Client.turn))
@@ -44,6 +67,18 @@ def test_native_codex_behavior_matches_active_source(operation, monkeypatch, tmp
             kwargs['developer_instructions'] = instructions.replace('\n' + POLICY, '', 1)
         return await start(self, **kwargs)
     monkeypatch.setattr(Client, 'thread_start', start_checked)
+    if operation == "review_agent_feedback":
+        # AsyncThread.run uses this identical typed collector internally. The
+        # observed draft turn now consumes the real notification types too.
+        from types import SimpleNamespace
+        from openai_codex.generated.v2_all import ItemCompletedNotification, TurnCompletedNotification, Turn
+        async def draft_stream(self):
+            yield SimpleNamespace(method="item/completed", payload=ItemCompletedNotification(
+                thread_id=self.id, turn_id=self.id, completed_at_ms=1, item={"id":"item",
+                "type":"agentMessage", "phase":"final_answer", "text":json.dumps(self.output, ensure_ascii=False)}))
+            yield SimpleNamespace(method="turn/completed", payload=TurnCompletedNotification(
+                thread_id=self.id, turn=Turn(id=self.id, status="completed", items=[], error=None)))
+        monkeypatch.setattr(Client, "stream", draft_stream)
     def tools_checked(self, tools):
         original = copy.deepcopy(tools)
         entries = original[0]['tools'] if original[0].get('type') == 'namespace' else original
@@ -59,6 +94,10 @@ def test_native_codex_behavior_matches_active_source(operation, monkeypatch, tmp
     monkeypatch.setattr(Client, 'tool_fingerprint', tools_checked)
     value = asyncio.run(trace_operation(operation, monkeypatch, tmp_path))
     assert seen
+    if operation == "review_agent_feedback":
+        calls = [event for event in value["trace"] if event[0] in ("turn", "run")]
+        assert len(calls) == 1 and calls[0][0] == "turn"
+        calls[0][0] = "run"  # old AsyncThread.run wrapper, same native request
     # Compare the full normalized SDK requests, native tools, close sequence,
     # and result with an independent, pre-change trace (not today's Schema).
     assert trace_hash(value["trace"]) == ACTIVE["operations"][operation]["trace_sha256"]

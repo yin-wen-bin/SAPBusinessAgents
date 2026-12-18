@@ -12,6 +12,24 @@ const repositoryRoot = [
 if (!repositoryRoot) throw new Error("Agent presentation contract root was not found");
 const contract = JSON.parse(readFileSync(path.join(repositoryRoot, "config", "agent-presentation-contract.json"), "utf8"));
 
+/** Historical receipts are Codex-only; a new receipt must identify its actual frozen reviewer. */
+export function isTrialReviewMode(mode) {
+  return mode === "codex_trial_review" || mode === "runtime_trial_review";
+}
+
+export function validTrialReviewReceipt(validation) {
+  const { acceptanceMode: mode, providers, blockingLimitations } = validation;
+  return isTrialReviewMode(mode) && Array.isArray(providers) && providers.length === 1
+    && (mode === "codex_trial_review" ? providers[0] === "codex-sdk-trial-review"
+      && (validation.reviewProvider === undefined || validation.reviewProvider === "codex") :
+      ["codex", "workbuddy"].includes(validation.reviewProvider) && providers[0] === validation.reviewProvider + "-sdk-trial-review"
+      && typeof validation.reviewModel === "string" && Boolean(validation.reviewModel.trim()))
+    && validation.fixedAgentComparison === "NOT_TESTED" && validation.freeQueryComparison === "NOT_TESTED"
+    && validation.evidenceScope === "bounded"
+    && (blockingLimitations === undefined || (Array.isArray(blockingLimitations) && blockingLimitations.length === 0))
+    && [validation.reviewDigest, validation.trialReportDigest].every(v => typeof v === "string" && /^sha256:[a-f0-9]{64}$/.test(v));
+}
+
 function canonical(value) {
   if (Array.isArray(value)) return value.map(canonical);
   if (value && typeof value === "object") {

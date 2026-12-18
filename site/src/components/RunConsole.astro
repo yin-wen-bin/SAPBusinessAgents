@@ -909,6 +909,18 @@ const labels = locale === "zh" ? {
     }
     if (run.status !== "failed") return null;
     const code = String(run.error?.code || "");
+    if (["runtime_authentication_check_required", "runtime_authentication_check_timeout"].includes(code)) {
+      const name = run.runtime?.provider_id === "workbuddy" ? "WorkBuddy" : "Runtime";
+      const timed = code === "runtime_authentication_check_timeout";
+      const install = timed && run.error?.detail?.phase === "verifying_installation";
+      return locale === "zh"
+        ? {headline: name + (install ? " 安装环境核对超时" : timed ? " 认证核对超时" : " 认证尚待核对"),
+           overview: "未能确认登录状态，不能据此认定账号已退出或 SAP 密码错误。",
+           action: run.saved_review_request ? "可重新核对认证并复算已保存的数量，不会重新读取 SAP。" : "请在系统配置中重新核对认证。"}
+        : {headline: name + (install ? " installation verification timed out" : timed ? " authentication timed out" : " authentication needs checking"),
+           overview: "This does not establish sign-out or an invalid SAP password.",
+           action: run.saved_review_request ? "Verify authentication and recalculate from saved records without reading SAP again." : "Check authentication in Settings."};
+    }
     const sapMessage = String(run.error?.detail?.sap_error?.message || "");
     const inputFormatFailure = code === "agent_validation_failed" || /maxlength|invalid format/i.test(sapMessage);
     if (inputFormatFailure && run.agent_id === "order-to-cash-status") {
@@ -2086,8 +2098,9 @@ const labels = locale === "zh" ? {
     if(continueButton)continueButton.hidden=['satisfied','draft_created'].includes(session.status);
     const draftButton = root.querySelector('[data-session-draft]');
     const pendingReview = session.draft_creation_mode === 'needs_review';
+    const attempt = session.draft_creation;
     draftButton.textContent = pendingReview ? labels.freeQuerySession.pendingDraft : labels.freeQuerySession.createDraft;
-    draftButton.hidden = Boolean(session.draft_id) || session.status !== 'satisfied';
+    draftButton.hidden = Boolean(session.draft_id || attempt) || session.status !== 'satisfied';
     draftButton.disabled = session.can_create_draft !== true || draftButton.dataset.creating === 'true';
     const blocker = root.querySelector('[data-session-draft-blocker]');
     blocker.hidden = draftButton.hidden || (session.can_create_draft === true && !pendingReview);
@@ -2098,6 +2111,14 @@ const labels = locale === "zh" ? {
     draftView.hidden = !session.draft_id || typeof session.managed_draft_id !== 'string' || !session.managed_draft_id;
     if (!draftView.hidden) draftView.href = `${root.dataset.managementPath}?draft=${encodeURIComponent(session.managed_draft_id)}`;
     else draftView.removeAttribute('href');
+    draftView.textContent = labels.manageDraft;
+    if (attempt && !session.draft_id && session.status === 'satisfied') {
+      draftView.hidden = false;
+      draftView.href = creationLocation(attempt.source_draft_id);
+      draftView.textContent = attempt.status === 'failed'
+        ? (locale === 'zh' ? '草稿生成失败 · 查看与处理' : 'Draft failed · Review')
+        : (locale === 'zh' ? '查看草稿生成进度' : 'View draft progress');
+    }
     renderFeedbackComposer(session,latest,latestReviewable);
     if (session.status === "draft_created" && session.draft_id) showDraftManagement({ draft_id: session.draft_id, managed_draft_id: session.managed_draft_id });
   };
@@ -2267,6 +2288,8 @@ const labels = locale === "zh" ? {
     root.querySelector("[data-input-submit]").textContent = waitingForInput ? labels.clarificationSend : labels.steerSend;
     root.querySelector("[data-input-defer]").hidden = !waitingForInput || !run.error?.detail?.input_request_id;
     const ordinaryInput = inputForm.querySelector("textarea");
+    renderAnswerOptions(inputForm, ordinaryInput, waitingForInput && !secureReference ? run : null);
+    renderSavedReview(run, disclosure);
     const secureInput = inputForm.querySelector('input[name="receipt_reference"]');
     ordinaryInput.hidden = secureReference; ordinaryInput.required = !secureReference;
     secureInput.hidden = !secureReference; secureInput.required = secureReference;
@@ -2460,6 +2483,90 @@ const labels = locale === "zh" ? {
       await loadRun();
     } catch { showAlert(labels.unavailable); }
   });
+  function answerError(detail) {
+    const zh = locale === "zh";
+    if (detail?.code === "input_choice_ambiguous") return zh ? "请分别回答每一道题，例如 1:A;2:B。" : "Answer each question separately, e.g. 1:A;2:B.";
+    if (detail?.code === "runtime_authentication_check_timeout") {
+      const install = detail.phase === "verifying_installation";
+      return zh ? "WorkBuddy " + (install ? "安装环境" : "认证") + "核对超时。回答已保留，请再次点击核对。"
+        : "WorkBuddy " + (install ? "installation verification" : "authentication") + " timed out. Your input was kept. Check again.";
+    }
+    if (detail?.code?.includes("cleanup")) return zh ? "进程清理尚待确认，请稍后核对。" : "Wait for process cleanup to be confirmed.";
+    if (/^(workbuddy_|runtime_authentication_|sdk_maintenance_)/.test(detail?.code || "")) return zh
+      ? "原 Runtime 身份或环境未通过核对。请在系统配置中核对原账号、站点和模型。" : "Check the original Runtime account, site and model in Settings.";
+    return zh ? "无法核对原问题或证据，请刷新查看当前状态。" : "Could not verify the original question or evidence. Refresh the page to check.";
+  }
+
+  function renderSavedReview(run, anchor) {
+    const request = run.saved_review_request;
+    const old = root.querySelector("[data-saved-review]");
+    if (!request) { old?.remove(); return; }
+    if (old?.dataset.savedReview === request) return;
+    old?.remove();
+    const zh = locale === "zh";
+    const panel = document.createElement("section");
+    panel.dataset.savedReview = request;
+    const status = document.createElement("p");
+    status.setAttribute("role","status");
+    status.style.cssText = "overflow-wrap:anywhere;white-space:pre-wrap";
+    const review = document.createElement("button");
+    review.type = "button";
+    review.className = "secondary-button";
+    review.textContent = zh ? "核对认证并复算已保存的数量" : "Verify and recalculate saved quantities";
+    panel.append(review, status);
+    anchor.before(panel);
+    review.addEventListener("click", async () => {
+      if (review.disabled) return;
+      const id = run.run_id;
+      review.disabled = true;
+      status.textContent = zh ? "正在核对原账号、范围和证据…" : "Checking the original account, scope and evidence…";
+      try {
+        const res = await fetch(apiBase + "/api/runs/" + encodeURIComponent(id) + "/input", {
+          method:"POST", headers:{"Content-Type":"application/json","X-SAPBA-Action":"runtime-authentication"},
+          body:JSON.stringify({inputRequestId:request, clarificationDisposition:"review_saved"})
+        });
+        const body = await res.json();
+        if (!panel.isConnected || currentRun?.run_id !== id || currentRun?.saved_review_request !== request) return;
+        if (!res.ok) { status.textContent = answerError(body.detail); return; }
+        if (body.mode !== "saved_quantity_review" || body.run_id !== id || body.input_request_id !== request) throw Error();
+        const lines = body.blocks.map((block, index) => localized(block.title) + " · " + body.rows[index] +
+          (zh ? " 条记录" : " rows") + "\n" + block.entries.map(e => localized(e.label) + ": " + localized(e.value)).join("\n"));
+        status.textContent = lines.join("\n") + (zh ? "\n按已保存数据复算，未重查 SAP，原失败记录保留。" :
+          "\nRecalculated from saved data. No new SAP read. The original failed run is unchanged.");
+      } catch {
+        status.textContent = zh ? "未能取得复核结果，未重新派发查询。" : "Review result unavailable. No query was dispatched.";
+      } finally { review.disabled = false; }
+    });
+  }
+
+  function renderAnswerOptions(form, input, run) {
+    const groups = run?.input_choices || [];
+    const key = groups.length ? run.error.detail.input_request_id : "";
+    const previous = form.querySelector("[data-choice-group]");
+    if ((previous?.dataset.choiceGroup || "") === key) return;
+    if (previous) { previous.remove(); input.value = ""; }
+    if (!key) return;
+    const panel = document.createElement("div");
+    panel.dataset.choiceGroup = key;
+    panel.style.cssText = "display:grid;gap:.5rem;min-width:0;grid-column:1/-1";
+    const selects = groups.map((group, i) => {
+      const choice = document.createElement("select");
+      const label = (locale === "zh" ? "第 " + (i+1) + " 题" : "Question " + (i+1));
+      choice.setAttribute("aria-label", label);
+      choice.style.cssText = "width:100%;min-width:0;max-width:100%;font:inherit;padding:.5rem";
+      choice.add(new Option(label + (locale === "zh" ? " · 请选择或自行填写" : " · Select or type below"), ""));
+      Object.entries(group).forEach(([k, v]) => choice.add(new Option(k + ") " + v, k)));
+      choice.addEventListener("change", () => {
+        input.value = selects.every(s => s.value) ? (selects.length === 1 ? choice.value :
+          selects.map((s, j) => (j+1) + ":" + s.value).join(";")) : "";
+      });
+      panel.append(choice);
+      return choice;
+    });
+    input.oninput = () => selects.forEach(s => s.value = "");
+    form.querySelector("label").insertAdjacentElement("afterend", panel);
+  }
+
   root?.querySelector("[data-input-form]")?.addEventListener("submit", async (event) => {
     event.preventDefault(); const form = event.currentTarget; const formData = new FormData(form); const input = String(formData.get("input") || "").trim(); const receiptReference = String(formData.get("receipt_reference") || "").trim();
     const deferred = event.submitter?.hasAttribute("data-input-defer");
@@ -2471,8 +2578,13 @@ const labels = locale === "zh" ? {
       const body = deferred ? { clarificationDisposition: "defer" } : receiptReference ? { sensitiveInputs: { receipt_reference: receiptReference } } : { input };
       if (currentRun?.error?.detail?.input_request_id) body.inputRequestId = currentRun.error.detail.input_request_id;
       const response = await fetch(`${apiBase}/api/runs/${encodeURIComponent(runId)}/input`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-      if (!response.ok) throw new Error(await response.text());
       const payload = await response.json();
+      if (!response.ok) {
+        if (payload.detail?.code === "runtime_authentication_check_timeout") {
+          root.querySelector("[data-input-submit]").textContent = locale === "zh" ? "重新核对并继续" : "Recheck and continue";
+        }
+        throw new Error(answerError(payload.detail));
+      }
       if (!deferred) form.reset(); feedback.textContent = payload.mode === "deferred" ? (locale === "zh" ? "暂无法确认，已停止依赖此答案的处理；已有证据和待办保留。" : "Unconfirmed. Dependent processing stopped; existing evidence and follow-up retained.") : payload.mode === "steer" ? labels.steerReceived : labels.clarificationReceived;
       feedback.dataset.state = "success"; feedback.hidden = false; await loadRun(); connect();
     } catch (error) {
@@ -2518,7 +2630,8 @@ const labels = locale === "zh" ? {
     try {
       const response = await fetch(`${apiBase}/api/authoring/drafts/${encodeURIComponent(sourceDraftId)}/import-to-management`, { method: "POST" });
       if (!response.ok) throw new Error(labels.importFailed);
-      showDraftManagement(await response.json());
+      const payload = await response.json();
+      if (!enterDraft(payload)) showDraftManagement(payload);
     } catch (_) { showDraftManagement({ draft_id: sourceDraftId, management_import_status: "failed" }); }
     finally { button.disabled = false; }
   });
@@ -2537,6 +2650,12 @@ const labels = locale === "zh" ? {
       ["SD", ["sales order", "sales_order", "salesorder", "outbound delivery", "billing document", "billing_document"]],
     ];
     return groups.find(([, keywords]) => keywords.some((keyword) => content.includes(keyword)))?.[0] || "Common";
+  };
+  const creationLocation = (id) => `${root.dataset.managementPath}?creation=${encodeURIComponent(id)}&session=${encodeURIComponent(sessionId)}`;
+  const enterDraft = (payload) => {
+    if (typeof payload.managed_draft_id !== 'string' || !payload.managed_draft_id) return false;
+    window.location.assign(`${root.dataset.managementPath}?draft=${encodeURIComponent(payload.managed_draft_id)}`);
+    return true;
   };
   const openDraftModuleDialog = (kind, button) => {
     pendingDraftCreation = { kind, button,
@@ -2787,6 +2906,7 @@ const labels = locale === "zh" ? {
         if (workflowDraft && gap) { body.workflowDraftId = workflowDraft; body.gapId = gap; }
         const response = await fetch(`${apiBase}/api/runs/${encodeURIComponent(runId)}/create-agent-draft`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
         const payload = await response.json();
+        if (response.ok && !workflowDraft && !gap && enterDraft(payload)) return;
         if (response.ok) showDraftManagement(payload);
         if (response.ok) button.textContent = `${payload.draft_id} · ${payload.status}`;
         else showAlert(draftFailureMessage(payload));
@@ -2796,13 +2916,18 @@ const labels = locale === "zh" ? {
           returnLink.hidden = false;
         } else if (!response.ok) button.disabled = false;
       } else {
-        const response = await fetch(`${apiBase}/api/free-query-sessions/${encodeURIComponent(sessionId)}/agent-draft`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ module, expectedIteration, expectedResultDigest }) });
+        const response = await fetch(`${apiBase}/api/free-query-sessions/${encodeURIComponent(sessionId)}/agent-draft?background=true`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ module, expectedIteration, expectedResultDigest }) });
         const payload = await response.json();
-        if (response.ok) { showDraftManagement(payload); await loadSession(); }
+        if (response.ok && payload.session_id === sessionId && payload.source_draft_id) {
+          window.location.assign(creationLocation(payload.source_draft_id));
+        } else if (response.ok) {
+          if (!enterDraft(payload)) { showDraftManagement(payload); await loadSession(); }
+        }
         else { showAlert(draftFailureMessage(payload)); button.disabled = false; }
       }
     } catch (_) {
       button.disabled = false;
+      if (kind === 'session') await loadSession().catch(() => {});
       showAlert(labels.unavailable);
     } finally {
       confirm.disabled = false;

@@ -39,12 +39,19 @@ class WorkflowError(ValueError):
 
 
 class WorkflowRepository:
-    def __init__(self, root: Path, agents: Any, store: Any = None) -> None:
+    def __init__(self, root: Path, agents: Any, store: Any = None, *, official=False) -> None:
         self.root = root
         self.agents = agents
         self.store = store
+        self.official = official
 
     def list(self) -> list[dict[str, Any]]:
+        if self.official:
+            from .publication_evidence import workflow_status
+            drafts = self.store.list_workflow_drafts()
+            return [workflow for path in sorted(self.root.glob("*/*/workflow.json"))
+                    if self._lifecycle(path.parent)["state"] == "active"
+                    and workflow_status(self.root.parent, path.relative_to(self.root.parent), workflow := self._load(path), drafts) == "published"]
         return [
             self._load(path)
             for path in sorted(self.root.glob("*/*/workflow.json"))
@@ -66,6 +73,8 @@ class WorkflowRepository:
                 code="workflow_catalog_state_invalid",
             )
         items: list[dict[str, Any]] = []
+        published = self.store.list_workflow_drafts() if self.official else None
+        from .publication_evidence import workflow_status
         for path in sorted(self.root.glob("*/*/workflow.json")):
             workflow = self._load(path)
             lifecycle = self._lifecycle(path.parent, workflow)
@@ -106,6 +115,8 @@ class WorkflowRepository:
                         "blockers": blockers,
                     },
                     "publication": {
+                        **({"evidence": workflow_status(self.root.parent, path.relative_to(self.root.parent), workflow, published)}
+                           if published is not None else {}),
                         "validation_status": str(validation.get("status") or "unknown")
                         if validation
                         else "unknown",
@@ -139,6 +150,10 @@ class WorkflowRepository:
                 code="workflow_inactive",
                 detail={"workflow_id": workflow_id},
             )
+        if self.official:
+            from .publication_evidence import workflow_status
+            if workflow_status(self.root.parent, path.relative_to(self.root.parent), workflow, self.store.list_workflow_drafts()) != "published":
+                raise WorkflowError("Publication evidence is not confirmed for this workflow version.", code="workflow_publication_unverified")
         return workflow
 
     def versions(self, workflow_id: str) -> list[dict[str, Any]]:
@@ -318,7 +333,7 @@ class _WorkflowCatalogRead(WorkflowRepository):
     """One request only; no persistent qualification or execution cache."""
 
     def __init__(self, repository: WorkflowRepository) -> None:
-        super().__init__(repository.root, repository.agents, repository.store)
+        super().__init__(repository.root, repository.agents, repository.store, official=repository.official)
         self._paths = sorted(self.root.glob("*/*/workflow.json"))
         self._loaded: dict[tuple[Path, bool], dict[str, Any]] = {}
         self._inputs: dict[Path, bytes] = {}
@@ -365,6 +380,41 @@ class WorkflowManagementService:
         self.repository = repository
         self.store = store
         self.drafts = drafts
+
+    def _publication_change(self, workflow, action, expected_hash, *, payload=None, initial=None):
+        from .agent_publication import AgentPublicationWorkspace, PublicationInfrastructureError
+        settings = self.drafts.settings
+        workspace = AgentPublicationWorkspace(settings.catalog_root, settings.data_root, development=settings.repository_root)
+        wid, version = workflow["id"], workflow["version"]
+        relative = self.repository.directory(wid).relative_to(settings.catalog_root)
+        if initial is None:
+            initial = self.repository.lifecycle(wid)
+
+        def check():
+            self._assert_expected(wid, version, expected_hash)
+            if self.repository.lifecycle(wid) != initial:
+                raise WorkflowError("Workflow state changed.", code="workflow_management_conflict")
+            if action == "delete" and self.repository.delete_blockers(wid):
+                raise WorkflowError("Workflow deletion blocked.", code="workflow_delete_blocked")
+
+        def change(work, directory):
+            from .agent_publication import refresh_publication_indexes
+            if action == "delete":
+                shutil.rmtree(directory)  # Only the isolated, checked package directory.
+            else:
+                self._write_json(directory / "publication.json", payload)
+            refresh_publication_indexes(work)
+
+        try:
+            from .repository_gate import repository_gate
+            branch, commit = workspace.change(relative, action, version, change, check, writer=repository_gate(settings.catalog_root).write)
+        except PublicationInfrastructureError as exc:
+            raise WorkflowError(str(exc), code=exc.code) from exc
+        self._audit(workflow_id=wid, action={"activate":"activated","deactivate":"deactivated","delete":"deleted"}[action],
+                    from_version=version, to_version=None if action == "delete" else version,
+                    workflow_hash=expected_hash, branch=branch, detail={"commit_sha":commit})
+        result = {"deleted":True} if payload is None else self._mutation_result(wid, branch, payload)
+        return {**result, "workflow_id":wid, "branch":branch, "commit_sha":commit, "commit_required":False}
 
     def create_version_draft(
         self,
@@ -435,13 +485,15 @@ class WorkflowManagementService:
             raise WorkflowError(
                 "The workflow is already inactive.", code="workflow_already_inactive"
             )
-        branch = self._prepare_git_branch(workflow_id, "deactivate", expected_version)
         payload = self._lifecycle_payload(
             workflow,
             state="inactive",
             existing=lifecycle,
             reason=reason,
         )
+        if getattr(getattr(self.drafts, "settings", None), "publication_root", None):
+            return self._publication_change(workflow, "deactivate", expected_workflow_hash, payload=payload, initial=lifecycle)
+        branch = self._prepare_git_branch(workflow_id, "deactivate", expected_version)
         self._write_json(directory / "publication.json", payload)
         self._audit(
             workflow_id=workflow_id,
@@ -471,13 +523,15 @@ class WorkflowManagementService:
             raise WorkflowError(
                 "The workflow is already active.", code="workflow_already_active"
             )
-        branch = self._prepare_git_branch(workflow_id, "activate", expected_version)
         payload = self._lifecycle_payload(
             workflow,
             state="active",
             existing=lifecycle,
             reason=reason,
         )
+        if getattr(getattr(self.drafts, "settings", None), "publication_root", None):
+            return self._publication_change(workflow, "activate", expected_workflow_hash, payload=payload, initial=lifecycle)
+        branch = self._prepare_git_branch(workflow_id, "activate", expected_version)
         self._write_json(directory / "publication.json", payload)
         self._audit(
             workflow_id=workflow_id,
@@ -519,6 +573,8 @@ class WorkflowManagementService:
                 "Workflow deletion target escaped the repository root.",
                 code="workflow_delete_path_invalid",
             )
+        if getattr(getattr(self.drafts, "settings", None), "publication_root", None):
+            return self._publication_change(self.repository.get(workflow_id), "delete", expected_workflow_hash)
         branch = self._prepare_git_branch(workflow_id, "delete", expected_version)
         trash_root = self.repository_root / ".prototype" / "management-trash"
         trash = trash_root / f"{workflow_id}-{uuid.uuid4().hex[:12]}"
@@ -689,12 +745,22 @@ def _bump_semver(version: str, bump: str) -> str:
     raise WorkflowError("Unsupported version bump.", code="workflow_version_bump_invalid")
 
 
+def bound_agent(agents: Any, node: dict[str, Any]) -> dict[str, Any]:
+    """A draft node refers to its pin, never a later catalogue entry."""
+    name = str(node.get("agentId") or "")
+    if node.get("agentVersion") and callable(getattr(agents, "get_version", None)):
+        return agents.get_version(name, str(node["agentVersion"]), node.get("agentDigest") or None)
+    return agents.get(name)
+
+
 def normalize_workflow(workflow: dict[str, Any], agents: Any) -> dict[str, Any]:
     normalized = json.loads(json.dumps(workflow))
     for node in normalized.get("nodes") or []:
         if not isinstance(node, dict) or not node.get("agentId"):
             continue
-        agent = agents.get(str(node["agentId"]))
+        if node.get("agentVersion") and node.get("agentDigest"):
+            continue
+        agent = bound_agent(agents, node)
         node.setdefault("agentVersion", str(agent.get("version") or "0.0.0"))
         node.setdefault("agentDigest", agent_digest(agent))
     normalized.setdefault("schemaVersion", 1)
@@ -1049,7 +1115,7 @@ def workflow_review_contract(workflow: dict[str, Any], agents: Any) -> dict[str,
     selected_branches: dict[str, dict[str, Any]] = {}
     connections = [item for item in workflow.get("connections") or [] if isinstance(item, dict)]
     for node_id, node in nodes.items():
-        agent = agents.get(str(node.get("agentId") or ""))
+        agent = bound_agent(agents, node)
         input_schema = agent["execution"]["inputSchema"]
         branches = input_schema.get("oneOf")
         if not isinstance(branches, list) or not branches:

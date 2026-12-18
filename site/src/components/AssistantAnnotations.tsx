@@ -193,7 +193,7 @@ export function AnnotationPending<R>({ controller: c }: { controller: Annotation
   </button>;
 }
 
-export function AssistantAnnotationOverlay<R>({ controller: c }: { controller: AnnotationController<R> }) {
+export function AssistantAnnotationOverlay<R>({ controller: c, finishLabel }: { controller: AnnotationController<R>; finishLabel?: string }) {
   const input = useRef<HTMLTextAreaElement | null>(null);
   useEffect(() => { if (c.editor && c.active) input.current?.focus(); }, [c.editor?.key, c.active]);
   if (!c.active || typeof document === "undefined") return null;
@@ -201,7 +201,8 @@ export function AssistantAnnotationOverlay<R>({ controller: c }: { controller: A
   const small = window.matchMedia("(max-width: 720px)").matches;
   const top = Math.max(12, Math.min((c.anchor?.top || 80) + (c.anchor?.height || 0) + 8, window.innerHeight - 300));
   const left = Math.max(12, Math.min(c.anchor?.left || 12, window.innerWidth - 372));
-  return createPortal(<div className="assistant-annotation-layer" data-assistant-annotation-ui>
+  return createPortal(<div className="assistant-annotation-layer" data-assistant-annotation-ui
+    onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); c.exit(); } }}>
     {c.hover && !c.editor && <div className="assistant-annotation-outline is-hover" style={c.hover} aria-hidden="true" />}
     {c.bounds.map(bound => { const index = c.items.findIndex(item => item.key === bound.key); return <div key={bound.key} className="assistant-annotation-outline" style={bound.rect}>
       <button type="button" aria-label={tr(`编辑标注 ${index + 1}`, `Edit annotation ${index + 1}`)} onClick={() => c.edit(c.items[index])}>{index + 1}</button>
@@ -225,7 +226,7 @@ export function AssistantAnnotationOverlay<R>({ controller: c }: { controller: A
       <strong>{tr(`标注中 · ${c.items.length}`, `Annotating · ${c.items.length}`)}</strong>
       <button type="button" onClick={() => c.setReview(!c.review)}>{tr("查看列表", "Review")}</button>
       <button type="button" disabled={!c.items.length || c.locked} onClick={c.clear}>{tr("清空", "Clear")}</button>
-      <button type="button" className="annotation-send" disabled={!c.items.length || Boolean(c.editor) || c.stale || !c.canSend || c.locked} onClick={c.send}>{tr("发送", "Send")}</button>
+      <button type="button" className="annotation-send" disabled={!c.items.length || Boolean(c.editor) || c.stale || !c.canSend || c.locked} onClick={finishLabel ? c.exit : c.send}>{finishLabel || tr("发送", "Send")}</button>
       <button type="button" onClick={c.exit} aria-label={tr("退出标注，保留意见", "Exit annotation; keep comments")}>×</button>
       {(c.notice || c.stale || !c.enabled) && <p role="status">{c.notice || (c.stale ? tr("存在过期标注，请重新选择后发送。", "Some annotations are stale. Select their targets again before sending.") : c.disabledReason)}</p>}
     </div>
