@@ -1338,21 +1338,40 @@ def create_app(
             raise HTTPException(409, {"code": exc.code, "message": str(exc), "detail": exc.detail}) from exc
         return Response(status_code=204)
 
-    @app.get("/api/workflows")
+    def catalog_unavailable(exc: PluginError) -> HTTPException:
+        state = plugin_manager.get("business-agent-catalog")["status"]
+        return HTTPException(503, {
+            "code": "agent_catalog_unavailable",
+            "message": "Agent 目录暂不可用，请检查插件状态。Agent catalog unavailable; check plugin status.",
+            "detail": {"plugin": "business-agent-catalog", "status": state, "reason": exc.code},
+        })
+
+    async def require_agent_catalog() -> None:
+        # Share the deferred startup check. Never hold up health checks or unrelated runs.
+        await plugin_manager.wait_for_startup_health("business-agent-catalog")
+        try:
+            # Re-resolve after waiting: a health result may have been superseded.
+            plugin_manager.resolve(business_agents.capability, "get")
+        except PluginError as exc:
+            raise catalog_unavailable(exc) from exc
+
+    workflow_dependencies = [Depends(require_agent_catalog)]
+
+    @app.get("/api/workflows", dependencies=workflow_dependencies)
     def list_workflows() -> list[dict[str, Any]]:
         try:
             return workflows.list()
         except WorkflowError as exc:
             raise HTTPException(503, {"code": exc.code, "message": str(exc)}) from exc
 
-    @app.get("/api/workflows/catalog")
+    @app.get("/api/workflows/catalog", dependencies=workflow_dependencies)
     def workflow_catalog(state: str = Query(default="active")) -> list[dict[str, Any]]:
         try:
             return workflows.catalog(state)
         except WorkflowError as exc:
             raise HTTPException(503, {"code": exc.code, "message": str(exc)}) from exc
 
-    @app.get("/api/workflows/{workflow_id}/versions")
+    @app.get("/api/workflows/{workflow_id}/versions", dependencies=workflow_dependencies)
     def workflow_versions(workflow_id: str) -> list[dict[str, Any]]:
         try:
             return workflows.versions(workflow_id)
@@ -1361,7 +1380,7 @@ def create_app(
         except WorkflowError as exc:
             raise HTTPException(409, {"code": exc.code, "message": str(exc)}) from exc
 
-    @app.get("/api/workflows/{workflow_id}/versions/{version}")
+    @app.get("/api/workflows/{workflow_id}/versions/{version}", dependencies=workflow_dependencies)
     def workflow_version(workflow_id: str, version: str) -> dict[str, Any]:
         try:
             return workflows.get_version(workflow_id, version)
@@ -1370,7 +1389,7 @@ def create_app(
         except WorkflowError as exc:
             raise HTTPException(409, {"code": exc.code, "message": str(exc)}) from exc
 
-    @app.post("/api/workflows/{workflow_id}/versions/draft", status_code=201)
+    @app.post("/api/workflows/{workflow_id}/versions/draft", status_code=201, dependencies=workflow_dependencies)
     def create_workflow_version_draft(
         workflow_id: str, payload: WorkflowVersionDraftRequest
     ) -> dict[str, Any]:
@@ -1393,7 +1412,7 @@ def create_app(
                 },
             ) from exc
 
-    @app.post("/api/workflows/{workflow_id}/deactivate")
+    @app.post("/api/workflows/{workflow_id}/deactivate", dependencies=workflow_dependencies)
     def deactivate_workflow(
         workflow_id: str, payload: WorkflowLifecycleRequest
     ) -> dict[str, Any]:
@@ -1416,7 +1435,7 @@ def create_app(
                 },
             ) from exc
 
-    @app.post("/api/workflows/{workflow_id}/activate")
+    @app.post("/api/workflows/{workflow_id}/activate", dependencies=workflow_dependencies)
     def activate_workflow(
         workflow_id: str, payload: WorkflowLifecycleRequest
     ) -> dict[str, Any]:
@@ -1439,7 +1458,7 @@ def create_app(
                 },
             ) from exc
 
-    @app.delete("/api/workflows/{workflow_id}")
+    @app.delete("/api/workflows/{workflow_id}", dependencies=workflow_dependencies)
     def delete_workflow(
         workflow_id: str, payload: WorkflowDeleteRequest
     ) -> dict[str, Any]:
@@ -1462,7 +1481,7 @@ def create_app(
                 },
             ) from exc
 
-    @app.get("/api/workflows/{workflow_id}")
+    @app.get("/api/workflows/{workflow_id}", dependencies=workflow_dependencies)
     def get_workflow(workflow_id: str) -> dict[str, Any]:
         try:
             return workflows.get(workflow_id)
@@ -1473,6 +1492,8 @@ def create_app(
 
     @app.post("/api/runs", status_code=202)
     async def create_run(payload: RunCreate, request: Request) -> dict[str, Any]:
+        if payload.agent_id or payload.mode.value == "workflow":
+            await require_agent_catalog()
         try:
             run_id = await coordinator.submit(
                 payload, query_origin="user" if payload.acceptance_spec is None else "system"
@@ -1494,6 +1515,9 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(404, "Agent or workflow not found") from exc
         except (RunExecutionError, WorkflowError) as exc:
+            # A provider failure during snapshot acquisition is not a missing Agent.
+            if exc.code == "agent_not_found" and isinstance(exc.__cause__, PluginError):
+                raise catalog_unavailable(exc.__cause__) from exc
             detail = getattr(exc, "detail", None)
             safe_fields: list[str] = []
             if isinstance(detail, dict):

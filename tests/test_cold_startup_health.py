@@ -155,6 +155,78 @@ def test_api_ready_with_slow_local_catalog_but_not_its_capability(tmp_path, monk
         assert "background_plugin_health.sapskillhub" in phases
 
 
+def test_runs_wait_only_for_their_catalog_and_share_one_check(tmp_path, monkeypatch):
+    app = _isolated_app(tmp_path)
+    manager = app.state.plugin_manager
+    waiting, release = threading.Event(), threading.Event()
+    health, submissions, waits = [], [], []
+    check = BusinessAgentPluginProvider._catalog_health
+    startup = manager.wait_for_startup_health
+
+    def slow(provider):
+        health.append(provider)
+        assert release.wait(12)
+        return check(provider)
+
+    async def observe(plugin_id):
+        if plugin_id == "business-agent-catalog":
+            waits.append(plugin_id)
+            if len(waits) == 4:
+                waiting.set()
+        await startup(plugin_id)
+
+    async def submit(payload, **kwargs):
+        submissions.append(payload.mode.value)
+        return "run_dummy"
+
+    monkeypatch.setattr(BusinessAgentPluginProvider, "_catalog_health", slow)
+    monkeypatch.setattr(manager, "wait_for_startup_health", observe)
+    monkeypatch.setattr(app.state.coordinator, "submit", submit)
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=4) as pool:
+        runs = [pool.submit(client.post, "/api/runs", json=payload) for payload in (
+            {"mode": "agent", "agentId": "demo"},
+            {"mode": "workflow", "workflowId": "demo"},
+            {"mode": "free_query", "agentId": "demo", "query": "guided"},
+        )]
+        catalog = pool.submit(client.get, "/api/workflows/catalog")
+        try:
+            assert waiting.wait(5) and not catalog.done()
+            assert not any(f.done() for f in runs) and not submissions
+            assert client.get("/api/health").status_code == 200
+            assert client.post("/api/runs", json={"mode": "free_query", "query": "plain"}).status_code == 202
+            assert submissions == ["free_query"]
+        finally:
+            release.set()
+        assert catalog.result(timeout=5).status_code == 200
+        assert [f.result(timeout=5).status_code for f in runs] == [202] * 3
+        assert len(health) == 1 and len(submissions) == 4
+
+
+def test_failed_catalog_is_not_a_missing_agent(tmp_path, monkeypatch):
+    app = _isolated_app(tmp_path)
+
+    def fail(provider):
+        raise RuntimeError("private initialization detail")
+
+    monkeypatch.setattr(BusinessAgentPluginProvider, "_catalog_health", fail)
+    with TestClient(app) as client:
+        for response in (client.post("/api/runs", json={"mode": "agent", "agentId": "demo"}),
+                         client.get("/api/workflows/catalog")):
+            assert response.status_code == 503
+            detail = response.json()["detail"]
+            assert detail["code"] == "agent_catalog_unavailable"
+            assert detail["detail"]["status"] == "failed"
+            assert "private initialization detail" not in response.text
+        assert client.get("/api/runs").json() == []
+
+
+def test_missing_agent_in_ready_catalog_remains_not_found(tmp_path):
+    with TestClient(_isolated_app(tmp_path)) as client:
+        response = client.post("/api/runs", json={"mode": "agent", "agentId": "missing"})
+        assert response.status_code == 409
+        assert response.json()["detail"]["code"] == "agent_not_found"
+
+
 def test_pending_dispatch_preserves_blocking_checks_before_recovery(tmp_path, monkeypatch):
     application = _isolated_app(tmp_path)
     application.state.store.create_execution_job(job_id="restart-job", workload_class="deterministic", subject_id="run")
