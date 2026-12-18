@@ -609,6 +609,14 @@ class WorkBuddyManager:
             "sdk_fingerprint": digest(release["files"]), "sdk_integration_id": integration["certificate_id"],
             "selected_at": now(), "capabilities": [], "authentication_revision": state.get("authentication_revision", 0), **current_site}
         binding["configuration_digest"] = digest({k: v for k, v in binding.items() if k != "selected_at"})
+        # A maintenance-pinned audit reference, never a grant by itself. The
+        # assistant verifies the case, authenticated binding and artifacts.
+        # Exclude pointers from the binding they themselves must attest.
+        if operation == "review_agent_feedback" and mode == "bounded":
+            pins = state.get("assistant_search_reviews")
+            pin = pins.get(binding["configuration_digest"]) if isinstance(pins, dict) else None
+            if isinstance(pin, dict):
+                binding["work_assistant_reviews"] = {"native_search": dict(pin)}
         return binding
 
     @inspected

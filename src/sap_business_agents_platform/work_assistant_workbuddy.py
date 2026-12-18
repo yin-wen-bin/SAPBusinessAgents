@@ -11,7 +11,7 @@ async def worker_tool(tools, name, arguments):
     A private challenge passes only through the worker pipe, never through MCP.
     """
     if name == "_research_request" and "native_search" in tools.features:
-        from .work_assistant_research import public_query, research_prompt
+        from .work_assistant_research import public_query
         try:
             args = arguments
             if set(args) == {"arguments_json"}:
@@ -25,7 +25,7 @@ async def worker_tool(tools, name, arguments):
         tools.challenge = (challenge, query)
         tools.notify("web")
         tools.research_calls += 1
-        return {"ok":True,"_ticket":challenge,"_prompt":research_prompt(query)}
+        return {"ok":True,"_ticket":challenge,"_query":query}
     if name == "_research_result":
         pending = getattr(tools, "challenge", None)
         tools.challenge = None
