@@ -2,6 +2,7 @@
 import SiteLayout from "../../layouts/SiteLayout.astro";
 import Sidebar from "../../components/Sidebar.astro";
 import PluginManagerPanel from "../../components/PluginManagerPanel.astro";
+import PlatformPluginPanel from "../../components/PlatformPluginPanel.astro";
 import { moduleCounts } from "../../lib/catalog";
 import { pluginsPath } from "../../lib/urls";
 import type { Locale } from "../../lib/types";
@@ -16,12 +17,15 @@ const base = import.meta.env.BASE_URL;
 
 <SiteLayout
   title={locale === "zh" ? "插件 — SAP Business Agents" : "Plugins — SAP Business Agents"}
-  description={locale === "zh" ? "管理工作流使用的邮件能力，并查看未来的企业微信接入方向。" : "Manage mail capabilities for workflows and see the planned WeCom integration."}
+  description={locale === "zh" ? "管理平台插件和工作流邮件连接。" : "Manage platform plugins and workflow mail connections."}
   locale={locale}
   alternateHref={pluginsPath(base, other)}
 >
   <div class="app-shell">
     <Sidebar locale={locale} counts={moduleCounts()} />
-    <main id="main-content" class="main-content runtime-main"><PluginManagerPanel locale={locale} /></main>
+    <main id="main-content" class="main-content runtime-main">
+      <PluginManagerPanel locale={locale} />
+      <PlatformPluginPanel locale={locale} />
+    </main>
   </div>
 </SiteLayout>

@@ -30,6 +30,8 @@ from .agent_discovery_jobs import AgentDiscoveryJobs
 from .agent_acceptance_campaigns import AgentAcceptanceJobs, TERMINAL_CAMPAIGN_STATUSES
 from .sample_discovery import SampleDiscoveryService
 from .config import Settings
+from .plugin_api import require_plugin_request
+from .plugin_installations import plugin_http_error, plugin_installation_router, require_idle
 from .database import RunStore
 from .engine import RunCoordinator, RunExecutionError, presentation_table_page
 from .factory import AgentDraftService, DraftError
@@ -533,6 +535,7 @@ def create_app(
         version="0.1.0",
         lifespan=lifespan,
     )
+    app.include_router(plugin_installation_router(plugin_manager, settings))
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(settings.local_ui_origins),
@@ -1029,27 +1032,36 @@ def create_app(
             raise HTTPException(404, str(exc)) from exc
 
     @app.post("/api/plugins/rescan")
-    async def rescan_plugins() -> dict[str, Any]:
-        result = plugin_manager.rescan()
-        await plugin_manager.start()
-        return {**result, "items": plugin_manager.list()}
+    async def rescan_plugins(request: Request) -> dict[str, Any]:
+        require_plugin_request(request, settings)
+        require_idle(settings)
+        try:
+            result = plugin_manager.rescan()
+            await plugin_manager.start()
+            return {**result, "items": plugin_manager.list()}
+        except PluginError as exc:
+            raise plugin_http_error(exc) from exc
 
     @app.post("/api/plugins/{plugin_id}/health")
-    async def check_plugin_health(plugin_id: str) -> dict[str, Any]:
+    async def check_plugin_health(plugin_id: str, request: Request) -> dict[str, Any]:
+        require_plugin_request(request, settings)
         try:
             health_result = await plugin_manager.health(plugin_id)
             return {"plugin": plugin_manager.get(plugin_id), "health": health_result}
         except PluginError as exc:
-            raise HTTPException(404, str(exc)) from exc
+            raise plugin_http_error(exc) from exc
 
     @app.put("/api/plugins/{plugin_id}/enabled")
     async def set_plugin_enabled(
-        plugin_id: str, payload: PluginEnableUpdate
+        plugin_id: str, payload: PluginEnableUpdate, request: Request
     ) -> dict[str, Any]:
+        require_plugin_request(request, settings)
+        if not payload.enabled and plugin_id in plugin_manager.defaults and plugin_id not in plugin_manager.runtime_enabled:
+            require_idle(settings)
         try:
             return await plugin_manager.set_enabled(plugin_id, payload.enabled)
         except PluginError as exc:
-            raise HTTPException(404, str(exc)) from exc
+            raise plugin_http_error(exc) from exc
 
     @app.get("/api/agents")
     async def list_agents(executable: bool = False) -> list[dict[str, Any]]:

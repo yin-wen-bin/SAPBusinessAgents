@@ -4,7 +4,10 @@ import asyncio
 import importlib.util
 import inspect
 import json
-from contextlib import nullcontext
+import os
+import tempfile
+from copy import deepcopy
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -16,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .codex_planner import Planner
 from .manifests import AgentRepository, is_agent_executable, validate_manifest
 from .skills import SkillRegistry
+from .plugin_packages import BUNDLED_RELEASES, MANAGED_PLUGIN_IDS, PACKAGE_SETTINGS, PackageCatalog, PackageError, version_key
 
 
 class PluginError(RuntimeError):
@@ -144,13 +148,19 @@ class PluginManager:
         self._providers: dict[str, PluginProvider] = {}
         self._lock = RLock()
         self._startup_health: dict[str, asyncio.Task[None]] = {}
+        self._usage_guards: dict[str, Callable[[], bool]] = {}
+        self._packages = PackageCatalog(state_path.parent)
+        self._state: dict[str, Any] = {"schema_version": 2, "enabled": {}, "installations": {}, "migrated": []}
+        self._state_error: PluginError | None = None
         self.rescan()
 
     def bind_provider(self, plugin_id: str, provider: PluginProvider) -> None:
         with self._lock:
-            registration = self._get(plugin_id)
+            registration = self._registrations.get(plugin_id)
+            if registration is None and not (plugin_id in MANAGED_PLUGIN_IDS and plugin_id in self.defaults):
+                raise PluginError(f"Unknown plugin: {plugin_id}", code="plugin_not_found")
             self._providers[plugin_id] = provider
-            if registration.provider is provider:
+            if registration is None or registration.provider is provider:
                 return
             registration.provider = provider
             registration.health_generation += 1
@@ -164,32 +174,67 @@ class PluginManager:
             return self._rescan()
 
     def _rescan(self) -> dict[str, Any]:
-        manifests = dict(self.defaults)
+        manifests = {key: value for key, value in self.defaults.items() if key not in MANAGED_PLUGIN_IDS}
         sources = {plugin_id: "built-in" for plugin_id in manifests}
         errors: list[dict[str, str]] = []
+        try:
+            self._state = self._read_state()
+            self._state_error = None
+        except PluginError as exc:
+            self._state_error = exc
+            errors.append({"source": self.state_path.name, "code": exc.code, "error": str(exc)})
         if self.manifest_root.is_dir():
             for path in sorted(self.manifest_root.glob("*.json")):
                 try:
                     payload = json.loads(path.read_text(encoding="utf-8"))
                     manifest = PluginManifest.model_validate(payload)
+                    if manifest.plugin_id in MANAGED_PLUGIN_IDS:
+                        raise ValueError("Managed plugins require an approved installed package")
+                    if manifest.plugin_id in self.runtime_enabled and manifest != self.defaults.get(manifest.plugin_id):
+                        raise ValueError("Protected plugin manifest cannot be replaced")
                 except (OSError, ValueError, json.JSONDecodeError) as exc:
                     errors.append({"source": path.name, "error": str(exc)})
                     continue
                 manifests[manifest.plugin_id] = manifest
                 sources[manifest.plugin_id] = path.name
 
-        enabled_overrides = self._read_enabled_overrides()
+        package_errors: dict[str, dict[str, str]] = {}
+        for plugin_id, installation in self._state["installations"].items():
+            original = self.defaults.get(plugin_id)
+            if original is None or plugin_id not in MANAGED_PLUGIN_IDS:
+                continue
+            try:
+                release = self._packages.cached(installation["current"], self._packages.approvals())
+                if release["package"]["plugin_id"] != plugin_id:
+                    raise PackageError("Installed package identity has changed")
+                self._settings(plugin_id, release["package"]["defaults"],
+                               self._state.get("configurations", {}).get(plugin_id, {}))
+                manifests[plugin_id] = original.model_copy(update={"version": release["package"]["version"]})
+            except (PackageError, PluginError, KeyError) as exc:
+                manifests[plugin_id] = original
+                package_errors[plugin_id] = {"code": getattr(exc, "code", "plugin_package_invalid"), "message": str(exc)}
+                errors.append({"source": plugin_id, "code": package_errors[plugin_id]["code"], "error": str(exc)})
+            sources[plugin_id] = "local-package"
+
+        enabled_overrides = self._state["enabled"]
         previous = self._registrations
         registrations: dict[str, PluginRegistration] = {}
         for plugin_id, original in sorted(manifests.items()):
             enabled = enabled_overrides.get(plugin_id, original.enabled)
             enabled = self.runtime_enabled.get(plugin_id, enabled)
+            if self._state_error is not None and plugin_id not in self.runtime_enabled:
+                enabled = False
+                package_errors[plugin_id] = {"code": self._state_error.code, "message": str(self._state_error)}
+            if plugin_id in package_errors:
+                enabled = False
             manifest = original.model_copy(update={"enabled": enabled})
             prior = previous.get(plugin_id)
             provider = self._providers.get(plugin_id) or (prior.provider if prior else None)
-            if not manifest.enabled:
+            if plugin_id in package_errors:
+                status = PluginStatus.failed
+            elif not manifest.enabled:
                 status = PluginStatus.disabled
-            elif prior and prior.status in {PluginStatus.ready, PluginStatus.degraded}:
+            elif prior and prior.manifest == manifest and prior.status in {PluginStatus.ready, PluginStatus.degraded}:
                 status = prior.status
             else:
                 status = PluginStatus.discovered
@@ -198,8 +243,8 @@ class PluginManager:
                 source=sources[plugin_id],
                 provider=provider,
                 status=status,
-                last_health=prior.last_health if prior else None,
-                error=prior.error if prior else None,
+                last_health=prior.last_health if prior and prior.manifest == manifest else None,
+                error=package_errors.get(plugin_id) or (prior.error if prior and prior.manifest == manifest else None),
             )
         self._registrations = registrations
         return {
@@ -283,10 +328,9 @@ class PluginManager:
                     return {"ok": False, "code": "plugin_health_superseded"}
             registration = self._get(plugin_id)
             if not registration.manifest.enabled:
-                registration.status = PluginStatus.disabled
-                result = {"ok": False, "code": "plugin_disabled"}
-                registration.last_health = result
-                return result
+                return {"ok": False, "code": "plugin_disabled"}
+            if plugin_id in MANAGED_PLUGIN_IDS:
+                self.package_defaults(plugin_id)
             provider = registration.provider
             if provider is None:
                 registration.status = PluginStatus.failed
@@ -325,13 +369,19 @@ class PluginManager:
     async def set_enabled(self, plugin_id: str, enabled: bool) -> dict[str, Any]:
         with self._lock:
             registration = self._get(plugin_id)
+            if plugin_id in self.runtime_enabled and enabled != self.runtime_enabled[plugin_id]:
+                raise PluginError("Core plugin state is required by the platform", code="plugin_protected")
+            if registration.manifest.enabled != enabled and self._busy(plugin_id):
+                raise PluginError("The plugin has active tasks", code="plugin_busy")
+            if enabled and plugin_id in MANAGED_PLUGIN_IDS:
+                self.configuration(plugin_id)
+            state = self._mutable_state()
+            state["enabled"][plugin_id] = enabled
+            self._write_state(state)
             registration.manifest = registration.manifest.model_copy(update={"enabled": enabled})
             registration.status = PluginStatus.discovered if enabled else PluginStatus.disabled
             registration.error = None
             registration.health_generation += 1
-            overrides = self._read_enabled_overrides()
-            overrides[plugin_id] = enabled
-            self._write_enabled_overrides(overrides)
         if enabled:
             await self.health(plugin_id)
         return self.get(plugin_id)
@@ -341,6 +391,189 @@ class PluginManager:
 
     def get(self, plugin_id: str) -> dict[str, Any]:
         return self._public(self._get(plugin_id))
+
+    def set_usage_guard(self, plugin_id: str, callback: Callable[[], bool]) -> None:
+        self._usage_guards[plugin_id] = callback
+
+    def _busy(self, plugin_id: str) -> bool:
+        callback = self._usage_guards.get(plugin_id)
+        return bool(callback()) if callback is not None else False
+
+    def is_installed(self, plugin_id: str) -> bool:
+        return plugin_id in self._registrations
+
+    def is_enabled(self, plugin_id: str) -> bool:
+        registration = self._registrations.get(plugin_id)
+        if registration is None or not registration.manifest.enabled:
+            return False
+        if plugin_id in MANAGED_PLUGIN_IDS:
+            try:
+                self.configuration(plugin_id)
+            except PluginError as exc:
+                registration.manifest = registration.manifest.model_copy(update={"enabled": False})
+                registration.status = PluginStatus.failed
+                registration.error = {"code": exc.code, "message": str(exc)}
+                return False
+        return True
+
+    def installed_version(self, plugin_id: str) -> str | None:
+        registration = self._registrations.get(plugin_id)
+        return registration.manifest.version if registration is not None else None
+
+    def package_defaults(self, plugin_id: str) -> dict[str, Any]:
+        with self._lock:
+            if plugin_id not in MANAGED_PLUGIN_IDS:
+                self._get(plugin_id)
+                return {}
+            installation = self._state["installations"].get(plugin_id)
+            if installation is None:
+                raise PluginError("Plugin is not installed", code="plugin_not_installed")
+            if self._state_error is not None:
+                raise self._state_error
+            try:
+                release = self._packages.cached(installation["current"], self._packages.approvals())
+            except PackageError as exc:
+                raise PluginError(str(exc), code=exc.code) from exc
+            if release["package"]["plugin_id"] != plugin_id:
+                raise PluginError("Unexpected package identity", code="plugin_package_invalid")
+            return deepcopy(release["package"]["defaults"])
+
+    def local_releases(self) -> dict[str, Any]:
+        with self._lock:
+            releases, errors = self._packages.scan()
+            for installed_id, installation in self._state["installations"].items():
+                if installed_id not in MANAGED_PLUGIN_IDS:
+                    continue
+                for key in ("current", "previous"):
+                    cached = installation.get(key)
+                    if cached is None:
+                        continue
+                    try:
+                        release = self._packages.cached(cached, self._packages.approvals())
+                        package = release["package"]
+                        if package["plugin_id"] != installed_id:
+                            raise PackageError("Installed package identity has changed")
+                        releases[(installed_id, package["version"])] = release
+                    except PackageError as exc:
+                        errors.append({"source": "installed-package", "code": exc.code, "error": str(exc)})
+            rows = []
+            for (plugin_id, version), release in sorted(releases.items(), key=lambda item: (item[0][0], version_key(item[0][1]))):
+                manifest = self.defaults.get(plugin_id)
+                if manifest is None:
+                    continue
+                installed = self.installed_version(plugin_id) == version
+                rows.append({
+                    "plugin_id": plugin_id, "version": version, "name": manifest.name,
+                    "publisher": manifest.publisher, "managed": True, "installed": installed,
+                    "source": "bundled-package" if (plugin_id, version) in BUNDLED_RELEASES else "local-package",
+                    "capabilities": [item.model_dump(mode="json") for item in manifest.capabilities],
+                    "permissions": manifest.permissions.model_dump(mode="json"),
+                    "defaults": deepcopy(release["package"]["defaults"]), "sha256": release["sha256"],
+                })
+            if self._state_error is not None:
+                errors.append({"source": self.state_path.name, "code": self._state_error.code,
+                               "error": str(self._state_error)})
+            return {"items": rows, "errors": errors}
+
+    def _managed(self, plugin_id: str) -> None:
+        if plugin_id not in MANAGED_PLUGIN_IDS or plugin_id not in self.defaults:
+            raise PluginError("This plugin is managed by the platform release", code="plugin_protected")
+
+    def _idle_disabled(self, plugin_id: str) -> None:
+        if self._get(plugin_id).manifest.enabled:
+            raise PluginError("Disable the plugin before changing its installation", code="plugin_disable_required")
+        if self._busy(plugin_id):
+            raise PluginError("The plugin has active tasks", code="plugin_busy")
+
+    async def change_installation(self, plugin_id: str, action: str, version: str) -> dict[str, Any]:
+        with self._lock:
+            self._managed(plugin_id)
+            if action not in {"install", "upgrade", "rollback"}:
+                raise PluginError("Unknown installation action", code="plugin_action_invalid")
+            state = self._mutable_state()
+            installation = state["installations"].get(plugin_id)
+            if installation and installation["current"]["package"]["version"] == version:
+                self.package_defaults(plugin_id)
+                return self.get(plugin_id)
+            if action == "install" and installation is not None:
+                raise PluginError("Plugin is already installed", code="plugin_already_installed")
+            if action != "install":
+                if installation is None:
+                    raise PluginError("Plugin is not installed", code="plugin_not_installed")
+                self._idle_disabled(plugin_id)
+                self.package_defaults(plugin_id)
+            try:
+                if action == "rollback":
+                    previous = installation.get("previous")
+                    if previous is None or previous["package"]["version"] != version:
+                        raise PluginError("Requested rollback version is unavailable", code="plugin_rollback_unavailable")
+                    release = self._packages.cached(previous, self._packages.approvals())
+                else:
+                    releases, errors = self._packages.scan(require_valid_approvals=True)
+                    release = releases.get((plugin_id, version))
+                    if release is None:
+                        raise PluginError("Approved local release was not found", code="plugin_release_not_found", detail=errors)
+                if action == "upgrade" and version_key(version) <= version_key(installation["current"]["package"]["version"]):
+                    raise PluginError("Upgrade requires a newer version", code="plugin_upgrade_required")
+            except PackageError as exc:
+                raise PluginError(str(exc), code=exc.code) from exc
+            if release["package"]["plugin_id"] != plugin_id:
+                raise PluginError("Unexpected package identity", code="plugin_package_invalid")
+            self._settings(plugin_id, release["package"]["defaults"], state.get("configurations", {}).get(plugin_id, {}))
+            state["installations"][plugin_id] = {
+                "current": release, "previous": installation["current"] if installation is not None else None,
+            }
+            state["enabled"][plugin_id] = False
+            if plugin_id not in state["migrated"]:
+                state["migrated"].append(plugin_id)
+            self._write_state(state)
+            self._rescan()
+            return self.get(plugin_id)
+
+    async def uninstall(self, plugin_id: str) -> dict[str, Any]:
+        with self._lock:
+            self._managed(plugin_id)
+            state = self._mutable_state()
+            if plugin_id in state["installations"]:
+                self._idle_disabled(plugin_id)
+                del state["installations"][plugin_id]
+            state["enabled"].pop(plugin_id, None)
+            if plugin_id not in state["migrated"]:
+                state["migrated"].append(plugin_id)
+            self._write_state(state)
+            self._rescan()
+            return {"plugin_id": plugin_id, "installed": False}
+
+    @staticmethod
+    def _settings(plugin_id: str, defaults: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
+        try:
+            if not isinstance(overrides, dict):
+                raise ValueError
+            model = PACKAGE_SETTINGS[plugin_id].model_validate({**defaults, **overrides}, strict=True)
+            return model.model_dump(mode="json")
+        except (ValueError, KeyError) as exc:
+            raise PluginError("Settings do not match this release", code="plugin_configuration_invalid") from exc
+
+    def configuration(self, plugin_id: str) -> dict[str, Any]:
+        with self._lock:
+            self._managed(plugin_id)
+            defaults = self.package_defaults(plugin_id)
+            changes = self._state.get("configurations", {}).get(plugin_id, {})
+            return {"plugin_id": plugin_id, "version": self.installed_version(plugin_id),
+                    "values": self._settings(plugin_id, defaults, changes), "overrides": deepcopy(changes)}
+
+    def configure(self, plugin_id: str, version: str, values: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            self._managed(plugin_id)
+            self._idle_disabled(plugin_id)
+            state = self._mutable_state()
+            if version != self.installed_version(plugin_id):
+                raise PluginError("Plugin version changed; reload first", code="plugin_version_conflict")
+            defaults = self.package_defaults(plugin_id)
+            self._settings(plugin_id, defaults, values)
+            state.setdefault("configurations", {})[plugin_id] = deepcopy(values)
+            self._write_state(state)
+            return self.configuration(plugin_id)
 
     def capabilities(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
@@ -369,7 +602,7 @@ class PluginManager:
             if descriptor is None or operation not in descriptor.operations:
                 continue
             if (
-                registration.manifest.enabled
+                self.is_enabled(registration.manifest.plugin_id)
                 and registration.provider is not None
                 and registration.status in {PluginStatus.ready, PluginStatus.degraded}
             ):
@@ -465,26 +698,74 @@ class PluginManager:
             "health": registration.last_health,
             "error": registration.error,
             "source": registration.source,
+            "installed": True,
+            "managed": manifest.plugin_id in MANAGED_PLUGIN_IDS,
+            "configurable": manifest.plugin_id in PACKAGE_SETTINGS,
+            "can_disable": manifest.plugin_id not in self.runtime_enabled,
+            "busy": self._busy(manifest.plugin_id),
+            "rollback_version": (
+                self._state["installations"].get(manifest.plugin_id, {}).get("previous") or {}
+            ).get("package", {}).get("version"),
         }
 
-    def _read_enabled_overrides(self) -> dict[str, bool]:
+    def _read_state(self) -> dict[str, Any]:
         if not self.state_path.is_file():
-            return {}
+            return {"schema_version": 2, "enabled": {}, "installations": {}, "migrated": []}
         try:
             payload = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, json.JSONDecodeError):
-            return {}
-        values = payload.get("enabled") if isinstance(payload, dict) else None
-        if not isinstance(values, dict):
-            return {}
-        return {str(key): value for key, value in values.items() if isinstance(value, bool)}
+            if not isinstance(payload, dict) or payload.get("schema_version", 2) != 2:
+                raise ValueError("Unsupported registry format")
+            enabled = payload.get("enabled", {})
+            installations = payload.get("installations", {})
+            migrated = payload.get("migrated", [])
+            if not isinstance(enabled, dict) or any(not isinstance(value, bool) for value in enabled.values()):
+                raise ValueError("Invalid enabled registry")
+            if not isinstance(installations, dict) or any(
+                not isinstance(value, dict)
+                or not isinstance(value.get("current"), dict)
+                or not isinstance(value["current"].get("package"), dict)
+                or not isinstance(value["current"]["package"].get("version"), str)
+                or (value.get("previous") is not None and (
+                    not isinstance(value["previous"], dict)
+                    or not isinstance(value["previous"].get("package"), dict)
+                    or not isinstance(value["previous"]["package"].get("version"), str)))
+                for key, value in installations.items() if key in MANAGED_PLUGIN_IDS
+            ):
+                raise ValueError("Invalid installation registry")
+            if not isinstance(migrated, list) or any(not isinstance(value, str) for value in migrated):
+                raise ValueError("Invalid migration registry")
+            if not isinstance(payload.get("configurations", {}), dict):
+                raise ValueError("Invalid plugin configuration registry")
+            # Unavailable implementations remain inert, including their settings and version history.
+            return {**payload, "schema_version": 2, "enabled": enabled, "installations": installations, "migrated": migrated}
+        except (OSError, ValueError, TypeError) as exc:
+            raise PluginError("Plugin registry cannot be read safely", code="plugin_state_invalid") from exc
 
-    def _write_enabled_overrides(self, values: dict[str, bool]) -> None:
+    def _mutable_state(self) -> dict[str, Any]:
+        state = self._read_state()
+        if state != self._state:
+            raise PluginError("Registry changed; rescan first", code="plugin_state_changed")
+        return deepcopy(state)
+
+    def _write_state(self, state: dict[str, Any]) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        self.state_path.write_text(
-            json.dumps({"enabled": values}, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        temporary: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.state_path.parent,
+                                             prefix=".registry-", suffix=".tmp", delete=False) as stream:
+                temporary = stream.name
+                stream.write(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self.state_path)
+        except OSError as exc:
+            raise PluginError("Plugin registry update failed", code="plugin_state_write_failed") from exc
+        finally:
+            if temporary is not None:
+                with suppress(OSError):
+                    Path(temporary).unlink(missing_ok=True)
+        self._state = state
+        self._state_error = None
 
 
 class SkillhubPluginProvider:
