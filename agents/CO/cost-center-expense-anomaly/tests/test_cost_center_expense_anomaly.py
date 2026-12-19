@@ -62,7 +62,7 @@ def test_complete_empty_plan_is_missing_evidence_not_zero_plan() -> None:
     assert "plan_evidence_missing" in result["missing_evidence"]
 
 
-def test_acceptance_contract_and_managed_projection_are_ready_for_a_current_trial() -> None:
+def test_legacy_contract_projection_requires_source_scope_for_a_current_trial() -> None:
     manifest = _manifest()
     validate_manifest(manifest, "cost-center-expense-anomaly")
     assert contract_issues(manifest) == []
@@ -75,7 +75,17 @@ def test_acceptance_contract_and_managed_projection_are_ready_for_a_current_tria
     assert output["business_complete"] is True
     assert output["actual_amount"] == "120"
     assert output["plan_amount"] == "100"
-    assert readiness(manifest, 1, result=projected)["status"] == "ready"
+    assert "sourceSemantics" not in manifest["execution"]["acceptance"]
+    current = readiness(manifest, 1, result=projected)
+    assert current["status"] == "needs_input"
+    assert current["definition_ready"] is False
+    assert current["output_checked"] is True
+    assert current["issues"] == [{
+        "code": "source_scope_definition_required",
+        "path": "/execution/acceptance/sourceSemantics",
+        "classification": "source_semantics",
+        "repair_action": "Review and freeze sourceSemantics in a new business-contract revision before formal acceptance; do not change the source to obtain MATCH.",
+    }]
 
 
 def test_projection_keeps_complete_empty_plan_unknown() -> None:

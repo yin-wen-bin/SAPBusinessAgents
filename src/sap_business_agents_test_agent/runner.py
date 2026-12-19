@@ -95,6 +95,9 @@ def _command(store, task, case, evidence_root):
             if not filename.startswith(("tests/", "site/tests/", "agents/")) or not safe_path(source, filename).is_file():
                 raise TestAgentError("test_reference_invalid")
         if case["kind"] == "pytest":
+            # Outer pytest options can spawn nested workers or filter out the
+            # frozen case. Keep the child's project config and explicit refs.
+            env.pop("PYTEST_ADDOPTS", None)
             command = [python_for(store), "-m", "pytest", "-q", *refs]
         else:
             node = shutil.which("node")

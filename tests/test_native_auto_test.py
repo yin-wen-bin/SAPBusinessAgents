@@ -99,6 +99,30 @@ def test_inventory_discovers_all_categories_and_current_objects(repository):
     assert fixed["children"][0]["source"] == "agents/MM/example/agent.json"
 
 
+def test_plugin_selection_discovers_lifecycle_configuration_and_regressions(repository):
+    for name in ("test_plugins.py", "test_plugin_lifecycle.py", "test_plugin_api.py", "test_quality_eval.py"):
+        (repository / "tests" / name).write_text("def test_existing():\n    assert True\n", encoding="utf-8")
+    inventory = discover(repository)
+    plugins = next(feature for feature in inventory["features"] if feature["id"] == "plugins")
+    assert {"lifecycle", "configuration"}.issubset(plugins["operations"])
+    assert "tests/test_plugin_lifecycle.py" in plugins["test_refs"]
+    assert "tests/test_plugin_api.py" in plugins["test_refs"]
+    assert "tests/test_quality_eval.py" not in plugins["test_refs"]
+    definitions = [
+        {"id": "plugin-install", "feature": "plugins", "operation": "lifecycle",
+         "scenario": "安装后停用并在重启后恢复", "kind": "pytest", "mode": "offline",
+         "assertions": ["installation_survives_restart"],
+         "test_refs": ["tests/test_plugin_lifecycle.py"], "impact_paths": ["src/a.py"]},
+        {"id": "plugin-config", "feature": "plugins", "operation": "configuration",
+         "scenario": "用户配置覆盖插件包默认值", "kind": "pytest", "mode": "offline",
+         "assertions": ["user_configuration_preserved"],
+         "test_refs": ["tests/test_plugin_lifecycle.py"], "impact_paths": ["src/a.py"]},
+    ]
+    plan = prepare(Store(repository), ["plugins/lifecycle", "plugins/configuration"], definitions, inventory["digest"])
+    assert plan["selected"] == ["plugins"]
+    assert plan["operation_selection"] == {"plugins": ["configuration", "lifecycle"]}
+
+
 def test_selection_generation_do_not_start_or_read_sap(repository):
     store = Store(repository)
     inventory = discover(repository)
@@ -367,7 +391,10 @@ def test_report_does_not_call_offline_seed_complete_business_coverage(repository
     assert value["formal_acceptance_granted"] is False
 
 
-def test_real_subprocess_fault_batch_repair_and_final_review(repository):
+def test_real_subprocess_fault_batch_repair_and_final_review(repository, monkeypatch):
+    # Host parallelism and selection belong to the outer pytest run, not to
+    # the frozen child cases. The child must execute its own selected asserts.
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-n 4 --dist loadfile -k never_selected")
     definitions = cases(3, kind="pytest", mode="offline")
     for index, name in enumerate(("a", "b", "stable")):
         path = repository / "tests" / f"test_{name}.py"
@@ -377,6 +404,9 @@ def test_real_subprocess_fault_batch_repair_and_final_review(repository):
     store, plan, task = start_task(repository, definitions)
     first = run_case(store, task["id"], "case-0")
     assert first["status"] == "failed"
+    first_log = (store.task_dir(task["id"]) / first["evidence"][0]).read_text(encoding="utf-8")
+    assert "assert 0 == 3" in first_log
+    assert "bringing up nodes" not in first_log
     assert run_case(store, task["id"], "case-1")["status"] == "failed"
     assert run_case(store, task["id"], "case-2")["status"] == "passed"
     state.begin_repair(store, task["id"])
