@@ -742,6 +742,8 @@ async def execute(request, send):
                           else message.result or "\n".join(parts),
                           "session_id": str(message.session_id or ""), "actual_model": actual_model,
                           "model_identity_source": "assistant_message" if actual_model else None}
+                if operation == "review_agent_feedback" and request["mode"] == "bounded" and payload.get("work_options"):
+                    result["usage"] = _usage(message)
                 if schema is not None:
                     result["output_format"] = "native_json_schema"
                 break
