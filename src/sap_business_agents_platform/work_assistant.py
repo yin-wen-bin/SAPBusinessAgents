@@ -448,6 +448,9 @@ def admission_issue(exc, code):
         "runtime_disabled": "所选 Runtime 已停用。 / The selected Runtime is disabled.",
         "authentication_unavailable": auth, "authentication_not_checked": auth,
         "workbuddy_authentication_required": auth, "runtime_authentication_check_required": auth,
+        "workbuddy_session_missing": "WorkBuddy 找不到原生会话。平台记录仍保留，请从原会话继续。 / WorkBuddy session missing. Continue from platform history.",
+        "workbuddy_image_unverified": "WorkBuddy 未能核实本轮截图。未按识图成功处理。 / WorkBuddy could not verify the attached images.",
+        "workbuddy_image_scope_invalid": "截图不可用或已改变，请重新附加。 / The image is missing or changed. Reattach it.",
         "runtime_authentication_required": auth,
         "runtime_model_not_configured": "所选 Runtime 尚未设置默认模型。 / No default model is configured for this Runtime.",
         "runtime_model_check_required": "所选模型缺少有效的兼容核对。 / The selected model does not have a current compatibility check.",
@@ -1271,8 +1274,11 @@ class Assistant:
                 scope = session_scope(task,context,binding_key(binding),native.specs,features)
                 if "resume" in features and (req.replyToTurnId or any("excerpt" in e for e in transcript)):
                     native.resume = prior_session(task,history,scope)
-                    if native.resume:
-                        transcript = [e for e in transcript if "excerpt" not in e]
+                if provider == "workbuddy" and "resume" in features:
+                    from .work_assistant_workbuddy import select_project
+                    select_project(native, task.get("native-session.json") or {})
+                if native.resume:
+                    transcript = [e for e in transcript if "excerpt" not in e]
                 turn["nativeCapabilities"] = sorted(features)
                 turn["continuedSession"] = bool(native.resume)
                 def notify(phase):
@@ -1319,7 +1325,10 @@ class Assistant:
                 if goal.get("edit") or turn.get("verification"):
                     turn["assistantResponse"] = answer
                 if native.session and "resume" in features:
-                    task.put("native-session.json",{"turn":tid,"scope":scope,"handle":native.session})
+                    session = {"turn":tid,"scope":scope,"handle":native.session}
+                    if provider == "workbuddy":
+                        session["project"] = native.project
+                    task.put("native-session.json",session)
                 if outcome in ("answer","complete"):
                     missing = None
                     if "message_read" in tools:

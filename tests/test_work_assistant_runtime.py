@@ -62,7 +62,7 @@ def sdk_fixture(monkeypatch, results):
                     job=asyncio.run_coroutine_threadsafe(tool_handler(frame["tool"],frame["arguments"]),loop)
                     return {"kind":"tool_result","call_id":frame["call_id"],"result":job.result(timeout=max(0,kwargs["deadline"]-time.monotonic()))}
                 monkeypatch.setattr(workbuddy_worker,"read_frame",read)
-        return await workbuddy_worker.execute({"operation":operation,"mode":mode,"payload":payload,
+        return await workbuddy_worker.execute({"operation":operation,"mode":mode,"payload":payload,"task_id":kwargs["task_id"],
             "snapshot":{**snapshot,**site},"service_site_config":routing(site),"cli_path":"fixture"},send)
     monkeypatch.setattr(WorkBuddySupervisor,"run",relay)
     return clients

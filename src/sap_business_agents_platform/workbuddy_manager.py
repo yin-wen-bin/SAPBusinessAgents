@@ -613,10 +613,15 @@ class WorkBuddyManager:
         # assistant verifies the case, authenticated binding and artifacts.
         # Exclude pointers from the binding they themselves must attest.
         if operation == "review_agent_feedback" and mode == "bounded":
-            pins = state.get("assistant_search_reviews")
-            pin = pins.get(binding["configuration_digest"]) if isinstance(pins, dict) else None
-            if isinstance(pin, dict):
-                binding["work_assistant_reviews"] = {"native_search": dict(pin)}
+            reviews = {}
+            for feature in ("native_search", "resume", "image_input"):
+                field = "assistant_search_reviews" if feature == "native_search" else f"assistant_{feature}_reviews"
+                pins = state.get(field)
+                pin = pins.get(binding["configuration_digest"]) if isinstance(pins, dict) else None
+                if isinstance(pin, dict):
+                    reviews[feature] = dict(pin)
+            if reviews:
+                binding["work_assistant_reviews"] = reviews
         return binding
 
     @inspected

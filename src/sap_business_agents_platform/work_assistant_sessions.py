@@ -97,6 +97,11 @@ def receipt_features(state, binding, allowed):
                     or result["binding_digest"]!=record["binding_digest"]):
                 continue
             verify_artifacts(path.parent.parent,result["artifacts"])
+            if binding["provider_id"] == "workbuddy" and feature == "image_input":
+                methods = [k for k in ("view_image", "direct_image") if result["checks"].get(k) is True]
+                if len(methods) != 1:
+                    continue
+                valid.add(methods[0])
             valid.add(feature)
         except (AttributeError,TypeError,OSError,KeyError,ValueError,RuntimeError):
             continue
