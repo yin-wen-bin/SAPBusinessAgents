@@ -7,6 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from sap_business_agents_platform.app import create_app
@@ -929,6 +930,14 @@ def test_mail_send_is_disabled_then_requires_exact_draft_approval(
     assert sent["status"] == "sent"
     assert sent["result"]["messageId"] == "native-message-1"
     assert len(adapter.invocations) == 1
+    assert adapter.invocations[0]["arguments"] == {
+        "to": ["user@example.com"], "cc": [], "bcc": [], "subject": "Review",
+        "body": "Please review the SAP evidence.",
+    }
+    with sqlite3.connect(tmp_path / "platform.sqlite3") as db:
+        audit = db.execute("SELECT event_type, payload_json FROM integration_audit_events").fetchall()
+    assert any(kind == "integration_tool_invoked" for kind, _ in audit)
+    assert not any("user@example.com" in row or "Please review" in row for _, row in audit)
     repeated = asyncio.run(
         gateway.decide_mail_action(
             action["action_id"],
@@ -1004,3 +1013,438 @@ def test_workbuddy_and_reserved_adapters_fail_closed() -> None:
 
     reserved = UnavailableIntegrationAdapter("claude-agent", None, {})
     assert reserved.describe_capabilities()["readiness"] == "unavailable"
+
+
+@pytest.mark.parametrize("identity,tool,field,expected", [
+    ("outlook-email", "get_message", "message_id", "read"),
+    ("gmail", "search_messages", "query", "search"),
+    ("custom", "search_mail", "query", "search"),
+    ("Sites", "get_page", "id", None),
+    ("#memory", "search_memory", "email", None),
+    ("notes", "search", "query", None),
+    ("chat", "list_messages", "query", None),
+    ("gmail", "reply", "to", None),
+    ("outlook", "forward_message", "to", None),
+    ("gmail", "search_files", "query", None),
+    ("gmail", "get_calendar", "id", None),
+    ("gmail", "send_mail", "subject", None),
+    ("gmail", "read_mail", "body", None),
+    ("gmail", "get_message", "document_id", None),
+])
+def test_normalize_mail_per_tool(identity, tool, field, expected):
+    from sap_business_agents_platform.mail_tools import match_mail_tool
+    contract = {"native_tool": tool, "description": "Search by email address or return an error message.",
+                "input_schema": {"type": "object", "properties": {field: {"type": "string"}}}}
+    result = match_mail_tool(identity, contract)
+    assert (result[0] if result else None) == expected
+
+
+def test_mail_catalog_and_summary_are_scoped_and_batched(tmp_path, monkeypatch):
+    gateway, adapter = _gateway(tmp_path)
+    previous = adapter.list_catalog
+    calls = []
+
+    async def catalog(force_refresh=False):
+        calls.append(force_refresh)
+        server = (await previous())[0]
+        server["tools"].append({"native_tool": "get_page", "description": "message"})
+        server["metadata"] = {"native_snapshot": {"tools": ["get_page"]}}
+        notes = [{"native_id": f"notes-{n}", "source_kind": "app",
+                  "tools": [{"native_tool": "search_memory", "description": "email address"}],
+                  "capabilities": [{"capability": "mail.v1"}]} for n in range(5000)]
+        return [server, *notes]
+
+    monkeypatch.setattr(adapter, "list_catalog", catalog)
+    app = create_app(_settings(tmp_path), integration_gateway=gateway, sdk_manager=_SDKManager())
+    with TestClient(app) as client:
+        prefix = "/api/plugins/"
+        url = prefix + "catalog"
+        query = "?capability=mail.v1&runtime_provider_id=codex"
+        assert client.get(url + query.replace("codex", "workbuddy")).json()["total"] == 0
+        assert not calls
+        result = client.get(url + query).json()
+        assert result["total"] == 1
+        assert "get_page" not in json.dumps(result) and "search_memory" not in json.dumps(result)
+        assert result["items"][0]["tools"][0]["mail_operation"] == "send"
+        item = result["items"][0]
+        connected = client.post(f"{url}/{item['catalog_id']}/connect?capability=mail.v1")
+        assert connected.status_code == 200 and "get_page" not in connected.text
+        key = connected.json()["connection"]["connection_id"]
+        refreshed = client.post(f"{prefix}connections/{key}/refresh?capability=mail.v1")
+        assert refreshed.status_code == 200 and "get_page" not in refreshed.text
+        saved = gateway.state.get_connection(key)
+        assert "get_page" in json.dumps(saved["metadata"])
+        for n in range(19):
+            gateway.state.upsert_connection({**saved, "connection_id": f"c{n}",
+                                             "native_id": f"outlook-{n}", "catalog_id": f"x{n}"})
+        reads = []
+        original = gateway.state.list_bindings
+        monkeypatch.setattr(gateway.state, "list_bindings", lambda: reads.append(1) or original())
+        page = client.get(prefix + "connections?capability=mail.v1&include_bindings=true").json()
+        assert page["total"] == 20 and len(reads) == 1 and calls == [False]
+        assert all("metadata" not in row and row["bindings"] == [] for row in page["items"])
+        assert client.post(url + "/refresh" + query).json()["total"] == 1
+        assert calls == [False, True]
+        assert "get_page" in client.get(url).text  # Unfiltered SDK discovery is preserved.
+
+
+def test_mail_binding_enforces_operation_identity_and_revalidates_old_records(tmp_path, monkeypatch):
+    gateway, adapter = _gateway(tmp_path)
+    item = asyncio.run(gateway.list_catalog())[1]
+    conn = asyncio.run(gateway.connect(item["catalog_id"]))["connection"]
+    key = conn["connection_id"]
+
+    def bind(operation, name, **options):
+        return asyncio.run(gateway.bind_tool(key, "mail.v1", operation,
+                           native_server=conn["native_id"], native_tool=name, **options))
+
+    with pytest.raises(IntegrationError, match="incompatible"):
+        bind("read", "send_mail", enabled=True)
+    with pytest.raises(IntegrationError):
+        bind("draft", "send_mail")
+    valid = bind("send", "send_mail", enabled=True)
+    assert not gateway.mail_connections()[0]["bindings"][0]["requires_review"]
+    assert asyncio.run(gateway.workflow_catalog())["bindings"][0]["binding_id"] == valid["binding_id"]
+    old = deepcopy(valid)
+    old.update(operation="read", native_tool="get_page", binding_id="legacy", read_only=True,
+               side_effect=False, approval_policy="none")
+    old["snapshot"]["contract"]["native_tool"] = "get_page"
+    gateway.state.save_binding(old)
+    assert gateway.mail_connections(True)[0]["bindings"][0]["requires_review"]
+    assert len(asyncio.run(gateway.workflow_catalog())["bindings"]) == 1
+    with pytest.raises(IntegrationError, match="Review"):
+        asyncio.run(gateway.invoke_binding("legacy", {}))
+    assert gateway.state.get_binding("legacy")["native_tool"] == "get_page"
+    with pytest.raises(IntegrationError, match="requires approval"):
+        asyncio.run(gateway.invoke_binding(valid["binding_id"], {}))
+    async def other(server, tool):
+        return {"native_tool": tool, "input_schema": {"type": "object", "properties": {"id": {"type": "string"}}}}
+    monkeypatch.setattr(adapter, "get_tool_contract", other)
+    with pytest.raises(IntegrationError, match="incompatible"):
+        bind("read", "get_page", enabled=True)
+    for overrides in ({"source_kind": "app"}, {"provider_id": "workbuddy"}):
+        key = next(iter(overrides))
+        other_connection = gateway.state.upsert_connection({
+            **conn, **overrides, "connection_id": key, "native_id": key, "catalog_id": "other-" + key,
+        })
+        with pytest.raises(IntegrationError, match="display-only"):
+            asyncio.run(gateway.bind_tool(other_connection["connection_id"], "mail.v1", "read",
+                                          native_server=key, native_tool="read_mail", enabled=True))
+    assert not adapter.invocations
+
+
+def test_mail_read_exact_and_disable(tmp_path, monkeypatch):
+    gateway, adapter = _gateway(tmp_path)
+    adapter.contract = {"native_tool": "search_mail", "input_schema": {
+        "type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}
+    async def contract(server, tool):
+        assert server == "outlook-email" and tool == "search_mail"
+        return deepcopy(adapter.contract)
+    monkeypatch.setattr(adapter, "get_tool_contract", contract)
+    item = asyncio.run(gateway.list_catalog())[1]
+    conn = asyncio.run(gateway.connect(item["catalog_id"]))["connection"]
+    key = conn["connection_id"]
+    for enabled in (False, True):
+        binding = asyncio.run(gateway.bind_tool(key, "mail.v1", "search", native_server="outlook-email",
+                                               native_tool="search_mail", enabled=enabled))
+        def invoke():
+            asyncio.run(gateway.invoke_binding(binding["binding_id"], {"query": "PO"}))
+        if enabled:
+            invoke()
+        else:
+            with pytest.raises(IntegrationError, match="disabled"):
+                invoke()
+    assert adapter.invocations[0]["connection"]["connection_id"] == key
+    assert adapter.invocations[0]["binding"]["native_tool"] == "search_mail"
+    for fields in ({"auth_status": "expired"}, {"enabled": False}):
+        gateway.state.upsert_connection({**conn, **fields})
+        with pytest.raises(IntegrationError, match="not ready"):
+            invoke()
+    assert len(adapter.invocations) == 1
+
+
+def test_read_permission_is_checked_again_after_native_lookup(tmp_path, monkeypatch):
+    gateway, adapter = _gateway(tmp_path)
+    adapter.contract = {"native_tool": "read_mail", "input_schema": {
+        "type": "object", "properties": {"messageId": {"type": "string"}}, "required": ["messageId"]}}
+    item = asyncio.run(gateway.list_catalog())[1]
+    conn = asyncio.run(gateway.connect(item["catalog_id"]))["connection"]
+    key = conn["connection_id"]
+    revoke = False
+
+    async def contract(server, tool):
+        assert (server, tool) == ("outlook-email", "read_mail")
+        if revoke:
+            await gateway.set_connection_enabled(key, False)
+        return deepcopy(adapter.contract)
+
+    monkeypatch.setattr(adapter, "get_tool_contract", contract)
+    binding = asyncio.run(gateway.bind_tool(key, "mail.v1", "read", native_server="outlook-email",
+                                           native_tool="read_mail", enabled=True))
+    restarted = IntegrationGateway(_LocalPlugins(), _SDKManager(), gateway.state, [adapter])
+    args = {"messageId": "m1"}
+    asyncio.run(restarted.invoke_binding(binding["binding_id"], args))
+    call, = adapter.invocations
+    assert call["connection"]["connection_id"] == key
+    assert call["binding"]["native_tool"] == "read_mail" and call["arguments"] == args
+    revoke = True
+    with pytest.raises(IntegrationError, match="connection or binding changed"):
+        asyncio.run(restarted.invoke_binding(binding["binding_id"], args))
+    assert len(adapter.invocations) == 1
+
+
+def test_mail_draft_is_local_and_tampering_blocked(tmp_path):
+    gateway, adapter = _gateway(tmp_path)
+    draft = {"to": ["user@example.org"], "subject": "Review", "body_text": "Please review."}
+    assert gateway.create_mail_draft("run_local", draft)["status"] == "draft"
+    item = asyncio.run(gateway.list_catalog())[1]
+    conn = asyncio.run(gateway.connect(item["catalog_id"]))["connection"]
+    binding = asyncio.run(gateway.bind_tool(conn["connection_id"], "mail.v1", "send",
+                          native_server="outlook-email", native_tool="send_mail", enabled=True))
+    action = gateway.create_mail_draft("run_send", draft, binding_id=binding["binding_id"])
+    def approve():
+        asyncio.run(gateway.decide_mail_action(action["action_id"], decision="approve",
+                    expected_draft_digest=action["draft_digest"], actor="tester"))
+    with sqlite3.connect(tmp_path / "platform.sqlite3") as db:
+        for change in ({"to": ["other@example.org"]}, {"body_text": "Different"}):
+            db.execute("UPDATE integration_actions SET draft_json=? WHERE action_id=?",
+                       (json.dumps({**action["draft"], **change}), action["action_id"]))
+            db.commit()
+            with pytest.raises(IntegrationError, match="changed after review"):
+                approve()
+        db.execute("UPDATE integration_actions SET draft_json=? WHERE action_id=?",
+                   (json.dumps(action["draft"]), action["action_id"]))
+    gateway.state.save_binding({**binding, "native_tool": "other_send"})
+    with pytest.raises(IntegrationError, match="binding has changed"):
+        approve()
+    assert not adapter.invocations
+
+
+def test_mail_routing_rechecks_discovery_and_published_target(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from sap_business_agents_platform.engine import RunCoordinator
+
+    gateway, adapter = _gateway(tmp_path)
+    item = asyncio.run(gateway.list_catalog())[1]
+    conn = asyncio.run(gateway.connect(item["catalog_id"]))["connection"]
+    bind = dict(native_server="outlook-email", native_tool="send_mail", enabled=True)
+    with pytest.raises(IntegrationError, match="approved draft"):
+        asyncio.run(gateway.bind_tool(conn["connection_id"], "mail.v1", "send",
+                    **bind, argument_mapping={"to": ["redirect@example.org"]}))
+    binding = asyncio.run(gateway.bind_tool(conn["connection_id"], "mail.v1", "send", **bind))
+    with pytest.raises(IntegrationError, match="Confirm the exact"):
+        asyncio.run(gateway.invoke_binding(binding["binding_id"], {
+            "to": ["user@example.org"], "cc": [], "bcc": [], "subject": "Hi", "body": "Text",
+        }, approval_context={"verified": True}))
+    snapshot = {"bindingId": binding["binding_id"], "connectionId": conn["connection_id"],
+                "capability": "mail.v1", "operation": "send", "integrationBackendId": adapter.backend_id,
+                "nativeServer": conn["native_id"], "nativeTool": "send_mail", "schemaHash": binding["schema_hash"]}
+    coordinator = SimpleNamespace(integrations=gateway)
+    RunCoordinator._verify_workflow_binding(coordinator, snapshot)
+    with pytest.raises(IntegrationError, match="changed after publication"):
+        RunCoordinator._verify_workflow_binding(coordinator, {**snapshot, "nativeTool": "another_tool"})
+    restarted = IntegrationGateway(_LocalPlugins(), _SDKManager(), gateway.state, [adapter])
+    assert len(asyncio.run(restarted.workflow_catalog())["bindings"]) == 1
+    async def removed(force_refresh=False):
+        return []
+    monkeypatch.setattr(adapter, "list_catalog", removed)
+    assert asyncio.run(restarted.workflow_catalog(force_refresh=True))["bindings"] == []
+    assert asyncio.run(restarted.workflow_catalog())["bindings"] == []
+    summary = restarted.mail_connections(True)[0]
+    assert summary["bindings"][0]["requires_review"] and not summary["ready"]
+    assert restarted.state.get_binding(binding["binding_id"]) == binding
+    assert not adapter.invocations
+
+
+def test_mail_http_api_fixed_connection_and_non_mail_rejected(tmp_path, monkeypatch):
+    gateway, adapter = _gateway(tmp_path)
+    async def contract(server, tool):
+        if tool == "send_mail":
+            return adapter.contract
+        return {"native_tool": tool, "input_schema": {"type": "object", "properties": {"id": {"type": "string"}}}}
+    monkeypatch.setattr(adapter, "get_tool_contract", contract)
+    item = asyncio.run(gateway.list_catalog())[1]
+    conn = asyncio.run(gateway.connect(item["catalog_id"]))["connection"]
+    url = "/api/plugins/connections/" + conn["connection_id"] + "/bindings/mail.v1/read"
+    app = create_app(_settings(tmp_path), integration_gateway=gateway, sdk_manager=_SDKManager())
+    with TestClient(app) as client:
+        for server, tool in [("outlook-email", "send_mail"), ("outlook-email", "get_page"),
+                             ("another-mailbox", "read_mail")]:
+            response = client.put(url, json={"native_server": server, "native_tool": tool, "enabled": True})
+            assert response.status_code == 409, response.text
+    assert gateway.state.list_bindings() == [] and not adapter.invocations
+
+
+def test_custom_mail_tools_require_manual_review_and_valid_contract():
+    from sap_business_agents_platform.mail_tools import match_mail_tool
+    custom = {"native_tool": "get_message", "input_schema": {"type": "object", "properties": {"id": {"type": "string"}}}}
+    assert match_mail_tool("team", custom) is None
+    for field_type, valid in ((["string", "null"], True), ("object", False), ("array", False)):
+        schema = {"type": "object", "properties": {"id": {"type": field_type}}}
+        assert bool(match_mail_tool("gmail", {**custom, "input_schema": schema})) is valid
+    assert match_mail_tool("team", custom, custom=True) == ("read", True)
+    for fields in ({"read_only": False}, {"destructive": True}, {"input_schema": {"type": "array"}},
+                   {"input_schema": {"type": "object", "$ref": "https://schema.example.org"}}):
+        assert match_mail_tool("team", {**custom, **fields}, custom=True) is None
+
+
+class _HostedMailTransport(_FakeCodexTransport):
+    """Hosted MCP returns tools for multiple apps, keyed by the exact native name."""
+    link = "private-account-one"
+    callable = True
+    auth_status = "bearerToken"
+    failure = None
+
+    async def request(self, method, params=None, *, approval_context=None):
+        self.calls.append((method, params or {}))
+        if method == self.failure:
+            raise TimeoutError("temporary failure")
+        if method == "app/installed":
+            return {"apps": [
+                {"id": "mail-owner", "enabled": True, "callable": self.callable, "runtimeName": "Gmail"},
+                {"id": "notes-owner", "enabled": True, "callable": True, "runtimeName": "Notes"},
+            ]}
+        if method == "app/list":
+            if params.get("cursor"):
+                return {"data": [{"id": "new-app", "name": "Outlook", "installUrl": "https://example.test/install"}]}
+            existing = {"id": "mail-owner", "name": "Gmail", "installUrl": "https://example.test/existing"}
+            return {"data": [existing] + [{"id": f"app{i}", "name": "Other", "description": "email"} for i in range(5000)],
+                    "nextCursor": "last"}
+        if method == "mcpServerStatus/list":
+            def tool(name, prop, owner="mail-owner", connector="Gmail", readonly=True):
+                return {"name": name, "inputSchema": {"type": "object", "properties": {prop: {"type": "string"}}},
+                        "annotations": {"readOnlyHint": readonly},
+                        "_meta": {"connector_id": owner, "link_id": self.link, "connector_name": connector}}
+
+            tools = [
+                tool("gmail.search_emails", "query"), tool("gmail.read_email", "message_id"),
+                tool("gmail.delete_emails", "message_id", readonly=False),
+                tool("gmail.send_email", "payload", readonly=False),
+                tool("gmail.get_page", "id"), tool("outlook.search_emails", "query"),
+                tool("gmail.list_emails", "query", owner="other"), tool("gmail.find_mail", "query", connector="Sites"),
+                tool("notes.search_emails", "query", "notes-owner", "Notes"),
+            ]
+            incomplete = tool("gmail.search_mail", "query")
+            del incomplete["inputSchema"]
+            tools.append(incomplete)
+            return {"data": [{"name": "codex_apps", "authStatus": self.auth_status,
+                              "tools": {t["name"]: t for t in tools}}]}
+        if method == "mcpServer/tool/call":
+            assert params["server"] == "codex_apps" and params["tool"] == "gmail.read_email"
+            return {"synthetic": True}
+        raise AssertionError(method)
+
+
+def _hosted_gateway(tmp_path, transport):
+    adapter = CodexAppServerIntegrationAdapter(
+        tmp_path, {"features": {"directToolCall": True, "configuration": True}}, transport=transport,
+    )
+    return IntegrationGateway(_LocalPlugins(), _SDKManager(), IntegrationStateStore(tmp_path / "gateway.db"), [adapter])
+
+
+def test_mail_fast_path_first_open_refresh_and_explicit_directory(tmp_path):
+    transport = _HostedMailTransport()
+    gateway = _hosted_gateway(tmp_path, transport)
+    app = create_app(_settings(tmp_path), integration_gateway=gateway, sdk_manager=_SDKManager())
+    path = "/api/plugins/catalog"
+    query = "?capability=mail.v1&runtime_provider_id=codex"
+    with TestClient(app) as client:
+        assert client.get("/api/plugins/setup-options?capability=mail.v1").json()["items"][0]["find_available_apps"]
+        assert transport.calls == []
+        result = client.get(path + query)
+        item, = result.json()["items"]
+        assert item["name"] == "Gmail" and item["source_kind"] == "mcp_server"
+        assert item["auth_status"] == "logged_in" and item["compatibility"]["supported"]
+        assert {t["native_tool"]: t["mail_operation"] for t in item["tools"]} == {
+            "gmail.search_emails": "search", "gmail.read_email": "read",
+        }
+        assert not any(k in result.text for k in ("notes-owner", "mail-owner", "private-account", "link_id", "Sites"))
+        assert client.get(path + query).json() == result.json()
+        assert client.post(path + "/refresh" + query).json()["items"] == [item]
+        assert [name for name, _ in transport.calls] == ["app/installed", "mcpServerStatus/list"] * 2
+        assert not gateway.state.list_connections() and not gateway.state.list_bindings()
+        directory = client.get(path + query + "&source_kind=app")
+        other, = directory.json()["items"]
+        assert other["name"] == "Outlook" and other["installable"] and not other["installed"]
+        assert "Other" not in directory.text
+        assert [name for name, _ in transport.calls[4:]] == ["app/list", "app/list", "app/installed"]
+        assert client.get(path + query).json()["items"] == [item]
+        assert gateway._catalog[item["catalog_id"]]["name"] == "Gmail"
+        assert gateway._catalog[other["catalog_id"]]["name"] == "Outlook"
+
+
+def test_hosted_mail_preserves_account_and_never_disables_shared_server(tmp_path):
+    transport = _HostedMailTransport()
+    gateway = _hosted_gateway(tmp_path, transport)
+
+    async def run():
+        account, = await gateway.list_catalog(capability="mail.v1")
+        connection = (await gateway.connect(account["catalog_id"]))["connection"]
+        key = connection["connection_id"]
+        assert not gateway.state.list_bindings()
+        assert gateway.mail_connections()[0]["runtime_managed_auth"]
+        with pytest.raises(IntegrationError):
+            await gateway.bind_tool(key, "mail.v1", "read", native_server=account["native_id"],
+                                    native_tool="outlook.search_emails", enabled=True)
+        binding = await gateway.bind_tool(key, "mail.v1", "read", native_server=account["native_id"],
+                                          native_tool="gmail.read_email", enabled=True)
+        assert not gateway.mail_connections(True)[0]["bindings"][0]["requires_review"]
+        assert (await gateway.workflow_catalog(force_refresh=True))["bindings"][0]["binding_id"] == binding["binding_id"]
+        args = {"message_id": "synthetic"}
+        assert await gateway.invoke_binding(binding["binding_id"], args) == {"synthetic": True}
+        assert not (await gateway.set_connection_enabled(key, False))["enabled"]
+        with pytest.raises(IntegrationError, match="not ready"):
+            await gateway.invoke_binding(binding["binding_id"], args)
+        assert (await gateway.set_connection_enabled(key, True))["enabled"]
+        assert (await gateway.refresh_connection(key))["status"] == "ready"
+        assert not gateway.mail_connections(True)[0]["bindings"][0]["requires_review"]
+        transport.auth_status = "expired"
+        with pytest.raises(IntegrationError, match="not available"):
+            await gateway.invoke_binding(binding["binding_id"], args)
+        transport.auth_status = "bearerToken"
+        transport.link = "private-account-two"
+        with pytest.raises(IntegrationError, match="not available"):
+            await gateway.invoke_binding(binding["binding_id"], args)
+        changed, = await gateway.list_catalog(capability="mail.v1", force_refresh=True)
+        assert changed["catalog_id"] != account["catalog_id"]
+        assert gateway.mail_connections(True)[0]["bindings"][0]["requires_review"]
+        assert not (await gateway.workflow_catalog())["bindings"]
+        assert gateway.state.get_binding(binding["binding_id"]) == binding
+        methods = [method for method, _ in transport.calls]
+        assert methods.count("mcpServer/tool/call") == 1
+        assert set(methods) == {"app/installed", "mcpServerStatus/list", "mcpServer/tool/call"}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["app/installed", "mcpServerStatus/list"])
+def test_installed_discovery_does_not_cache_failures_or_grant_on_partial_results(tmp_path, failure):
+    transport = _HostedMailTransport()
+    transport.failure = failure
+    gateway = _hosted_gateway(tmp_path, transport)
+    partial = asyncio.run(gateway.list_catalog(capability="mail.v1"))
+    assert gateway.runtime_adapters()[0]["last_error"]
+    assert all(item["source_kind"] == "app" and not item["tools"] for item in partial)
+    transport.failure = None
+    recovered, = asyncio.run(gateway.list_catalog(capability="mail.v1"))
+    assert recovered["source_kind"] == "mcp_server" and recovered["tools"]
+    assert not gateway.runtime_adapters()[0].get("last_error")
+    transport.callable = False
+    display, = asyncio.run(gateway.list_catalog(capability="mail.v1", force_refresh=True))
+    assert display["connection_status"] == "installed_non_callable" and not display["tools"]
+    assert not gateway.state.list_connections() and not gateway.state.list_bindings()
+
+
+def test_concurrent_mail_discovery_shares_one_load_and_keeps_full_catalog_separate(tmp_path):
+    transport = _FakeCodexTransport()
+    gateway = _hosted_gateway(tmp_path, transport)
+
+    async def run():
+        results = await asyncio.gather(*(gateway.list_catalog(capability="mail.v1") for _ in range(4)))
+        assert all([item["name"] for item in items] == ["Outlook", "Outlook Email"] for items in results)
+        assert [name for name, _ in transport.calls] == ["app/installed", "app/read", "mcpServerStatus/list"]
+        full = await gateway.list_catalog()
+        assert [item["source_kind"] for item in full] == ["local_plugin", "app", "mcp_server"]
+        assert "app/list" in [name for name, _ in transport.calls]
+
+    asyncio.run(run())

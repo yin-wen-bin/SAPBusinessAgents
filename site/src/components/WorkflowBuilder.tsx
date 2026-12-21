@@ -14,6 +14,7 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { openWorkAssistant, type WorkTarget } from "../lib/workAssistant";
+import WorkflowMailEditor from "./WorkflowMailEditor";
 import PreviousWorkflowAssistant from "./PreviousWorkflowAssistant";
 import WorkPageAnnotations from "./WorkPageAnnotations";
 import { createWorkflowRefresh } from "../lib/workflowRefresh";
@@ -469,11 +470,16 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
   const [dirty, setDirty] = useState(false);
   const dirtyRef = useRef(dirty);
   dirtyRef.current = dirty;
+  const currentDraft = useRef(draft);
+  currentDraft.current = draft;
   const pollTimer = useRef<number | null>(null);
   const validationEvents = useRef<EventSource | null>(null);
   const [aiReview,setAiReview] = useState(false);
 
   const applyDraft = useCallback((value: Draft) => {
+    const previous = currentDraft.current;
+    if (previous?.draft_id === value.draft_id && previous.revision > value.revision) return;
+    currentDraft.current = value;
     setDraft(value);
     const report = value.validation?.validation_report;
     setValidationReport(
@@ -491,10 +497,11 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
   }, []);
 
   const refreshConversation = useCallback(async (draftId: string, signal?: AbortSignal) => {
+    const revision = currentDraft.current?.revision;
     const response = await fetch(`${apiBase}/api/authoring/workflows/${encodeURIComponent(draftId)}/conversation`, { signal });
     if (response.ok) {
       const value = (await response.json()) as WorkflowConversation;
-      if (!signal?.aborted) setConversation(value);
+      if (!signal?.aborted && currentDraft.current?.draft_id === draftId && currentDraft.current.revision === revision) setConversation(value);
     }
   }, [apiBase]);
 
@@ -528,7 +535,8 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
     ]);
     const run = runResponse.ok ? (await runResponse.json()) as RunSnapshot : null;
     const report = reportResponse.ok ? (await reportResponse.json()) as ValidationReport : null;
-    if (signal?.aborted) return;
+    if (signal?.aborted || currentDraft.current?.draft_id !== value.draft_id ||
+        currentDraft.current.revision !== value.revision || dirtyRef.current) return;
     if (run) setLiveRun(run);
     if (report) setValidationReport(report);
   }, [apiBase]);
@@ -540,10 +548,11 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
     const response = await fetch(`${apiBase}/api/authoring/workflows/${encodeURIComponent(draftId)}`, { signal });
     if (!response.ok) throw new Error("workflow_refresh_failed");
     const value = (await response.json()) as Draft;
-    if (signal.aborted || dirtyRef.current) return;
+    if (signal.aborted || dirtyRef.current || value.draft_id !== draftId ||
+        currentDraft.current?.draft_id !== draftId || value.revision < currentDraft.current.revision) return;
     applyDraft(value);
     await Promise.all([refreshConversation(draftId, signal), refreshValidation(value, signal)]);
-    if (signal.aborted) return;
+    if (signal.aborted || currentDraft.current?.draft_id !== draftId || value.revision !== currentDraft.current.revision) return;
     if (value.status !== "planning" && !["queued", "running", "preflight"].includes(String(value.validation?.phase ?? ""))
         && value.validation?.live_status !== "running") { stopPolling(); stopValidationEvents(); }
   }), [apiBase, applyDraft, refreshConversation, refreshReads, refreshValidation, stopPolling, stopValidationEvents]);
@@ -924,7 +933,7 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
             current.workflow.outputSchema.properties[item.output],
           )),
           input: Object.fromEntries(Object.entries(validationInputs)
-            .filter(([, value]) => value.trim() !== "")
+            .filter(([name, value]) => !integrationOwnedInputs.has(name) && value.trim() !== "")
             .map(([name, value]) => [name, coerceValidationInput(value, current.workflow.inputSchema.properties[name]?.type)])),
         }),
       });
@@ -999,12 +1008,15 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
         }
         setMessage(locale === "zh" ? "原发布结果尚未确认；仅核对状态，不重复提交。" : "The original publication is unconfirmed; no new request was sent."); return;
       }
+      const confirmMailBody = Boolean(draft.workflow.integrationInputs?.some(i=>i.includeBody));
+      if (confirmMailBody && !window.confirm(locale==="zh"?"确认允许工作流节点处理完整邮件正文？":"Allow workflow nodes to process full message content?")) return;
       const id = crypto.randomUUID();
       sessionStorage.setItem(publishKey, id); setPendingPublication(id);
       const response = await fetch(`${url}/publish`, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           requestId: id, expectedRevision: draft.revision,
+          confirmMailBody,
           acknowledgeInconclusive: validationVerdict === "inconclusive" && validationAccepted,
           validationRunId: validationReport?.run_id ?? null,
           validationReportDigest: validationReport?.report_digest ?? null,
@@ -1106,12 +1118,9 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
   const openWork = (prompt="") => openWorkAssistant({prompt,...(draft ? {target:{kind:"workflow",id:draft.draft_id,revision:draft.revision}}: {})});
   const refreshAssistantDraft = () => {
     if (!draft || dirty) return;
-    void fetch(`${apiBase}/api/authoring/workflows/${draft.draft_id}`).then(async response => {
-      if (response.ok) {
-        const value = await response.json();
-        if (!dirtyRef.current) applyDraft(value);
-        await refreshConversation(draft.draft_id);
-      }
+    void refreshDraft(draft.draft_id).catch(() => {
+      if (currentDraft.current?.draft_id === draft.draft_id)
+        setMessage(locale==="zh"?"暂时无法读取最新修订，请刷新页面。":"Unable to read the latest revision. Refresh the page.");
     });
   };
 
@@ -1196,6 +1205,7 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
         {dismissedRequestedOutputs.length > 0 && <section className="workflow-normalization-note" role="note"><strong>{t.normalizedOutputs} · {dismissedRequestedOutputs.length}</strong><p>{t.normalizedOutputsHelp}</p><code>{dismissedRequestedOutputs.map((item) => `${item.stage_id}.${item.port}`).join(" · ")}</code></section>}
         {hasComposition && <section className="workflow-composition-summary"><div className="workflow-intent-summary"><span>{t.intent}</span><h2>{localizedText(composition?.intent, locale) || requirement}</h2></div><div className="workflow-route-heading"><h2>{t.route}</h2><small>{draft.workflow.nodes.length} / {(composition?.stages ?? []).length} {t.matchedAgent}</small></div><ol className="workflow-route-list">{(composition?.stages ?? []).map((stage, index) => { const gap = gaps.find((item) => item.stage_id === stage.id); const current = draft.workflow.nodes.find(n=>n.id===stage.id); const agent = current ? nodeAgent(current) : undefined; return <li className={gap ? "is-gap" : "is-matched"} key={stage.id}><span className="workflow-route-index">{index + 1}</span><div><strong>{localizedText(stage.capability, locale)}</strong><small>{gap ? localizedText(gap.title, locale) : `${t.matchedAgent} · ${agent?.title[locale] ?? stage.agent_id}`}</small></div></li>; })}</ol></section>}
         {gaps.length > 0 && <section className="workflow-gap-panel"><header><div><p className="eyebrow">Blocked</p><h2>{t.gapTitle}</h2><p>{t.gapHelp}</p></div><strong>{gaps.length}</strong>{gaps.some(g=>String(g.gap_type)!=="output_missing") && <button type="button" disabled={busy||dirty} onClick={retryComposition}>{locale==="zh"?"核对目录变化":"Check catalog changes"}</button>}</header><div className="workflow-gap-list">{gaps.map((gap) => { const outputGap = String(gap.gap_type) === "output_missing"; const agentGap = (gap.gap_type ?? "agent_missing") === "agent_missing"; const pluginPath = `/${locale}/plugins?capability=${encodeURIComponent(gap.required_capability ?? "mail.v1")}&operation=${encodeURIComponent(gap.required_operation ?? "")}&runtime=${encodeURIComponent(gap.target_runtime_provider_id ?? "")}&workflowDraft=${encodeURIComponent(draft.draft_id)}&gap=${encodeURIComponent(gap.gap_id)}`; return <article key={gap.gap_id}><div><small>{outputGap ? (locale==="zh"?"需核对输出映射":"Check output mapping") : agentGap ? t.missingAgent : `${t.integrationGap} · ${gap.gap_type}`}</small><h3>{localizedText(gap.title, locale)}</h3><p>{localizedText(gap.description, locale)}</p></div>{agentGap && <dl><div><dt>Inputs</dt><dd>{(gap.required_inputs ?? []).map((port) => `${port.name}: ${port.type}`).join(" · ") || "—"}</dd></div><div><dt>Outputs</dt><dd>{(gap.required_outputs ?? []).map((port) => `${port.name}: ${port.type}`).join(" · ") || "—"}</dd></div></dl>}{gap.agent_draft_id && <p className="workflow-gap-draft"><strong>{t.gapDraft}: {gap.agent_draft_id}</strong><br /><span>{t.awaitingCatalog}</span></p>}{!outputGap && <a className="workflow-gap-action" href={agentGap ? `${askPath}?workflowDraft=${encodeURIComponent(draft.draft_id)}&gap=${encodeURIComponent(gap.gap_id)}` : pluginPath}>{agentGap ? t.createGapAgent : t.resolvePluginGap}</a>}</article>; })}</div></section>}
+        <WorkflowMailEditor api={apiBase} workflow={draft.workflow} locale={locale} mutate={mutateWorkflow} disabled={busy || draft.status==="published"} />
         <div className="workflow-review-toolbar"><button data-annotation-navigation onClick={() => setAdvanced((value) => !value)}>{advanced ? t.hideAdvanced : t.advanced}</button>{advanced && <button disabled={busy} onClick={save}>{t.save}</button>}</div>
         {advanced && <section className="workflow-builder-grid"><aside className="workflow-agent-palette"><h2>{t.agents}</h2>{agents.map((agent) => <button key={agent.slug} onClick={() => addAgent(agent)}><strong>{agent.title[locale]}</strong><small>{agent.module} · {agent.slug}</small></button>)}</aside><div className="workflow-canvas" aria-label={t.title}><ReactFlow nodes={nodes} edges={edges} nodeTypes={nodeTypes} onConnect={onConnect} onNodeClick={(_, node) => setSelectedNode(node.id)} onNodesChange={(changes) => {
           const moves = changes.flatMap(change => {

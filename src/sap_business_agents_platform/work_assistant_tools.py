@@ -123,13 +123,19 @@ def bounded(value, args):
             "next_offset":offset+limit if offset+limit<len(text) else None, "sha256":digest}
 
 
-def target_version(state, target):
+class RevisionChanged(ValueError):
+    def __init__(self, requested, actual, role):
+        super().__init__("work_target_revision_changed")
+        self.conflict = {"requested": requested, "actual": actual, "role": role}
+
+
+def target_version(state, target, *, role="target"):
     item = dict(target)
     if item["kind"] in ("agent", "workflow"):
         actual = (state.store.get_agent_authoring_draft(item["id"])["revision"] if item["kind"] == "agent"
                   else state.store.get_workflow_draft(item["id"]).revision)
         if item.get("revision") is not None and item["revision"] != actual:
-            raise ValueError("work_target_revision_changed")
+            raise RevisionChanged(item["revision"], actual, role)
         item["revision"] = actual
     return item
 

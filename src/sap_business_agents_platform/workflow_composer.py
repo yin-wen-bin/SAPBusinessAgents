@@ -648,6 +648,7 @@ def _binding_snapshot(binding: dict[str, Any]) -> dict[str, Any]:
         "connectionId": binding["connection_id"],
         "integrationBackendId": binding["integration_backend_id"],
         "runtimeProviderId": binding.get("runtime_provider_id"),
+        **({"adapterVersion": binding["adapter_version"]} if binding.get("adapter_version") else {}),
         "nativeServer": binding["native_server"],
         "nativeTool": binding["native_tool"],
         "schemaHash": binding["schema_hash"],

@@ -1833,11 +1833,14 @@ class WorkflowDraftService:
         validation_run_id: str | None,
         validation_report_digest: str | None,
         accepted_gap_codes: list[str],
+        confirm_mail_body: bool = False,
         expected_revision: int | None = None,
         request_id: str | None = None,
     ) -> WorkflowDraftRecord:
         inputs = dict(acknowledge_inconclusive=acknowledge_inconclusive, validation_run_id=validation_run_id,
                       validation_report_digest=validation_report_digest, accepted_gap_codes=accepted_gap_codes)
+        if confirm_mail_body:
+            inputs["confirm_mail_body"] = True
         if self.settings.publication_root is not None:
             from .workflow_publication import publish
             return publish(self, draft_id, inputs, request_id, expected_revision)
@@ -1846,7 +1849,23 @@ class WorkflowDraftService:
         return self._publish_at(draft_id, **inputs)
 
     def _publication_validation(self, draft, acknowledge_inconclusive, validation_run_id,
-                                validation_report_digest, accepted_gap_codes):
+                                validation_report_digest, accepted_gap_codes, confirm_mail_body=False):
+        for item in [*draft.workflow.get("integrationInputs", []), *draft.workflow.get("outputActions", [])]:
+            if item.get("capability") != "mail.v1":
+                continue
+            if item.get("includeBody") and not confirm_mail_body:
+                raise WorkflowDraftError("Confirm full mail content.", code="mail_body_confirmation_required")
+            if self.integrations is not None and hasattr(self.integrations, "require_mail"):
+                from .integrations import IntegrationError
+                try:
+                    self.integrations.require_mail()
+                except IntegrationError as exc:
+                    raise WorkflowDraftError(str(exc), code=exc.code) from exc
+            if item.get("integrationBackendId") == "platform-mail":
+                try:
+                    self.coordinator._verify_workflow_binding(item)
+                except Exception as exc:
+                    raise WorkflowDraftError("Review mail bindings.", code="mail_binding_invalid") from exc
         draft_id = draft.draft_id
         self._assert_assistant_idle(draft)
         if draft.composition.get("gaps") or draft.status not in {"validated", "inconclusive"}:
@@ -2386,6 +2405,7 @@ def _workflow_binding_catalog(workflow: dict[str, Any]) -> dict[str, Any]:
                     item.get("integrationBackendId") or ""
                 ),
                 "runtime_provider_id": snapshot.get("runtimeProviderId"),
+                "adapter_version": snapshot.get("adapterVersion"),
                 "native_server": str(item.get("nativeServer") or ""),
                 "native_tool": str(item.get("nativeTool") or ""),
                 "schema_hash": str(item.get("schemaHash") or ""),

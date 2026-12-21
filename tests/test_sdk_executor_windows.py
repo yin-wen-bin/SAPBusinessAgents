@@ -21,11 +21,13 @@ def test_executor_survives_owned_parent_tree_cleanup(tmp_path):
     try:
         before=inventory(pids=[parent.pid]);api=next(p for p in before['processes'] if p['pid']==parent.pid)
         command=subprocess.list2cmdline([sys.executable,'-I','-B',str(script),str(child_file)])
-        child_pid=create_executor(command,tmp_path)
+        created=create_executor(command,tmp_path)
+        child_pid=created["pid"]
         end=time.monotonic()+10
         while not child_file.exists() and time.monotonic()<end:time.sleep(.05)
         assert child_file.read_text()=='ready'
         identity=verify_executor(inventory(pids=[parent.pid,child_pid]),child_pid,parent.pid,api,command)
+        assert (identity["birth"],identity["sid"]) == (created["birth"],created["sid"])
         # Only the exact parent created above, with creation identity rechecked.
         current=next(p for p in inventory(pids=[parent.pid])['processes'] if p['pid']==parent.pid)
         assert current['birth']==api['birth'] and str(script) in current['command']

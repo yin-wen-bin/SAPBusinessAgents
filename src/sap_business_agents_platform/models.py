@@ -1102,6 +1102,7 @@ class WorkflowValidationRequest(BaseModel):
 
 
 class WorkflowPublishRequest(BaseModel):
+    confirm_mail_body: bool = Field(default=False, alias="confirmMailBody")
     model_config = ConfigDict(extra="forbid")
 
     request_id: str | None = Field(default=None, alias="requestId", min_length=1, max_length=128)

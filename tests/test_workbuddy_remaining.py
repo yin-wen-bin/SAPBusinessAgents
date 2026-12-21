@@ -293,6 +293,8 @@ def test_harness_denies_before_business_read_and_uses_native_schema(tmp_path, mo
     store.create_run("owned", RunCreate(mode=RunMode.free_query, query=query), runtime={
         **snapshot, "sdk_id": "workbuddy", "configuration_digest": "offline"})
     store.update_run("owned", status="planning")
+    # The recorded native schema is the persisted protocol 2 terminal contract.
+    store.update_harness_state("owned", {"terminal_protocol": 2})
     calls, events = [], []
     append_event = store.append_event
     def record_event(*args, **kwargs):

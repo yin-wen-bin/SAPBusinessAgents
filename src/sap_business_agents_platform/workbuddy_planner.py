@@ -224,7 +224,8 @@ class WorkBuddyPlanner(SharedPlanner):
                     snapshot=snapshot, operation=self._operation.get(), payload=payload,
                     seconds=seconds, deadline=deadline,
                     mode=authoring.get("mode", "bounded"), tool_handler=tool_handler,
-                    emit=event_sink)
+                    emit=event_sink, **({"edit_feedback": native.edit_feedback}
+                        if authoring.get("native_work") is not None and native.edit_feedback else {}))
             except WorkBuddyError as exc:
                 try:
                     self._emit("workbuddy_execution_failed", {"operation": self._operation.get(),

@@ -1,0 +1,77 @@
+---
+import type { Locale } from "../lib/types";
+interface Props { locale: Locale }
+const zh = Astro.props.locale === "zh";
+const base = import.meta.env.PUBLIC_SAPBA_API_URL || "http://127.0.0.1:8765";
+---
+<section class="mail-applications" data-mail-applications data-base={base}>
+  <h1>{zh ? "邮箱授权应用" : "Mail authorization apps"}</h1>
+  <p>{zh ? "在本机配置桌面应用。邮箱账号在插件管理中单独授权。" : "Register desktop apps here. Authorize accounts separately in Plugins."}</p>
+  {["gmail","outlook"].map(p=>
+    <article data-client={p}>
+      <h2>{p==="gmail" ? "Google" : "Microsoft"}</h2>
+      <p>{p==="gmail" ? (zh?"桌面应用":"Desktop app") : (zh?"个人及组织账号":"Personal and organizational accounts")}</p>
+      <p>{zh?"本机回调地址自动生成":"Automatically generated loopback address"} <code>http://127.0.0.1:&#123;port&#125;/</code></p>
+      <p role="status"></p>
+      <button type="button" class="secondary-button" data-client-edit>{zh?"修改配置":"Edit configuration"}</button>
+      <button type="button" class="secondary-button" data-client-check>{zh?"检查配置":"Check configuration"}</button>
+      <form hidden autocomplete="off">
+        <label>{zh?"客户端 ID":"Client ID"}<input required name="client_id" maxlength="512" /></label>
+        {p==="gmail"&&<label>{zh?"客户端密钥":"Client secret"}<input required type="password" name="client_secret" autocomplete="new-password" /></label>}
+        <button class="secondary-button" type="reset">{zh?"取消":"Cancel"}</button>
+        <button class="secondary-button plugin-accent-button">{zh?"保存":"Save"}</button>
+      </form>
+    </article>)}
+</section>
+<script is:inline define:vars={{zh}}>
+  const apps=document.querySelector("[data-mail-applications]");
+  const api=apps.dataset.base;
+  const checkClients=[];
+  for(const entry of apps.querySelectorAll("[data-client]")){
+    const form=entry.querySelector("form"),status=entry.querySelector("[role=status]");
+    const path=api+"/api/settings/mail/oauth-clients/"+entry.dataset.client;
+    entry.querySelector("[data-client-edit]").onclick=()=>{form.hidden=false;form.querySelector("input").focus();};
+    form.onreset=()=>{form.hidden=true;};
+    let saving=false,revision=0;
+    const request=async(save)=>{
+      if(saving)return;
+      const id=++revision;
+      if(save){saving=true;form.inert=true;}
+      status.textContent=zh?"正在检查…":"Checking…";
+      try{
+        const options={signal:AbortSignal.timeout(10000)};
+        if(save){
+          const csrf=await fetch(api+"/api/security/csrf",options);
+          options.method="PUT";options.headers={"Content-Type":"application/json","X-SAPBA-CSRF":(await csrf.json()).csrf_token};
+          options.body=JSON.stringify(Object.fromEntries(new FormData(form)));
+        }
+        const response=await fetch(path,options);
+        if(!response.ok)throw new Error();
+        const configured=(await response.json()).configured;
+        if(id!==revision)return;
+        status.textContent=configured?(zh?"已配置 · 本机已保存":"Configured · saved locally"):(zh?"未配置":"Not configured");
+        if(save)form.reset();
+      }catch{if(id===revision)status.textContent=zh?"无法读取或保存配置，请重试。":"Cannot read or save configuration. Retry.";}
+      finally{if(save){form.inert=false;saving=false;}}
+    };
+    form.onsubmit=e=>{e.preventDefault();void request(true);};
+    entry.querySelector("[data-client-check]").onclick=()=>request(false);
+    checkClients.push(()=>request(false));
+  }
+  let shown=false;
+  document.addEventListener("sapba:settings-select",e=>{
+    if(e.detail.section==="mail" && !shown){shown=true;checkClients.forEach(load=>load());}
+    if(e.detail.section!=="mail")apps.querySelectorAll("form").forEach(form=>form.reset());
+  });
+</script>
+<style>
+  .mail-applications {max-width:820px;overflow-wrap:anywhere}
+  article{margin:20px 0;padding:clamp(14px,3vw,26px);border:1px solid #d8e1f4;border-radius:16px;background:white}
+  h2{margin-top:0}p{color:#485f80}
+  button{margin:6px 8px 6px 0;background:#fff;border:1px solid #c0cee2;border-radius:8px;min-height:42px;padding:8px 12px;cursor:pointer;color:#16325a}
+  button:hover{background:#eff5ff}
+  .plugin-accent-button {background:#165df0;color:#fff}
+  .plugin-accent-button:hover{background:#1046bd}
+  label{display:grid;gap:6px;margin:16px 0}
+  input{width:100%;padding:12px;border:1px solid #bdcbe0;border-radius:8px}
+</style>

@@ -3,11 +3,12 @@ import type { Locale } from "../lib/types";
 import { feedbackContextFailureText } from "../lib/agentDraft";
 import { describeWorkPage, currentWorkPage, sameWorkObject, pinHandoff, acceptedHandoff, type WorkAction, type WorkEntry, type WorkTarget } from "../lib/workAssistant";
 import SafeMarkdown from "./SafeMarkdown";
-import { currentDraftNotes, notesChanged, type DraftNotes } from "../lib/workAssistant";
+import { currentDraftNotes, draftSync, sameWorkRevision, notesChanged, type DraftNotes } from "../lib/workAssistant";
 import "../styles/work-assistant.css";
 
-type Issue={error?:string;tool?:string;validation?:unknown;basis?:string;revision?:number;source?:string;unresolved?:boolean};
+type Issue={error?:string;tool?:string;validation?:unknown;basis?:string;revision?:number;source?:string;unresolved?:boolean;field?:(string|number)[]};
 type Turn = {turnId:string; requestId:string; message:string; status:string; target?:WorkTarget;
+  editIssue?:string;revisionConflict?:{role:"target"|"reference";requested:number;actual:number};
   autoApply?:boolean;framework?:string;savePolicy?:"manual"|"auto";
   assistantResponse?:string; recommendations?:Record<string,string>; identityConfirmed?:string;
   answer?:string; progress?:string; error?:string; contextDiagnostic?:unknown; applied?:boolean; sourceTurnId?:string; resultRevision?:number; runId?:string; runStatus?:string;
@@ -68,6 +69,9 @@ export default function WorkAssistant({locale, apiBase}: {locale:Locale;apiBase:
   const [sources,setSources]=useState<Record<string,string>>({});
   const [cancelling,setCancelling]=useState<string>(),posting=useRef(false);
   const lastApplied = useRef(new Set<string>()), getSerial = useRef(0), life = useRef(0);
+  const historySession = useRef("");
+  const hasAttachments = useRef(false);
+  const [pageDirty,setPageDirty] = useState(false);
   const [notes, setNotes] = useState<DraftNotes>();
   const submittedNotes = useRef<{ requestId: string; acknowledge: () => void } | null>(null);
   useEffect(() => {
@@ -92,6 +96,7 @@ export default function WorkAssistant({locale, apiBase}: {locale:Locale;apiBase:
       if (!Array.isArray(payload.turns) || (payload.sessionId && payload.sessionId !== session)) throw new Error("invalid_session");
       if (epoch !== getSerial.current || session !== state.current.sessionId) return;
       const list:Turn[] = payload.turns;
+      historySession.current = session;
       turnsRef.current=list; setTurns(list); setUnread(false);
       const supplement=list.flatMap(row=>row.supplements || []).find(row=>row.requestId===state.current.pending);
       if(supplement?.status==="delivered")put({pending:undefined,...(supplement.message===state.current.text.trim()?{text:""}:{})});
@@ -113,7 +118,9 @@ export default function WorkAssistant({locale, apiBase}: {locale:Locale;apiBase:
       for (const row of list) if (row.applied && !lastApplied.current.has(row.turnId)) {
         lastApplied.current.add(row.turnId);
         const anchor=state.current.target;
-        if(anchor && sameWorkObject(anchor,row.target) && anchor.revision===row.target?.revision && row.resultRevision && row.resultRevision>(anchor.revision || 0)){
+        const pinned = state.current.text || state.current.reference || state.current.pending || hasAttachments.current ||
+          list.some(active) || (sameWorkObject(currentWorkPage(),anchor) && describeWorkPage().hasLocalChanges);
+        if(!pinned && anchor && sameWorkRevision(anchor,row.target) && row.resultRevision && row.resultRevision>(anchor.revision || 0)){
           put({target:{...anchor,revision:row.resultRevision}});
         }
         window.dispatchEvent(new CustomEvent("sapba:work-assistant-applied",{detail:row.target}));
@@ -126,18 +133,23 @@ export default function WorkAssistant({locale, apiBase}: {locale:Locale;apiBase:
     ++life.current;
     try {const s=JSON.parse(sessionStorage.getItem(storeKey)||"null"); if(s && typeof s.sessionId==="string" && s.sessionId) state.current=s;} catch { /* new tab */ }
     put({sessionId:state.current.sessionId || crypto.randomUUID()});
-    function observePage() { const p=currentWorkPage(); setPage(prev=>sameWorkObject(prev,p) && prev?.revision===p.revision && prev?.section===p.section && prev?.provider===p.provider ? prev : p); }
+    function observePage() {
+      const p=currentWorkPage();
+      setPageDirty(document.querySelector<HTMLElement>("[data-work-kind]")?.dataset.workDirty==="true");
+      setPage(prev=>sameWorkRevision(prev,p) && prev?.section===p.section && prev?.provider===p.provider ? prev : p);
+    }
     observePage();
     function open(entry:WorkEntry) {
       opener.current=document.activeElement instanceof HTMLElement ? document.activeElement : null;
       observePage();
       const previous=state.current;
+      if (!previous.open) historySession.current="";
       const patch:Partial<Local>={open:true};
       // Opening the drawer never replaces unsent input or an existing task.
       if (entry.prompt && !previous.pending) patch.text=previous.text ? previous.text+"\n"+entry.prompt : entry.prompt;
       if (!previous.target) patch.target=entry.target || currentWorkPage();
       if (entry.context) patch.reference=entry.context;
-      else if (entry.target && !sameWorkObject(entry.target,previous.target)) patch.reference=entry.target;
+      else if (entry.target && previous.target && !sameWorkObject(entry.target,previous.target)) patch.reference=entry.target;
       put(patch); if (previous.open) {void read(); input.current?.focus();}
     }
     function external(e:Event){ open((e as CustomEvent<WorkEntry>).detail || {}); }
@@ -149,7 +161,7 @@ export default function WorkAssistant({locale, apiBase}: {locale:Locale;apiBase:
     }
     function onVisible(){if (!document.hidden && state.current.open) void read();}
     const observer=new MutationObserver(observePage);
-    observer.observe(document.body,{subtree:true,attributes:true,attributeFilter:["data-work-id","data-work-revision"],childList:true});
+    observer.observe(document.body,{subtree:true,attributes:true,attributeFilter:["data-work-id","data-work-kind","data-work-revision","data-work-dirty","data-work-step"],childList:true});
     window.addEventListener("sapba:work-assistant",external); document.addEventListener("click",globalClick);
     document.addEventListener("visibilitychange",onVisible); window.addEventListener("popstate",observePage);
     return () => {++life.current;++getSerial.current; observer.disconnect();window.removeEventListener("sapba:work-assistant",external);document.removeEventListener("click",globalClick);
@@ -205,17 +217,45 @@ export default function WorkAssistant({locale, apiBase}: {locale:Locale;apiBase:
     } finally {if(n===imageSequence.current)setImageBusy(false);}
   };
   const last=turns.at(-1);
-  const question=last?.editOutcome==="awaiting_input" && sameWorkObject(last.target,local.target) ? last : undefined;
+  const question=last?.editOutcome==="awaiting_input" && sameWorkRevision(last.target,local.target) ? last : undefined;
   const [includeLocal,setIncludeLocal]=useState(false), [annotation,setAnnotation]=useState(""), [selected,setSelected]=useState("");
   const descriptor=local.open && typeof document!=="undefined" ? describeWorkPage() : undefined;
-  useEffect(()=>{setIncludeLocal(false); setSelected(""); setAnnotation("");},[local.open,local.target?.id,page?.id,descriptor?.step]);
-  useEffect(()=>{imageSequence.current++;setScreenshots([]);setImageBusy(false);},[local.target?.id,page?.id]);
+  useEffect(()=>{setIncludeLocal(false); setSelected(""); setAnnotation("");
+    imageSequence.current++;setScreenshots([]);setImageBusy(false);
+  },[local.target?.kind,local.target?.id,page?.kind,page?.id]);
+  const anchored = !!(selected || annotation || includeLocal || screenshots.length || imageBusy ||
+    notes?.items.length || notes?.editing || notes?.active);
+  hasAttachments.current=anchored;
+  const syncState = (curr:Local, current?:WorkTarget, dirty=false) => {
+    const prior=turnsRef.current.findLast(row=>sameWorkObject(row.target,curr.target));
+    const unfinished=prior && sameWorkRevision(prior.target,curr.target) && !prior.applied &&
+      (prior.resumable || prior.candidate || prior.pendingCandidate ||
+       prior.editOutcome==="awaiting_input" || prior.editOutcome==="awaiting_action");
+    return draftSync(curr.target,current,dirty,!!(anchored || curr.text || curr.reference || unfinished ||
+      curr.pending || curr.autoRequest || posting.current || turnsRef.current.some(active)));
+  };
+  const sync=syncState(local,page,pageDirty);
+  useEffect(()=>{
+    if (!local.open || unread || reading || historySession.current!==local.sessionId || sync!=="advance") return;
+    const current=currentWorkPage();
+    if(syncState(state.current,current,describeWorkPage().hasLocalChanges)==="advance") put({target:current});
+  },[sync,local,page,unread,reading,turns,put]);
+  const stale = (row:Turn) => [page,local.target].some(anchor=>sameWorkObject(anchor,row.target) &&
+    !!row.target?.revision && (!anchor?.revision || anchor.revision>row.target.revision));
+  const syncHint = (reason:ReturnType<typeof draftSync>) => {
+    if (reason==="behind") return t("页面仍是旧修订，请刷新页面后继续。","Refresh the page to load the latest revision.");
+    if (reason==="loading") return t("正在等待页面取得草稿修订。","Waiting for the saved draft revision.");
+    if (reason==="dirty") return t("请先核对并保存页面上的修改。","Review and save local edits first.");
+    if (reason==="review") return t("修订已变化。请核对保留的内容，再选择处理当前修订。","Revision changed. Review retained input before selecting the current revision.");
+    return "";
+  };
   const issueLabel=(issue:string)=>{
     const [code,path]=issue.split(":");
     const label:Record<string,string>={outside_scope:t("超出本次范围","Outside scope"),page_scope_unknown:t("请打开需要修改的页面","Open the intended page"),
       unresolved_placeholder:t("缺少必要内容","Required value missing"),runtime_input_in_name:t("请确认是否需要保留样例参数","Confirm whether this sample input belongs here"),
       review_default:t("建议核对默认内容","Consider reviewing the default"),
       keep_value_required:t("此字段要求保持原值","Keep the original value"),
+      summary_scope_missing:t("请核对英文说明是否包含中英文名称和中文说明中的范围限制","Check that the English description includes the scope stated in both titles and the Chinese description"),
       question_as_name:t("名称采用问句，可考虑改为描述性名称","Consider a descriptive name instead of a question"),not_addressed:t("尚未核对","Not checked"),
       separate_action_required:t("请在专用入口完成修改","Use the dedicated control"),separate_suggestion_missing:t("尚缺建议","Recommendation missing"),
       requested_value_mismatch:t("未按指定值修改","Requested value not matched"),inspection_only:t("本次仅检查","Inspection only"),
@@ -264,10 +304,14 @@ export default function WorkAssistant({locale, apiBase}: {locale:Locale;apiBase:
       resume?t("继续原任务","Continue the original task"):source?.canSaveIncomplete?t("存为待完善草稿","Save unfinished draft"):source ? (zh?"保存这次已验证的候选修订":"Save this validated candidate revision") :
       [curr.text.trim(), ...(draft?.items || []).map(n => n.label+" ("+n.path+") · "+n.comment)].filter(Boolean).join("\n");
     if (imageBusy || !msg || curr.pending || unread || reading || posting.current || turnsRef.current.some(active))return;
-    const context=curr.reference || currentWorkPage(), target=recheck ? currentWorkPage() : source?.target || curr.target || context;
-    if(recheck && !sameWorkObject(source?.target,target))return;
+    const current=currentWorkPage();
     const guard=describeWorkPage();
-    if(source && !resume && sameWorkObject(source.target,currentWorkPage()) && guard.hasLocalChanges){
+    const reason=syncState(curr,current,guard.hasLocalChanges);
+    if (!source && syncHint(reason)) {setNotice(syncHint(reason));return;}
+    if (source && !recheck && stale(source)) {setNotice(syncHint("review")); return;}
+    const context=curr.reference || current, target=recheck ? current : source?.target || (reason==="advance" ? current : curr.target) || context;
+    if(recheck && !sameWorkObject(source?.target,target))return;
+    if(source && sameWorkObject(source.target,current) && ((!recheck && !sameWorkRevision(source.target,current)) || guard.hasLocalChanges)){
       setNotice(t("页面有未保存的输入，请先核对。","Check unsaved edits before saving."));
       return;
     }
@@ -365,6 +409,11 @@ export default function WorkAssistant({locale, apiBase}: {locale:Locale;apiBase:
   const supplementTarget=turns.find(row=>active(row) && row.canSteer && row.target);
   const canAdd=!!supplementTarget && !pendingNotes && !screenshots.length && !annotation && !selected && !local.reference && !includeLocal && !local.pending;
   const issueReason=(code?:string)=>code==="work_official_source_not_verified" ? t("尚未取得所要求的官方正文。","Required official source not verified.")
+    : code==="work_target_revision_changed" ? t("修订已变化，请刷新对应页面并重新核对。","Revision changed. Refresh the affected page and review again.")
+    : code==="work_edit_account_changed" ? t("原账号或服务站点已变化，请确认账号并重新处理原要求。","The original account or service site changed. Check the account and reprocess the request.")
+    : code==="work_candidate_target_changed" ? t("原任务绑定的草稿或修订已变化，请重新核对。","The original draft or revision has changed. Review the request again.")
+    : code==="work_tool_invalid_arguments" ? t("模型提交的参数格式不符合要求，请核对标出的字段。","Invalid tool arguments. Review the indicated field.")
+    : code==="work_proposal_unavailable" ? t("当时还没有可读取的候选。","No candidate was available at that point.")
     : code==="work_user_request_unread" ? t("尚未读完本次要求。","Request not read in full.")
     : code==="work_supplement_scope_review" ? t("补充要求尚未完成核对，候选未保存。","Additional scope not yet verified. Candidate not saved.")
     : code==="work_supplement_unconfirmed" ? t("尚未确认补充指令是否送达。","Additional instructions not confirmed.")
@@ -414,8 +463,11 @@ export default function WorkAssistant({locale, apiBase}: {locale:Locale;apiBase:
     <header><h2 id="work-assistant-title">{t("工作助手","Work assistant")}</h2><button type="button" onClick={()=>put({open:false})}>{t("收起","Close")}</button></header>
     <div className="work-assistant-body">
       <div className="work-assistant-context"><p>{t("当前页面：","Page: ")}<code>{display(page)}</code></p><p>{t("本轮工作对象：","Work target: ")}<code>{display(local.target || page)}</code></p>
-        {page && local.target && (!sameWorkObject(local.target,page) || page.revision!==local.target.revision) && <div><button type="button" disabled={busy} onClick={()=>put({reference:page})}>{t("引用当前页","Reference this page")}</button>
-          <button type="button" disabled={busy} onClick={()=>put({target:page,reference:undefined})}>{t("改为处理当前页","Work on this page instead")}</button></div>}</div>
+        {syncHint(sync) && <p role="status">{syncHint(sync)}</p>}
+        {page && local.target && !sameWorkObject(local.target,page) && <div><button type="button" disabled={busy} onClick={()=>put({reference:page})}>{t("引用当前页","Reference this page")}</button>
+          <button type="button" disabled={busy || sync==="loading"} onClick={()=>put({target:page,reference:undefined})}>{t("改为处理当前页","Work on this page instead")}</button></div>}
+        {sync==="review" && <button type="button" disabled={busy || reading || unread || !!notes?.items.length || notes?.editing}
+          onClick={()=>{put({target:page,reference:undefined});setNotice("");}}>{t("核对后处理当前修订","Use current revision after review")}</button>}</div>
       {turns.map((row,index)=><article key={row.turnId} className="work-assistant-turn"><strong>{row.message}</strong><small>{status(row)} · {display(row.target)}</small>
         {row.provider && <small>{row.provider} · {row.model || "—"}{row.framework ? " · "+t("原生任务","Native task") : row.stepCount ? " · "+t("已执行步骤 ","Steps ")+row.stepCount : ""}</small>}
         {!row.framework && row.dispatching && <small>{active(row)?t("本次派发：","Dispatch: "):t("最后派发的步骤：","Last dispatched step: ")}{row.dispatching.step} · {row.dispatching.provider} · {row.dispatching.model}</small>}
@@ -476,7 +528,7 @@ export default function WorkAssistant({locale, apiBase}: {locale:Locale;apiBase:
         {row.pendingCandidate && !row.candidate && <details><summary>{row.canSaveIncomplete?t("待完善候选 · 查看修改","Unfinished draft · view changes"):t("保留的候选 · 尚不可保存","Retained candidate · not ready to save")}</summary><pre>{detailText(row.pendingCandidate.changes)}</pre></details>}
         {row.canSaveIncomplete && row.pendingCandidate && !receipts.has(row.turnId) && row.status==="completed" &&
           <div><p>{t("本次要求未完成。保存进度不代表已通过验证。","This request is incomplete. Saving progress does not validate it.")}</p>
-          <button type="button" disabled={busy || unread || !sameWorkObject(row.target,page)} onClick={()=>void send(row)}>{t("存为待完善草稿","Save unfinished draft")}</button></div>}
+          <button type="button" disabled={busy || unread || stale(row) || !sameWorkObject(row.target,page)} onClick={()=>void send(row)}>{t("存为待完善草稿","Save unfinished draft")}</button></div>}
         {row.usage && <details><summary>{t("执行详情","Execution details")}</summary>
           <p>{row.framework?t("SDK 任务","SDK runs"):t("模型调用","Calls")} {row.usage.calls} · {t("工具调用","Tool calls")} {row.usage.tools}
             {row.usage.elapsedMs!=null && <> · {t("总耗时","Elapsed")} {(row.usage.elapsedMs/1000).toFixed(1)} s</>}</p>
@@ -519,7 +571,12 @@ export default function WorkAssistant({locale, apiBase}: {locale:Locale;apiBase:
         {row.repeatBlocker ? <p role="alert">{row.repeatBlocker.stage==="editing" ? t("同一修改连续两次失败，内容和错误都未改变。请调整修改内容。","The same edit failed twice with the same error. Revise the edit.") : t("相同内容和检查连续两次失败，请根据下方原因调整后再验证。","The same verification failed twice on unchanged content. Address the cause below before checking again.")}</p> : row.error && <p role="alert">{feedbackContextFailureText(row.error,locale,row.contextDiagnostic) || issueReason(row.error)}</p>}
         {(row.failedAtStage || row.interruptedAtStage) && <small>{t("停止时的阶段：","Stage when stopped: ")}{stage((row.failedAtStage || row.interruptedAtStage)!)}</small>}
         {row.progress==="waiting_for_default" && <p role="status">{t("当前默认运行环境不可用，已保留工作现场。修正设置后可继续。","The current default is unavailable. Your checkpoint is retained; correct the settings to continue.")}</p>}
-        {row.resumable && !turns.slice(index+1).some(x=>x.resumeTurnId===row.turnId || sameWorkObject(x.target,row.target)) && <button type="button" disabled={busy || unread} onClick={()=>void send(row,true)}>{t("从检查点继续","Continue from checkpoint")}</button>}
+        {row.revisionConflict && <p>{row.revisionConflict.role==="reference"?t("引用对象","Reference"):t("工作对象","Work target")} · {row.revisionConflict.requested} → {row.revisionConflict.actual}</p>}
+        {row.resumable && !turns.slice(index+1).some(x=>x.resumeTurnId===row.turnId || sameWorkObject(x.target,row.target)) && <button type="button" disabled={busy || unread || stale(row)} onClick={()=>void send(row,true)}>{t("从检查点继续","Continue from checkpoint")}</button>}
+        {row.message && !row.applied && !receipts.has(row.turnId) && sameWorkObject(row.target,page) &&
+          (row.editIssue || row.revisionConflict || (stale(row) && (row.candidate || row.resumable))) &&
+          <button type="button" disabled={busy || unread || !!local.text || anchored || !!local.reference || pageDirty || !page?.revision || sync==="behind"}
+            onClick={()=>{put({target:page,text:row.message});setNotice("");input.current?.focus();}}>{t("重新处理（先核对原要求）","Review original request again")}</button>}
         {!!row.investigationNotes?.length && <details><summary>{t("调查记录","Investigation log")} ({row.investigationNotes.length})</summary>
           <ul>{row.investigationNotes.map((entry,i)=><li key={i}>{entry.tool} · {issueReason(entry.error)} · {entry.source}</li>)}</ul></details>}
         {row.firstIssue && (row.status!=="completed" || row.lastIssue?.unresolved || row.editOutcome==="unresolved" || row.editOutcome==="verification_incomplete") && <details><summary>{t("首个失败检查","First failed check")} · {row.firstIssue.basis==="saved_revision"?t("原修订","Saved revision"):row.firstIssue.basis==="candidate"?t("候选","Candidate"):t("工作工具","Work tool")}</summary><p>{row.firstIssue.error} · {row.firstIssue.source}</p><Values value={row.firstIssue.validation} zh={zh}/></details>}
@@ -528,13 +585,14 @@ export default function WorkAssistant({locale, apiBase}: {locale:Locale;apiBase:
           <p>{row.engineeringCandidate.test ? row.engineeringCandidate.test.runner+" · exit "+row.engineeringCandidate.test.exit_code : t("此版本还没有关联测试结果。","No test result for this version.")}</p></details>}
         {row.lastIssue && (row.lastIssue.unresolved || ["failed","interrupted"].includes(row.status)) && <div role="alert"><strong>{t("尚未解决的问题","Unresolved issue")}</strong>
           <p>{row.lastIssue.tool==="prepare" ? issueReason(row.lastIssue.error) : [row.lastIssue.tool,issueReason(row.lastIssue.error)].filter(Boolean).join(" · ")}</p>
+          {!!row.lastIssue.field?.length && <code>{row.lastIssue.field.join(" · ")}</code>}
           {row.lastIssue.validation!=null && <details><summary>{t("技术详情","Technical details")}</summary><code>{row.lastIssue.error}</code><Values value={row.lastIssue.validation} zh={zh}/></details>}</div>}
         {row.references?.length ? <details><summary>{t("依据与出处","Sources")} ({row.references.length})</summary><ul>{row.references.map((ref,i)=><li key={i}>{ref.readStatus && <small>{ref.readStatus==="body"?t("已取得正文","Body received"):ref.readStatus==="opened"?t("已打开，正文未核实","Opened · unverified"):t("搜索命中","Search hit")} · </small>}{secureLink(ref.url,false,locale) ? <a href={secureLink(ref.url,false,locale)} target="_blank" rel="noopener noreferrer">{ref.label || ref.ref}</a> : <button type="button" onClick={()=>void sourceRead(row,i)}>{ref.label || ref.ref}</button>}{sources[row.turnId+":"+i] && <pre>{sources[row.turnId+":"+i]}</pre>}</li>)}</ul></details>:null}
         {row.candidate && <div><strong>{t("候选修订","Candidate revision")}</strong>
           {!row.applied && !receipts.has(row.turnId) && <p>{t("草稿可保存，尚未发布。","Ready to save as a draft, not published.")}</p>}
           <p>{row.candidate.summary}</p><details><summary>{t("查看差异与验证","View changes and checks")}</summary>
           <h4>{t("修改差异","Changes")}</h4><Values value={row.candidate.changes} zh={zh}/><h4>{t("离线验证","Offline checks")}</h4><Values value={row.candidate.validation} zh={zh}/></details>
-          {!row.applied && !receipts.has(row.turnId) && row.status==="completed" && <button type="button" disabled={busy || unread} onClick={()=>void send(row)}>{t("保存修订","Save revision")}</button>}</div>}
+          {!row.applied && !receipts.has(row.turnId) && row.status==="completed" && <button type="button" disabled={busy || unread || stale(row)} onClick={()=>void send(row)}>{t("保存修订","Save revision")}</button>}</div>}
         {row.remainingIssues?.length ? <details><summary>{t("待完善事项","Outstanding items")}</summary><ul>{row.remainingIssues.map((item,i)=><li key={i}>{item.startsWith("unmapped_input:")?t("尚未核对条件是否生效：","Filter not verified: ")+item.split(":")[1]:item}</li>)}</ul></details>:null}
         {row.applied && row.readback && <small>{row.readback==="matched" ? t("已读回该修订，修改字段与候选一致。","Saved fields match the verified candidate.") : row.readback==="mismatch" ? t("保存回执已收到，但读回字段不同，请核对修订。","Saved, but the fields differ. Review the revision.") : t("已保存，暂时无法核对字段。","Saved; field comparison unavailable.")}</small>}
         {row.applied && <p role="status">{row.savedIncomplete?t("待完善草稿已保存，仍有未解决事项。","Unfinished draft saved. Open items remain."):t("已保存修订，尚未发布。","Revision saved, not published.")}{row.resultRevision!=null && <> · {t("修订","Revision")} {row.resultRevision}</>}</p>}

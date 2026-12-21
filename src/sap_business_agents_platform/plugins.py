@@ -138,21 +138,43 @@ class PluginManager:
         *,
         preferred_plugins: dict[str, str] | None = None,
         runtime_enabled: dict[str, bool] | None = None,
+        platform_version: str | None = None,
     ) -> None:
         self.manifest_root = manifest_root
         self.state_path = state_path
         self.defaults = {item.plugin_id: item for item in defaults}
         self.preferred_plugins = dict(preferred_plugins or {})
         self.runtime_enabled = dict(runtime_enabled or {})
+        self.platform_version = platform_version
         self._registrations: dict[str, PluginRegistration] = {}
         self._providers: dict[str, PluginProvider] = {}
         self._lock = RLock()
         self._startup_health: dict[str, asyncio.Task[None]] = {}
         self._usage_guards: dict[str, Callable[[], bool]] = {}
+        self._inflight: dict[str, int] = {}
         self._packages = PackageCatalog(state_path.parent)
         self._state: dict[str, Any] = {"schema_version": 2, "enabled": {}, "installations": {}, "migrated": []}
         self._state_error: PluginError | None = None
         self.rescan()
+
+    extension_timeout = 10.0
+
+    async def _extension_call(self, method, *args, **kwargs):
+        async def call():
+            value = (method(*args, **kwargs) if inspect.iscoroutinefunction(method)
+                     else await asyncio.to_thread(method, *args, **kwargs))
+            return await value if inspect.isawaitable(value) else value
+        return await asyncio.wait_for(call(), self.extension_timeout)
+
+    async def _stop_extension(self, registration):
+        if registration.manifest.plugin_id in self.runtime_enabled:
+            return
+        close = getattr(registration.provider, "close", None)
+        if close:
+            try:
+                await self._extension_call(close)
+            except Exception:
+                registration.error = {"code": "plugin_shutdown_failed", "message": "Extension shutdown failed."}
 
     def bind_provider(self, plugin_id: str, provider: PluginProvider) -> None:
         with self._lock:
@@ -188,6 +210,8 @@ class PluginManager:
                 try:
                     payload = json.loads(path.read_text(encoding="utf-8"))
                     manifest = PluginManifest.model_validate(payload)
+                    if manifest.plugin_id in {"quality-eval", "mail.v1", "platform-mail"}:
+                        raise ValueError("Reserved platform capability")
                     if manifest.plugin_id in MANAGED_PLUGIN_IDS:
                         raise ValueError("Managed plugins require an approved installed package")
                     if manifest.plugin_id in self.runtime_enabled and manifest != self.defaults.get(manifest.plugin_id):
@@ -228,6 +252,8 @@ class PluginManager:
             if plugin_id in package_errors:
                 enabled = False
             manifest = original.model_copy(update={"enabled": enabled})
+            if self.platform_version and plugin_id in self.runtime_enabled:
+                manifest = manifest.model_copy(update={"version": self.platform_version})
             prior = previous.get(plugin_id)
             provider = self._providers.get(plugin_id) or (prior.provider if prior else None)
             if plugin_id in package_errors:
@@ -311,10 +337,12 @@ class PluginManager:
     async def stop(self) -> None:
         await self._cancel_startup_health()
         with self._lock:
-            for registration in self._registrations.values():
+            active = [r for r in self._registrations.values() if r.manifest.enabled]
+            for registration in active:
                 if registration.manifest.enabled:
                     registration.status = PluginStatus.stopped
                     registration.health_generation += 1
+        await asyncio.gather(*(self._stop_extension(r) for r in active))
 
     async def health(self, plugin_id: str) -> dict[str, Any]:
         return await self._check_health(plugin_id)
@@ -329,8 +357,8 @@ class PluginManager:
             registration = self._get(plugin_id)
             if not registration.manifest.enabled:
                 return {"ok": False, "code": "plugin_disabled"}
-            if plugin_id in MANAGED_PLUGIN_IDS:
-                self.package_defaults(plugin_id)
+            if plugin_id in MANAGED_PLUGIN_IDS and not self.is_enabled(plugin_id):
+                return {"ok": False, "error": registration.error}
             provider = registration.provider
             if provider is None:
                 registration.status = PluginStatus.failed
@@ -344,7 +372,10 @@ class PluginManager:
             registration.health_generation += 1
             generation = registration.health_generation
         try:
-            result = await provider.health()
+            if plugin_id in self.runtime_enabled:
+                result = await provider.health()
+            else:
+                result = await self._extension_call(provider.health)
             if not isinstance(result, dict):
                 raise TypeError("health check did not return an object")
             error = None
@@ -352,8 +383,8 @@ class PluginManager:
         except Exception as exc:
             status = PluginStatus.failed
             error = {
-                "code": str(getattr(exc, "code", "plugin_health_failed")),
-                "message": str(exc),
+                "code": "plugin_health_timeout" if isinstance(exc, TimeoutError) else str(getattr(exc, "code", "plugin_health_failed")),
+                "message": str(exc) if plugin_id in self.runtime_enabled else "Extension health check failed.",
             }
             result = {"ok": False, "error": error}
         with self._lock:
@@ -371,7 +402,10 @@ class PluginManager:
             registration = self._get(plugin_id)
             if plugin_id in self.runtime_enabled and enabled != self.runtime_enabled[plugin_id]:
                 raise PluginError("Core plugin state is required by the platform", code="plugin_protected")
-            if registration.manifest.enabled != enabled and self._busy(plugin_id):
+            if plugin_id in self.runtime_enabled:
+                return self._public(registration)
+            changed = registration.manifest.enabled != enabled
+            if changed and (self._busy(plugin_id) if enabled else self._external_busy(plugin_id)):
                 raise PluginError("The plugin has active tasks", code="plugin_busy")
             if enabled and plugin_id in MANAGED_PLUGIN_IDS:
                 self.configuration(plugin_id)
@@ -384,6 +418,8 @@ class PluginManager:
             registration.health_generation += 1
         if enabled:
             await self.health(plugin_id)
+        elif changed and plugin_id not in self._inflight:
+            await self._stop_extension(registration)
         return self.get(plugin_id)
 
     def list(self) -> list[dict[str, Any]]:
@@ -396,6 +432,9 @@ class PluginManager:
         self._usage_guards[plugin_id] = callback
 
     def _busy(self, plugin_id: str) -> bool:
+        return bool(self._inflight.get(plugin_id)) or self._external_busy(plugin_id)
+
+    def _external_busy(self, plugin_id: str) -> bool:
         callback = self._usage_guards.get(plugin_id)
         return bool(callback()) if callback is not None else False
 
@@ -656,8 +695,33 @@ class PluginManager:
                 f"Plugin {binding.manifest.plugin_id} declares but does not implement {operation}.",
                 code="plugin_contract_violation",
             )
-        result = method(*args, **kwargs)
-        return await result if inspect.isawaitable(result) else result
+        plugin_id = binding.manifest.plugin_id
+        if plugin_id in self.runtime_enabled:
+            result = method(*args, **kwargs)
+            return await result if inspect.isawaitable(result) else result
+        with self._lock:
+            registration = self._get(plugin_id)
+            if not registration.manifest.enabled or registration.provider is not binding.provider:
+                raise PluginError("Extension is no longer active.", code="plugin_disabled")
+            generation = registration.health_generation
+            self._inflight[plugin_id] = self._inflight.get(plugin_id, 0) + 1
+        try:
+            return await self._extension_call(method, *args, **kwargs)
+        except Exception as exc:
+            code = "plugin_execution_timeout" if isinstance(exc, TimeoutError) else "plugin_execution_failed"
+            with self._lock:
+                if registration.health_generation == generation:
+                    registration.status = PluginStatus.failed
+                    registration.error = {"code": code, "message": "Extension operation failed."}
+            raise PluginError("Extension operation failed.", code=code) from exc
+        finally:
+            with self._lock:
+                self._inflight[plugin_id] -= 1
+                if not self._inflight[plugin_id]:
+                    del self._inflight[plugin_id]
+                draining = plugin_id not in self._inflight and not self._get(plugin_id).manifest.enabled
+            if draining:
+                await self._stop_extension(registration)
 
     def invoke_sync(
         self, capability: str, operation: str, *args: Any, **kwargs: Any

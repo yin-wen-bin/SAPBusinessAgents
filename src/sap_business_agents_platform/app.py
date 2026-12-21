@@ -173,6 +173,10 @@ class PluginEnableUpdate(BaseModel):
     enabled: bool
 
 
+class ConnectionEnableUpdate(PluginEnableUpdate):
+    impact_digest: str | None = None
+
+
 class RuntimeDefaultUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     provider_id: str
@@ -219,7 +223,7 @@ class IntegrationBindingUpdate(BaseModel):
     native_tool: str
     enabled: bool = False
     expected_schema_hash: str | None = None
-    argument_mapping: dict[str, Any] = Field(default_factory=dict)
+    argument_mapping: dict[str, Any] | None = None
 
 
 class IntegrationSetupDraftCreate(BaseModel):
@@ -460,8 +464,19 @@ def create_app(
             if controller:
                 controller.authentication_service = authentication
     sdk_display = sdk_display_projection(sdk_registry) if hasattr(sdk_registry, "definitions") else None
+    catalog_prewarm = None
+
+    async def prewarm_catalog_views():
+        # Avoid starting two more scans of the same local files while plugin
+        # health checks are still loading those catalogs on a cold start.
+        await asyncio.gather(*(plugin_manager.wait_for_startup_health(plugin)
+                               for plugin in ("business-agent-catalog", "sapskillhub")))
+        health_catalog.view()
+        agent_catalog.get()
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        nonlocal catalog_prewarm
         from .startup_control import has_startup_dispatch_work, startup_phase
         with startup_phase("workbuddy_recovery"):
             if hasattr(sdk_registry, "workbuddy"):
@@ -488,8 +503,7 @@ def create_app(
 
             await plugin_manager.start(startup=True, defer_catalog_health=may_defer_catalog_health)
         with startup_phase("display_prewarm"):
-            health_catalog.view()  # background metadata only; never delay liveness
-            agent_catalog.get()  # display-only catalog prewarm; never authorize execution
+            catalog_prewarm = asyncio.create_task(prewarm_catalog_views())
             if sdk_display:
                 for provider_id in provider_ids:
                     sdk_display.get(provider_id)
@@ -511,6 +525,8 @@ def create_app(
         finally:
             await drafts.stop_creations()
             await work_assistant.stop()
+            catalog_prewarm.cancel()
+            await asyncio.gather(catalog_prewarm, return_exceptions=True)
             health_catalog.close()
             agent_catalog.close()
             if sdk_display:
@@ -578,7 +594,15 @@ def create_app(
 
     @app.middleware("http")
     async def trace_runtime_admission(request: Request, call_next):
-        if request.method in {"POST", "PUT"} and request.url.path.startswith("/api/authoring/workflows"):
+        path = request.url.path
+        needs_workflows = (
+            (request.method in {"POST", "PUT"} and path.startswith("/api/authoring/workflows"))
+            or path in {"/api/plugins/mail/state", "/api/plugins/catalog", "/api/plugins/catalog/refresh"}
+            or (path == "/api/plugins/connections" and "include_bindings" in request.query_params)
+            or (path.startswith("/api/plugins/connections/") and path.endswith("/enabled"))
+            or path.startswith("/api/plugins/mail/accounts/")
+        )
+        if needs_workflows:
             await plugin_manager.wait_for_startup_health("business-agent-catalog")
         if request.method != 'POST' or request.url.path != '/api/runs':
             return await call_next(request)
@@ -625,11 +649,12 @@ def create_app(
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
         from .startup_control import startup_projection
-        catalog = health_catalog.view()
+        catalog = health_catalog.view(refresh=catalog_prewarm is None or catalog_prewarm.done())
         default_runtime_id = str(
             getattr(sdk_registry, "default_provider_id", "codex")
         )
         sap_read_plugin = plugin_manager.get(selected_plugin_id)
+        plugins = plugin_manager.list()
         sap_read_status = sap_read_plugin.get("health") or {
             "ok": False,
             "error": {"code": "health_not_run", "message": "Provider health check has not run."},
@@ -668,9 +693,9 @@ def create_app(
             "catalog_status": catalog["status_refresh"],
             "catalog_timings_ms": catalog.get("timings_ms"),
             "plugins": {
-                "total": len(plugin_manager.list()),
+                "total": len(plugins),
                 "ready": sum(
-                    item["status"] == "ready" for item in plugin_manager.list()
+                    item["status"] == "ready" for item in plugins
                 ),
             },
         }
@@ -792,10 +817,17 @@ def create_app(
         except IntegrationError as exc:
             raise _integration_http_error(exc) from exc
 
+    def connection_result(result: dict[str, Any], capability: str | None) -> dict[str, Any]:
+        """Mail screens need connection identity and authorization, never sibling SDK tools."""
+        if capability != "mail.v1" or not result.get("connection"):
+            return result
+        connection = {k: v for k, v in result["connection"].items() if k != "metadata"}
+        return {**result, "connection": connection}
+
     @app.post("/api/plugins/setup-drafts/{setup_id}/commit")
-    async def commit_plugin_setup_draft(setup_id: str) -> dict[str, Any]:
+    async def commit_plugin_setup_draft(setup_id: str, capability: str | None = None) -> dict[str, Any]:
         try:
-            return await integrations.commit_setup_draft(setup_id)
+            return connection_result(await integrations.commit_setup_draft(setup_id), capability)
         except IntegrationError as exc:
             raise _integration_http_error(exc) from exc
 
@@ -815,6 +847,7 @@ def create_app(
                 status=status,
                 capability=capability,
             )
+            await require_agent_catalog()
             reference_counts = _integration_workflow_reference_counts(
                 workflows.list()
             )
@@ -837,9 +870,12 @@ def create_app(
             raise _integration_http_error(exc) from exc
 
     @app.post("/api/plugins/catalog/refresh")
-    async def refresh_plugin_catalog() -> dict[str, Any]:
+    async def refresh_plugin_catalog(
+        capability: str | None = None, runtime_provider_id: str | None = None,
+    ) -> dict[str, Any]:
         try:
-            items = await integrations.list_catalog(force_refresh=True)
+            items = await integrations.list_catalog(force_refresh=True, capability=capability, provider_id=runtime_provider_id)
+            await require_agent_catalog()
             reference_counts = _integration_workflow_reference_counts(
                 workflows.list()
             )
@@ -858,41 +894,71 @@ def create_app(
         return {"items": items, "total": len(items)}
 
     @app.get("/api/plugins/connections")
-    def list_plugin_connections() -> dict[str, Any]:
-        items = integrations.state.list_connections()
-        return {"items": items, "total": len(items)}
+    def list_plugin_connections(
+        capability: str | None = None, include_bindings: bool = False,
+    ) -> dict[str, Any]:
+        if capability == "mail.v1":
+            service = integrations.mail.status(initialize=True)
+            items = integrations.mail_connections(include_bindings)
+            if not service["available"]:
+                for item in items:
+                    item.update(ready=False, callable=False)
+            if include_bindings:
+                counts = _integration_workflow_reference_counts(workflows.list())
+                for item in items:
+                    item["workflow_reference_count"] = counts.get(item["connection_id"], 0)
+        elif capability:
+            items = []
+        else:
+            items = integrations.state.list_connections()
+            if include_bindings:
+                groups: dict[str, list] = {}
+                for binding in integrations.state.list_bindings():
+                    groups.setdefault(binding["connection_id"], []).append(binding)
+                for item in items:
+                    item["bindings"] = groups.get(item["connection_id"], [])
+        return {"items": items, "total": len(items), **({"service": service} if capability == "mail.v1" else {})}
 
     @app.post("/api/plugins/catalog/{catalog_id}/connect")
-    async def connect_plugin_catalog_item(catalog_id: str) -> dict[str, Any]:
+    async def connect_plugin_catalog_item(catalog_id: str, capability: str | None = None) -> dict[str, Any]:
         try:
-            return await integrations.connect(catalog_id)
+            return connection_result(await integrations.connect(catalog_id), capability)
         except IntegrationError as exc:
             raise _integration_http_error(exc) from exc
 
     @app.post("/api/plugins/connections/{connection_id}/refresh")
-    async def refresh_plugin_connection(connection_id: str) -> dict[str, Any]:
+    async def refresh_plugin_connection(connection_id: str, capability: str | None = None) -> dict[str, Any]:
         try:
-            return {"connection": await integrations.refresh_connection(connection_id)}
+            return connection_result({"connection": await integrations.refresh_connection(connection_id)}, capability)
         except IntegrationError as exc:
             raise _integration_http_error(exc) from exc
 
     @app.post("/api/plugins/connections/{connection_id}/authenticate")
-    async def authenticate_plugin_connection(connection_id: str) -> dict[str, Any]:
+    async def authenticate_plugin_connection(connection_id: str, capability: str | None = None) -> dict[str, Any]:
         try:
-            return await integrations.authenticate_connection(connection_id)
+            return connection_result(await integrations.authenticate_connection(connection_id), capability)
         except IntegrationError as exc:
             raise _integration_http_error(exc) from exc
 
     @app.put("/api/plugins/connections/{connection_id}/enabled")
     async def set_plugin_connection_enabled(
-        connection_id: str, payload: PluginEnableUpdate
+        request: Request, connection_id: str, payload: ConnectionEnableUpdate, capability: str | None = None,
     ) -> dict[str, Any]:
+        require_plugin_request(request, settings)
         try:
-            return {
-                "connection": await integrations.set_connection_enabled(
-                    connection_id, payload.enabled
-                )
-            }
+            connection = integrations.state.get_connection(connection_id)
+            if connection["backend_id"] == integrations.mail.backend_id:
+                raise denied("mail_managed_account")
+            # A missing or misleading query parameter cannot exempt a compatibility account.
+            is_mail = any(item["connection_id"] == connection_id for item in integrations.mail_connections())
+            if capability == "mail.v1" or is_mail:
+                _require_local_artifact_request(request, request.headers.get("X-SAPBA-CSRF", ""))
+                if not is_mail:
+                    raise denied("mail_connection_required")
+                if not payload.enabled and payload.impact_digest != integrations.mail.impact(workflows, store, connection_id)["digest"]:
+                    raise denied("mail_confirm_impact")
+            connection = await integrations.set_connection_enabled(connection_id, payload.enabled)
+            return connection_result({"connection": connection}, capability)
         except IntegrationError as exc:
             raise _integration_http_error(exc) from exc
 
@@ -929,12 +995,66 @@ def create_app(
         except IntegrationError as exc:
             raise _integration_http_error(exc) from exc
 
+    import getpass
+    from .mail_control import denied
+
+    def register_mail():
+        from . import mail_routes
+        mail_routes.register(app, integrations,
+                             lambda request, csrf: _require_local_artifact_request(request, csrf),
+                             store, coordinator, workflows, workflow_drafts, workflow_management, _integration_http_error)
+        integrations.mail.route_error = False
+        return mail_routes
+
+    mail_routes = None
+    try:
+        mail_routes = register_mail()
+    except Exception:
+        integrations.mail.route_error = True
+
+    @app.get("/api/plugins/mail/state")
+    def mail_state(request: Request, connection_id: str | None = None) -> dict[str, Any]:
+        require_plugin_request(request, settings)
+        return {**integrations.mail.status(initialize=True),
+                "impact": integrations.mail.impact(workflows, store, connection_id)}
+
+    @app.put("/api/plugins/mail/state")
+    async def update_mail_state(request: Request) -> dict[str, Any]:
+        nonlocal mail_routes
+        require_plugin_request(request, settings)
+        _require_local_artifact_request(request, request.headers.get("X-SAPBA-CSRF", ""))
+        try:
+            data = await request.json()
+            if not isinstance(data, dict):
+                raise ValueError
+            def confirm():
+                if data.get("impact_digest") != integrations.mail.impact(workflows, store)["digest"]:
+                    raise denied("mail_confirm_impact")
+            if mail_routes is None and data.get("enabled") is True:
+                try:
+                    mail_routes = register_mail()
+                except Exception:
+                    raise denied("mail_routes_unavailable") from None
+            return integrations.mail.switch(data.get("enabled"), data.get("revision"), confirm=confirm)
+        except IntegrationError as exc:
+            raise _integration_http_error(exc) from exc
+        except ValueError:
+            raise HTTPException(422, {"code": "mail_configuration_invalid"}) from None
+
+    def verify_mail_run(*args, **kwargs):
+        if mail_routes is None:
+            raise HTTPException(409, {"code": "mail_routes_unavailable"})
+        mail_routes.verify_run(*args, **kwargs)
+
     @app.post("/api/runs/{run_id}/integration-actions", status_code=201)
     def create_integration_action(
-        run_id: str, payload: IntegrationMailActionCreate
+        run_id: str, payload: IntegrationMailActionCreate, request: Request
     ) -> dict[str, Any]:
         try:
-            store.get_run(run_id)
+            _require_local_artifact_request(request, request.headers.get("X-SAPBA-CSRF", ""))
+            verify_mail_run(store, run_id, coordinator)
+            if payload.binding_id or payload.connection_id:
+                raise HTTPException(403, {"code": "mail_workflow_action_required"})
             action = integrations.create_mail_draft(
                 run_id,
                 payload.draft,
@@ -951,9 +1071,13 @@ def create_app(
     @app.get("/api/runs/{run_id}/integration-actions")
     def list_integration_actions(run_id: str) -> dict[str, Any]:
         try:
-            store.get_run(run_id)
+            verify_mail_run(store, run_id, coordinator)
             items = integrations.state.list_actions(run_id)
-            return {"items": items, "total": len(items)}
+            for item in items:
+                if item.get("connection_id"):
+                    conn = integrations.state.get_connection(item["connection_id"])
+                    item["sender"] = conn["metadata"].get("address") or conn["display_name"]
+            return {"items": items, "total": len(items), "service": integrations.mail.status()}
         except KeyError as exc:
             raise HTTPException(404, "Run not found") from exc
 
@@ -962,6 +1086,7 @@ def create_app(
         run_id: str,
         action_id: str,
         payload: IntegrationMailActionDecision,
+        request: Request,
         x_sapba_action: str | None = Header(default=None),
     ) -> dict[str, Any]:
         try:
@@ -977,11 +1102,13 @@ def create_app(
                     "Integration action does not belong to this run.",
                     code="integration_action_run_mismatch",
                 )
+            _require_local_artifact_request(request, request.headers.get("X-SAPBA-CSRF", ""))
+            verify_mail_run(store, run_id, coordinator, action, approve=payload.decision == "approve")
             result = await integrations.decide_mail_action(
                 action_id,
                 decision=payload.decision,
                 expected_draft_digest=payload.expected_draft_digest,
-                actor=payload.actor,
+                actor=getpass.getuser(),
             )
             return {"action": result}
         except KeyError as exc:
@@ -1056,8 +1183,10 @@ def create_app(
         plugin_id: str, payload: PluginEnableUpdate, request: Request
     ) -> dict[str, Any]:
         require_plugin_request(request, settings)
-        if not payload.enabled and plugin_id in plugin_manager.defaults and plugin_id not in plugin_manager.runtime_enabled:
-            require_idle(settings)
+        if plugin_id not in plugin_manager.runtime_enabled:
+            from .startup_control import maintenance_pending
+            if maintenance_pending(settings.data_root):
+                raise HTTPException(409, {"code": "plugin_busy"})
         try:
             return await plugin_manager.set_enabled(plugin_id, payload.enabled)
         except PluginError as exc:
@@ -1180,6 +1309,7 @@ def create_app(
 
     @app.post("/api/role-matching/sessions", status_code=202)
     async def create_role_matching_session(payload: RoleMatchingSessionCreate) -> dict[str, Any]:
+        await require_agent_catalog()
         try:
             return await role_matching.create(
                 paths=payload.paths,
@@ -3076,6 +3206,7 @@ def create_app(
         try:
             return workflow_drafts.publish(
                 draft_id,
+                confirm_mail_body=payload.confirm_mail_body,
                 acknowledge_inconclusive=payload.acknowledge_inconclusive,
                 validation_run_id=payload.validation_run_id,
                 validation_report_digest=payload.validation_report_digest,

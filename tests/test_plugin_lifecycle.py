@@ -366,3 +366,75 @@ def test_real_installation_routes(tmp_path, monkeypatch):
     assert client.delete(url+"/installation", headers=headers).status_code == 409
     assert client.put(url+"/enabled", json={"enabled":False}).status_code == 200
     assert not client.delete(url+"/installation", headers=headers).json()["installed"]
+
+
+def test_core_state_is_derived_on_every_scan_without_rewriting_legacy_flags(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from sap_business_agents_platform.read_capabilities import CORE_PLUGIN_IDS
+
+    registry = tmp_path / "registry.json"
+    manifests = tmp_path / "manifests"
+    manifests.mkdir()
+    for manifest in official_plugin_manifests():
+        if manifest.plugin_id in CORE_PLUGIN_IDS:
+            (manifests / (manifest.plugin_id + ".json")).write_text(
+                manifest.model_copy(update={"version": "99.0.0"}).model_dump_json(), "utf-8"
+            )
+    for cycle in range(3):
+        registry.write_text(json.dumps({"enabled": dict.fromkeys(CORE_PLUGIN_IDS, False)}))
+        instance = manager(tmp_path, runtime_enabled=dict.fromkeys(CORE_PLUGIN_IDS, True))
+        before = registry.stat().st_mtime_ns, registry.read_bytes()
+        assert {p["plugin_id"] for p in instance.list() if p["enabled"]} == CORE_PLUGIN_IDS
+        assert all(instance.get(key)["version"] != "99.0.0" for key in CORE_PLUGIN_IDS)
+        def attempt(key):
+            with pytest.raises(PluginError) as rejected:
+                asyncio.run(instance.set_enabled(key, False))
+            assert rejected.value.code == "plugin_protected"
+            assert asyncio.run(instance.set_enabled(key, True))["enabled"]
+
+        with ThreadPoolExecutor(max_workers=5) as workers:
+            tasks = [workers.submit(attempt, key) for key in CORE_PLUGIN_IDS]
+            assert len(instance.rescan()["errors"]) == 4
+            for task in tasks:
+                task.result()
+        assert all(instance.is_enabled(key) for key in CORE_PLUGIN_IDS)
+        assert (registry.stat().st_mtime_ns, registry.read_bytes()) == before
+        install(instance)
+        asyncio.run(instance.set_enabled(PLUGIN, True))
+        asyncio.run(instance.set_enabled(PLUGIN, False))
+        assert all(instance.is_enabled(key) for key in CORE_PLUGIN_IDS)
+
+
+def test_inflight_display_drains_and_keeps_configuration(tmp_path):
+    async def exercise():
+        started, finish = asyncio.Event(), asyncio.Event()
+        instance = manager(tmp_path)
+        class Display(Provider):
+            closed = False
+            async def render(self):
+                snapshot = instance.configuration(PLUGIN)
+                started.set()
+                await finish.wait()
+                assert not self.closed
+                return snapshot
+            async def close(self):
+                self.closed = True
+        provider = Display()
+        instance.bind_provider(PLUGIN, provider)
+        await instance.change_installation(PLUGIN,"install","1.0.0")
+        instance.configure(PLUGIN,"1.0.0",{"refresh_seconds":30})
+        await instance.set_enabled(PLUGIN,True)
+        active = asyncio.create_task(instance.invoke("display.v1","render"))
+        await asyncio.wait_for(started.wait(), 2)
+        assert not (await instance.set_enabled(PLUGIN,False))["enabled"]
+        assert not provider.closed
+        with pytest.raises(PluginError):
+            await instance.invoke("display.v1","render")
+        with pytest.raises(PluginError):
+            await instance.uninstall(PLUGIN)
+        finish.set()
+        value = await active
+        assert provider.closed and value["version"] == "1.0.0"
+        assert value["values"]["refresh_seconds"]==30
+        assert not instance.get(PLUGIN)["busy"]
+    asyncio.run(exercise())

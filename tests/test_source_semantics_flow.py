@@ -68,6 +68,8 @@ def test_shared_native_harness_reaches_actual_metadata_and_query_guard(tmp_path,
     query = 'Inspect company code 1710; do not infer another source.'
     store.create_run('isolated', RunCreate(mode=RunMode.free_query, query=query))
     store.update_run('isolated', status='planning')
+    # This replay driver returns a structured terminal, as in stored protocol 2 sessions.
+    store.update_harness_state('isolated', {'terminal_protocol': 2})
     broker = HarnessToolBroker(settings, store, sap, FakeSkills())
     native_calls = []
     class Driver:

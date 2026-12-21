@@ -166,8 +166,8 @@ class CatalogHealthProjection:
                                "agent_catalog": round((a-locked)*1000,2), "workflow_catalog": round((b-a)*1000,2),
                                "skill_catalog": round((time.perf_counter()-b)*1000,2)}}
 
-    def view(self):
-        return self.cache.get("catalog")
+    def view(self, *, refresh=True):
+        return self.cache.get("catalog", refresh=refresh)
 
     def close(self):
         self.cache.close()

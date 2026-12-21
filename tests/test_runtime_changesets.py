@@ -100,5 +100,5 @@ def test_unapplied_dependency_disables_publishability_even_with_acceptance():
         'workflow': [], 'execution': {'steps': []},
     }}
     result = AgentLifecycleService._validation_summary(service, {'draft_id': 'draft-example', 'status': 'draft'}, package)
-    assert result['publishability'] == {'can_publish': False,
+    assert result['publishability'] == {'can_publish': False, 'minimum_bump': None,
         'blockers': ['agent_acceptance_contract_not_ready', 'runtime_changeset_integration_verification_required']}

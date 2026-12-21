@@ -12,6 +12,12 @@ from .sap_read import EmbeddedODataProvider
 from .skills import SkillRegistry
 
 
+# Only platform composition owns this policy. Standalone registries can use other providers.
+CORE_PLUGIN_IDS = frozenset({
+    "business-agent-catalog", "codex-runtime", "embedded-sap-odata", "sapskillhub",
+})
+
+
 @dataclass
 class ReadCapabilities:
     manager: PluginManager
@@ -21,6 +27,8 @@ class ReadCapabilities:
 
 
 def build_read_capabilities(settings, *, embedded_provider=None, skill_registry=None):
+    from . import __version__
+
     registry = skill_registry or SkillRegistry(settings.skillhub_root, settings.repository_root / "config/skills.json")
     provider = embedded_provider or EmbeddedODataProvider(
         base_url=settings.sap_base_url, username=settings.sap_username, password=settings.sap_password,
@@ -33,7 +41,7 @@ def build_read_capabilities(settings, *, embedded_provider=None, skill_registry=
         normalization_catalog_path=settings.repository_root / "config/sap-value-normalization.json")
     manager = PluginManager(settings.plugin_manifest_root, settings.plugin_state_path, official_plugin_manifests(),
                             preferred_plugins={"sap_read.v2": "embedded-sap-odata"},
-                            runtime_enabled={"embedded-sap-odata": True})
+                            runtime_enabled=dict.fromkeys(CORE_PLUGIN_IDS, True), platform_version=__version__)
     manager.bind_provider("embedded-sap-odata", provider)
     manager.bind_provider("sapskillhub", SkillhubPluginProvider(registry))
     return ReadCapabilities(manager, SapReadCapability(manager), SkillCapability(manager), registry)

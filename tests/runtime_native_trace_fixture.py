@@ -190,6 +190,8 @@ async def trace_operation(operation, monkeypatch, tmp_path):
                 "offline", manifest(), {"company_code": "1710"}, revision=2)
         else:
             assert client.broker_transport == (operation == "acceptance_baseline")
+            # Replay the persisted pre-delivery session represented by the immutable trace.
+            store.update_harness_state("offline", {"terminal_protocol": 2})
             if operation != "free_query":
                 store.update_harness_state("offline", {"acceptance_spec": {
                     "record_fields": ["object_id"], "metric_fields": ["object_count"], "required_assessments": []},

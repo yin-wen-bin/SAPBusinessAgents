@@ -43,7 +43,9 @@ def field(name, key):
     if key == "kind" and name in ("prepare","candidate_check","offline_check"):
         return {"type":"string","enum":["field_equals","rule_output_equals"]}
     if key == "keep":
-        return {"type":"array","items":{"type":"string"},"description":"Reviewed JSON pointers to retain."}
+        return {"type":"array","items":{"type":"string"},"description":"Reviewed JSON pointers to retain. Include /manifest/module and /manifest/slug if reviewed and retained in a full-page Agent edit."}
+    if name == "prepare" and key == "base":
+        return {"type":"string","description":"Omit for a full proposal, including the first call. Only for extending a previous candidate by its exact digest. Never use a revision or an empty string."}
     if key == "recommendations":
         from .work_assistant_goals import SEPARATE
         return {"type":"object","additionalProperties":False,
@@ -78,13 +80,15 @@ def argument_error(problem):
         expected["allowed"] = list(spec.get("properties", {}))
     field = path[0] if path else None
     hints = {
-        "recommendations":"Use separate JSON pointers with raw strings, e.g. {\"/manifest/slug\":\"example-query\"}.",
+        "recommendations":'Use an object of raw strings, e.g. {"/manifest/module":"MM","/manifest/slug":"example-query"}.',
         "keep":"Use an array of reviewed JSON pointers, not values.",
         "checks":"field_equals: kind,path,expected. rule_output_equals additionally needs inputs (Agent only).",
         "edits":"Use op, path and value (omit value for remove). Use [] with keep for review only.",
     }
     return {"ok":False, "code":"work_tool_invalid_arguments","field":path,"rule":problem.validator,
             "actualType":type(problem.instance).__name__, "expected":expected,
+            **({"validation":{"validation_issues":[{"field":field,"code":"work_tool_invalid_arguments"}]}}
+               if field in hints else {}),
             **({"hint":hints[field]} if field in hints else {})}
 
 

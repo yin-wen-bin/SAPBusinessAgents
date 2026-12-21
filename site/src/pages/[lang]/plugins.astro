@@ -16,16 +16,17 @@ const base = import.meta.env.BASE_URL;
 ---
 
 <SiteLayout
-  title={locale === "zh" ? "插件 — SAP Business Agents" : "Plugins — SAP Business Agents"}
-  description={locale === "zh" ? "管理平台插件和工作流邮件连接。" : "Manage platform plugins and workflow mail connections."}
+  title={locale === "zh" ? "插件管理 — SAP Business Agents" : "Plugin management — SAP Business Agents"}
+  description={locale === "zh" ? "管理可扩展插件和邮件连接，检查系统核心插件的健康状态。" : "Manage extensions, mail connections and system core plugin health."}
   locale={locale}
   alternateHref={pluginsPath(base, other)}
 >
   <div class="app-shell">
     <Sidebar locale={locale} counts={moduleCounts()} />
     <main id="main-content" class="main-content runtime-main">
-      <PluginManagerPanel locale={locale} />
-      <PlatformPluginPanel locale={locale} />
+      <PlatformPluginPanel locale={locale}>
+        <PluginManagerPanel locale={locale} />
+      </PlatformPluginPanel>
     </main>
   </div>
 </SiteLayout>

@@ -39,7 +39,9 @@ class StructuredDataTransport(TerminalChecks):
                    'the complete requested JSON object, not a string. No sibling keys, extra '
                    'wrapper or invented fields. Finish with that same native structured result.')
 
-    def __init__(self, schema):
+    def __init__(self, schema, *, edit_feedback=None):
+        self.edit_feedback = edit_feedback
+        self.edit_rejection = None
         self.business = copy.deepcopy(schema)
         inner = copy.deepcopy(schema)
         wire = {"type": "object", "properties": {"data": inner},
@@ -58,6 +60,18 @@ class StructuredDataTransport(TerminalChecks):
         reply = super().check(value, submission_id=submission_id, origin=origin, phase=phase)
         feedback = reply["repair_feedback"]
         feedback["instruction"] = self.instruction
+        # This hook is still inside the original SDK turn. Never reopen a
+        # terminal result or change the schema, tool permissions or deadline.
+        if (self.edit_feedback and feedback["terminal_validated"] and origin == "formatter_hook"
+                and phase == "native_candidate" and not reply["stop"]):
+            if not self.edit_rejection:
+                instruction = self.edit_feedback(value["data"].get("outcome"))
+                if instruction:
+                    self.edit_rejection = (submission_id, instruction)
+            if self.edit_rejection and submission_id == self.edit_rejection[0]:
+                feedback.update(terminal_validated=False, instruction=self.edit_rejection[1] + self.instruction,
+                    validation_issues=[{"code":"work_edit_candidate_missing","path":"/data/outcome","constraint":"required"}])
+                return reply
         if not feedback["terminal_validated"]:
             if not isinstance(value, dict) or set(value) != {"data"} or not isinstance(value["data"], dict):
                 feedback["instruction"] = "Invalid outer object. " + self.instruction
@@ -302,7 +316,7 @@ class WorkBuddySupervisor:
     async def run(self, *, task_id: str | None, snapshot: dict, operation: str,
                   payload: dict, seconds: float, mode: str = "bounded", probe: bool = False,
                   tool_handler: Any = None, emit: Any = None, deadline: float | None = None,
-                  process_cwd: str | None = None, input_resume: dict | None = None) -> dict:
+                  process_cwd: str | None = None, input_resume: dict | None = None, edit_feedback=None) -> dict:
         from .runtime_validation import check_native_call, current_scope
         check_native_call(snapshot, operation, mode, tools=bool(tool_handler or payload.get("tools")))
         validation_scope = current_scope()
@@ -372,7 +386,9 @@ class WorkBuddySupervisor:
                     from .workbuddy_model_probe import DataEnvelopeProbe
                     if DataEnvelopeProbe.matches(release):
                         from .runtime_terminal_contract import VERSION as terminal_version
-                        terminal_checks = data_transport = StructuredDataTransport(payload["output_schema"])
+                        terminal_checks = data_transport = StructuredDataTransport(payload["output_schema"],
+                            edit_feedback=edit_feedback if payload.get("work_options") and
+                            operation == "review_agent_feedback" and mode == "bounded" else None)
                         payload = data_transport.prepare(payload)
                 if task_id in self.cancelled:
                     raise WorkBuddyError('workbuddy_cancelled')

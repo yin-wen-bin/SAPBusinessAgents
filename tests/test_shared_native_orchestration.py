@@ -101,6 +101,9 @@ def test_native_codex_behavior_matches_active_source(operation, monkeypatch, tmp
     # Compare the full normalized SDK requests, native tools, close sequence,
     # and result with an independent, pre-change trace (not today's Schema).
     assert trace_hash(value["trace"]) == ACTIVE["operations"][operation]["trace_sha256"]
+    if operation in {"free_query", "acceptance_baseline", "acceptance_free_query"}:
+        # The capture predates runtime_failure. A successful replay must have none.
+        assert value["result"].pop("runtime_failure") is None
     assert trace_hash(value["result"]) == ACTIVE["operations"][operation]["result_sha256"]
     if operation == "sample_discovery":
         assert value == BEFORE[operation]
@@ -121,6 +124,8 @@ def test_common_harness_stages_schema_and_result_do_not_depend_on_driver(operati
     store = RunStore(settings.database_path)
     store.create_run("offline", RunCreate(mode=RunMode.free_query, query="Inspect supplier"))
     store.update_run("offline", status="planning")
+    # The captured session predates single-submit report delivery.
+    store.update_harness_state("offline", {"terminal_protocol": 2})
     if operation != "free_query":
         store.update_harness_state("offline", {"acceptance_spec": acceptance_spec(operation),
             "acceptance_direct_baseline": operation == "acceptance_baseline"})
@@ -143,7 +148,9 @@ def test_common_harness_stages_schema_and_result_do_not_depend_on_driver(operati
             return RuntimeResult(payload, RuntimeSession(provider, "thread-frozen"), cleanup_complete=True)
     outcome = asyncio.run(run(SimpleNamespace(settings=settings, store=store, broker=broker),
         Driver(), "offline", "Inspect supplier", None, "frozen", "max"))
-    assert trace_hash(normalized(outcome)) == ACTIVE["operations"][operation]["result_sha256"]
+    result = normalized(outcome)
+    assert result.pop("runtime_failure") is None
+    assert trace_hash(result) == ACTIVE["operations"][operation]["result_sha256"]
     assert outcome.status == "inconclusive" and not outcome.business_complete
     assert outcome.presentation is None and "final_report_validation_missing" in outcome.missing_evidence
     assert store.get_harness_state("offline")["turn_count"] == 1

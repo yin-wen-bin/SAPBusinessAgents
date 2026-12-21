@@ -11,7 +11,7 @@ await mkdir(output, { recursive: true });
 const browser = await chromium.launch({ headless: true, channel: "msedge" });
 const results = [];
 try {
-  for (const locale of ["zh", "en"]) for (const width of [1440, 694, 642, 390]) {
+  for (const locale of ["zh", "en"]) for (const width of [1440, 768, 678, 390]) {
     const context = await browser.newContext({ viewport: { width, height: 1000 } });
     const page = await context.newPage();
     const errors = [];
@@ -90,7 +90,8 @@ try {
     await card.locator("[data-plugin-version]").selectOption("1.0.0");
     await action("install").click();
     await action("toggle").waitFor();
-    assert.equal(await page.locator("[data-platform-no-packages]").isVisible(), true);
+    assert.equal(await action("install").count(),0);
+    assert.equal(await card.count(),1);
 
 
     await action("toggle").click();
@@ -98,20 +99,25 @@ try {
     assert.equal(await action("upgrade").isDisabled(), true);
     assert.equal(await action("uninstall").isDisabled(), true);
 
+    await card.locator(".plugin-more summary").click();
     await action("health").click();
     await page.waitForFunction(() => window.pluginFixture.calls.some((call) => call.endpoint.endsWith("/health")));
     await page.waitForFunction(() => !document.querySelector('[data-platform-plugin="fixture-display"] [data-plugin-action="toggle"]').disabled);
     await action("toggle").click();
     await page.waitForFunction(() => document.querySelector('[data-platform-plugin="fixture-display"] [data-plugin-state]')?.dataset.pluginState === "disabled");
+    await card.locator(".plugin-more summary").click();
     await action("upgrade").click();
-    await page.waitForFunction(() => document.querySelector('[data-platform-plugin="fixture-display"] dd')?.textContent === "1.1.0");
+    await page.waitForFunction(() => document.querySelector('[data-platform-plugin="fixture-display"] [data-plugin-current-version]')?.textContent === "1.1.0");
+    await card.locator(".plugin-more summary").click();
     await action("rollback").click();
-    await page.waitForFunction(() => document.querySelector('[data-platform-plugin="fixture-display"] dd')?.textContent === "1.0.0");
+    await page.waitForFunction(() => document.querySelector('[data-platform-plugin="fixture-display"] [data-plugin-current-version]')?.textContent === "1.0.0");
     const togglesBeforeSave = await page.evaluate(() => window.pluginFixture.calls.filter((call) => call.endpoint.endsWith("/enabled")).length);
     await action("configure").press("Enter");
-    await card.locator("textarea").fill('{"mode":"detailed"}');
-    await card.locator("form button").click();
-    await page.waitForFunction(() => window.pluginFixture.settings.mode === "detailed");
+    await page.locator("[data-plugin-drawer] textarea").fill('{"mode":"detailed"}');
+    await page.locator("[data-plugin-drawer] form button").click();
+    await page.waitForFunction(() => window.pluginFixture.settings.mode === "detailed" && !document.querySelector(".plugin-json-form button").disabled);
+    await page.keyboard.press("Escape");
+    await page.locator("[data-plugin-drawer]").waitFor({state:"hidden"});
     assert.equal(await page.evaluate(() => window.pluginFixture.calls.filter((call) => call.endpoint.endsWith("/enabled")).length), togglesBeforeSave);
     assert.equal(await page.evaluate(() => window.pluginFixture.enabled), false);
     await page.evaluate(() => { window.pluginFixture.busy = true; });
@@ -121,10 +127,12 @@ try {
     await page.locator("[data-platform-plugin-rescan]").click();
     await page.waitForFunction(() => !document.querySelector('[data-platform-plugin="fixture-display"] [data-plugin-action="uninstall"]').disabled);
     await page.evaluate(() => { window.pluginFixture.failNext = "plugin_busy"; });
+    await card.locator(".plugin-more summary").click();
     await action("uninstall").click();
     await page.waitForFunction(() => document.querySelector("[data-platform-plugin-status]").textContent.includes("plugin_busy"));
     assert.equal(await page.evaluate(() => window.pluginFixture.installed), true);
     await page.screenshot({ path: path.join(output, `${locale}-${width}-error.png`), fullPage: true });
+    await card.locator(".plugin-more summary").click();
     await action("uninstall").click();
     await action("install").waitFor();
 

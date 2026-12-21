@@ -447,25 +447,7 @@ class RunCoordinator:
                         detail={"agent_ids": inactive_agents},
                     )
             try:
-                integration_ports = {
-                    str(item.get("targetPort") or "")
-                    for item in workflow.get("integrationInputs") or []
-                    if isinstance(item, dict) and item.get("targetPort")
-                }
-                overridden = sorted(integration_ports.intersection(request.input))
-                if overridden:
-                    raise InputValidationError(
-                        "Runtime integration inputs cannot be supplied by the caller.",
-                        code="workflow_integration_input_override",
-                        fields=overridden,
-                        constraint="integration_owned",
-                    )
-                submission_schema = copy.deepcopy(workflow["inputSchema"])
-                submission_schema["required"] = [
-                    item
-                    for item in submission_schema.get("required") or []
-                    if str(item) not in integration_ports
-                ]
+                submission_schema = _submission_schema(workflow, request.input)
                 normalized_input = self.normalizer.normalize_input(
                     request.input, submission_schema
                 )
@@ -859,10 +841,9 @@ class RunCoordinator:
             raise RunExecutionError("Workflow runtime is unavailable.", code="workflow_unavailable")
         validate_workflow(workflow, self.agents, source=f"workflow:{workflow.get('id')}")
         try:
-            input_value = self.normalizer.normalize_input(
-                input_value, workflow["inputSchema"]
-            )
-            _validate_input(input_value, workflow["inputSchema"])
+            schema = _submission_schema(workflow, input_value)
+            input_value = self.normalizer.normalize_input(input_value, schema)
+            _validate_input(input_value, schema)
         except (SapInputNormalizationError, ValueError) as exc:
             raise RunExecutionError(
                 str(exc),
@@ -2920,7 +2901,8 @@ class RunCoordinator:
                 workflow["inputSchema"],
                 error_code="workflow_input_invalid",
             )
-            result.input = workflow_input
+            private_ports = {i["targetPort"] for i in workflow.get("integrationInputs", []) if i.get("includeBody")}
+            result.input = {k: v for k, v in workflow_input.items() if k not in private_ports}
         except (IntegrationError, ValueError) as exc:
             raise RunExecutionError(
                 str(exc),
@@ -3294,6 +3276,10 @@ class RunCoordinator:
         supplied_input: dict[str, Any],
         result: RunResult,
     ) -> dict[str, Any]:
+        if any(item.get("capability") == "mail.v1" for item in
+               [*workflow.get("integrationInputs", []), *workflow.get("outputActions", [])]):
+            if hasattr(self.integrations, "require_mail"):
+                self.integrations.require_mail()
         effective = copy.deepcopy(supplied_input)
         for item in workflow.get("integrationInputs") or []:
             if self.integrations is None:
@@ -3323,10 +3309,32 @@ class RunCoordinator:
                     "binding_id": item["bindingId"],
                 },
             )
+            platform = item.get("integrationBackendId") == "platform-mail"
+            kwargs = {}
+            if platform:
+                if (self.store.get_run(run_id).mode != RunMode.workflow
+                        or result.workflow_revision != workflow_digest(self.store.get_workflow_snapshot(run_id))):
+                    raise IntegrationError("Workflow snapshot changed.", code="mail_workflow_required")
+                kwargs["approval_context"] = {"workflow_run_id": run_id}
             native_result = await self.integrations.invoke_binding(
-                str(item["bindingId"]), arguments
+                str(item["bindingId"]), arguments, **kwargs
             )
             normalized = handler.normalize_input(str(item["operation"]), native_result)
+            if platform and item["operation"] == "read":
+                body = native_result.get("body", "")
+                if isinstance(body, dict):
+                    body = body.get("content", "")
+                if body:
+                    normalized.update(content_summary=body[:500], content_digest=_stable_json_digest(body))
+                    if item.get("includeBody") is True:
+                        normalized["body"] = body
+                    if item.get("extractPurchaseOrder") is True:
+                        match = re.search(r"(?<!\d)45\d{8}(?!\d)", body)
+                        if match:
+                            normalized["purchase_order"] = match[0]
+                            normalized["purchase_orders"] = list(dict.fromkeys(
+                                re.findall(r"(?<!\d)45\d{8}(?!\d)", body)
+                            ))
             if item.get("resultPointer"):
                 normalized = _json_pointer(
                     normalized, str(item["resultPointer"])
@@ -3339,7 +3347,7 @@ class RunCoordinator:
                 "binding_id": item["bindingId"],
                 "target_port": target_port,
                 "argument_digest": _stable_json_digest(arguments),
-                "output": normalized,
+                "output": {"digest": _stable_json_digest(normalized)} if item.get("includeBody") else normalized,
             }
             result.integration_results.append(record)
             self.store.append_event(
@@ -3386,7 +3394,10 @@ class RunCoordinator:
                     {"run_id": run_id, "action_id": item["id"]}
                 ),
             )
-            actions.append(action)
+            if item["capability"] == "mail.v1":
+                actions.append({k: action[k] for k in ("action_id", "status", "draft_digest", "action_type")})
+            else:
+                actions.append(action)
             self.store.append_event(
                 run_id,
                 "integration_action_created",
@@ -3443,6 +3454,15 @@ class RunCoordinator:
             "native_tool": binding["native_tool"],
             "schema_hash": binding["schema_hash"],
         }
+        if connection["backend_id"] == "platform-mail":
+            from .workflow_composer import _binding_snapshot
+            from .integrations import _ready
+            if not (binding["enabled"] and _ready(connection) and self.integrations._supports_binding(connection)
+                    and self.integrations.mail.compatible(connection, binding)):
+                raise IntegrationError("Review account and permissions.", code="permission_required")
+            expected["snapshot"] = item.get("bindingSnapshot")
+            actual["snapshot"] = _binding_snapshot({**binding, "integration_backend_id": connection["backend_id"],
+                                                    "adapter_version": binding["snapshot"]["adapter_version"]})
         if actual != expected:
             raise IntegrationError(
                 "The workflow integration binding changed after publication.",
@@ -5572,6 +5592,9 @@ def _render_template(value: Any, context: dict[str, Any], *, _filter_list: bool 
 def _lookup(context: dict[str, Any], path: str) -> Any:
     current: Any = context
     for part in path.split("."):
+        if isinstance(current, list) and part.isdecimal() and int(part) < len(current):
+            current = current[int(part)]
+            continue
         if not isinstance(current, dict) or part not in current:
             raise ValueError(f"Template path is unavailable: {path}")
         current = current[part]
@@ -7183,3 +7206,26 @@ def _public_step_output(step: dict[str, Any], output: Any) -> Any:
         for key in ("client", "endpoint", "metadata_endpoint", "system_alias"):
             source.pop(key, None)
     return public
+
+
+def _submission_schema(workflow, input_value):
+    integration_ports = {
+        str(item.get("targetPort") or "")
+        for item in workflow.get("integrationInputs") or []
+        if isinstance(item, dict) and item.get("targetPort")
+    }
+    overridden = sorted(integration_ports.intersection(input_value))
+    if overridden:
+        raise InputValidationError(
+            "Runtime integration inputs cannot be supplied by the caller.",
+            code="workflow_integration_input_override",
+            fields=overridden,
+            constraint="integration_owned",
+        )
+    submission_schema = copy.deepcopy(workflow["inputSchema"])
+    submission_schema["required"] = [
+        item
+        for item in submission_schema.get("required") or []
+        if str(item) not in integration_ports
+    ]
+    return submission_schema

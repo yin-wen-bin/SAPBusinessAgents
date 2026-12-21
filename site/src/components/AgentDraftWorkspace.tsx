@@ -149,7 +149,7 @@ export default function AgentDraftWorkspace({ initialDraft, apiBase, locale, run
   const pendingFocus = useRef(false);
   const base = `${apiBase}/api/authoring/agents/${encodeURIComponent(draft.draft_id)}`;
   const dirty = changedDefinition(draft, manifestText, readme, rules);
-  const dirtyRef = useRef(dirty); dirtyRef.current = dirty;
+  const dirtyRef = useRef(dirty);
   const inputRef = useRef(input); inputRef.current = input;
   const sampleApplied = useRef("");
   let manifest: any;
@@ -183,6 +183,8 @@ export default function AgentDraftWorkspace({ initialDraft, apiBase, locale, run
   const identityReady = identity.confirmed;
   const identityEditable = actionable && identity.can_rename;
   const identityChanged = identityInput !== identity.agent_id;
+  const hasLocalEdits = dirty || identityChanged || catalogModule !== (draft.catalog_module || manifest.module || "Common");
+  dirtyRef.current = hasLocalEdits;
   const identityError = technicalIdError(identityInput, locale);
   const checkedIdentity = Boolean(identityCheck?.available && identityCheck.agent_id === identityInput && identityCheck.revision === draft.revision);
   const validationActionable = actionable && identityReady;
@@ -271,14 +273,16 @@ export default function AgentDraftWorkspace({ initialDraft, apiBase, locale, run
   }, [draft.draft_id, step]);
 
   const replace = (value: any, replaceEditor = true) => {
-    if (!value?.package?.manifest) return;
+    if (!value?.package?.manifest || value.draft_id !== draftRef.current.draft_id) return;
     if (value.revision < draftRef.current.revision) return;
     if (!replaceEditor && dirtyRef.current && value.revision > draftRef.current.revision) { setRemoteConflict(true); return; }
     // A background assistant revision must refresh a clean editor. Otherwise
     // the old editor text falsely becomes "unsaved" and can overwrite AI edits.
     const refreshEditor = replaceEditor || value.revision > draftRef.current.revision && !dirtyRef.current;
-    if (value.agent_id !== draftRef.current.agent_id) setIdentityInput(value.agent_id);
-    setCatalogModule(value.catalog_module || value.package.manifest.module || "Common");
+    if (refreshEditor || !dirtyRef.current) {
+      if (value.agent_id !== draftRef.current.agent_id) setIdentityInput(value.agent_id);
+      setCatalogModule(value.catalog_module || value.package.manifest.module || "Common");
+    }
     if (value.revision !== draftRef.current.revision) {
       const previousSchema = draftRef.current.package.manifest.execution?.inputSchema || {};
       setReport(null); setRun(null); setTrial(null); setTrialDialogOpen(false); setTrialConnectionError(false); setDiscovery(null); setDiscoveryInputHash(""); setConfirmedSample(""); setAutoDiscover(false); setAutoFilled({}); setSecrets({}); setSampleReadiness(null); setAcceptanceCampaign(null); setAcceptanceSetupOpen(false); setAcceptanceProgressOpen(false); setAcceptanceCases([]); setAcceptanceSampleCase(null); sampleApplied.current = "";
@@ -784,7 +788,6 @@ export default function AgentDraftWorkspace({ initialDraft, apiBase, locale, run
   const findAnnotationTarget = (ref: DraftAnnotationReference) => [...(mainEditorRef.current?.querySelectorAll<HTMLElement>("[data-draft-ref]") || [])].find(element =>
     element.dataset.draftRef === ref.path && (element.dataset.draftAnnotationKind || "manifest_field") === ref.kind
     && (element.dataset.draftSourceId || "") === (ref.sourceId || "")) || null;
-  const hasLocalEdits = dirty || identityChanged || catalogModule !== (draft.catalog_module || manifest.module);
   const notesEnabled = !hasLocalEdits && !locked && !remoteConflict && !uncertainFeedback && assistantCanSubmit;
   const annotation = useAssistantAnnotations<DraftAnnotationReference>({
     locale, active: annotationMode, onActive: setAnnotationMode, items: annotationItems, onItems: setAnnotationItems,

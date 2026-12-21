@@ -1,106 +1,116 @@
 ---
-import { MailPlus, Plug, RefreshCw, X } from "@lucide/astro";
+import { MailPlus, MessagesSquare, X } from "@lucide/astro";
+import PlatformMail from "./PlatformMail.astro";
 import type { Locale } from "../lib/types";
 
 interface Props { locale: Locale }
 const { locale } = Astro.props;
 const apiBase = import.meta.env.PUBLIC_SAPBA_API_URL || "http://127.0.0.1:8765";
 const copy = locale === "zh" ? {
-  eyebrow: "插件", title: "插件",
-  body: "为工作流连接邮件等外部能力。SAP 只读执行不会继承外部连接。",
-  mailTitle: "邮件", mailBody: "工作流可以搜索和读取邮件、生成本地草稿；每封邮件发送前都需要确认。",
-  wecomTitle: "企业微信", planned: "规划中", wecomBody: "企业微信消息能力尚未接入，当前不能连接或由工作流调用。",
-  mailUnconfigured: "未配置", mailIncomplete: "尚未完成邮件操作配置", mailReady: "可用", mailPartial: "部分可用", mailDisabled: "已停用", mailAuthRequired: "需要重新认证", mailUnhealthy: "连接异常", mailUnavailable: "状态不可用",
-  mailLocalDraft: "本地草稿", mailSearch: "搜索", mailRead: "读取", mailSend: "发送", mailOperationReady: "已启用", mailOperationUnavailable: "未配置", mailOperationDisabled: "未启用",
-  mailConnections: "邮件连接", mailNoConnections: "尚未连接邮件服务。", mailDraftNote: "本地草稿不会发送邮件；发送仍需逐封确认。",
-  authenticated: "已认证", authenticationUnknown: "未核对", healthy: "正常", healthUnknown: "未核对",
-  advanced: "高级设置", advancedBody: "仅在配置HTTP MCP、核对原生工具绑定或排查连接问题时使用。",
-  refresh: "刷新目录与状态", loading: "正在读取插件、Runtime App 与 MCP Server…", unavailable: "无法连接本地 API，请先启动服务。",
-  addMail: "添加邮箱服务", setupTitle: "添加邮箱服务", setupBody: "优先安装 Runtime 邮件 App；高级用户也可以配置 Streamable HTTP MCP。",
-  all: "全部", local: "本地插件", app: "Runtime App", mcp: "MCP Server", allRuntimes: "全部 Runtime", allStates: "全部状态",
-  capability: "工具能力", source: "来源", connection: "连接", authentication: "认证", health: "健康", workflowRefs: "工作流引用",
-  connect: "安装 / 连接", refreshState: "刷新状态", disable: "停用", enable: "启用", healthCheck: "健康检查", reconnect: "重新认证", editConfig: "编辑配置",
-  configuredByRuntime: "凭据由 Runtime 管理", adapters: "Runtime 适配器", blockers: "当前阻塞项", tools: "工具与规范能力绑定", sourceStatus: "来源状态",
-  bind: "保存绑定", chooseOperation: "选择邮件操作", bound: "已绑定", bindingDisabled: "已保存，当前停用", sendDisabled: "邮件发送绑定默认关闭；明确启用后，每封邮件仍需人工审批。", noItems: "没有符合当前筛选条件的项目。",
-  missingConnection: "请先完成连接或认证", details: "查看连接、权限与诊断", success: "操作已完成。",
-  runtime: "Runtime", method: "配置方式", runtimeApp: "Runtime 邮件 App", customMcp: "自定义 HTTP MCP", chooseApp: "选择邮件 App", noMailApps: "当前没有可用的邮件 App。你仍可配置 HTTP MCP。",
+  manage: "管理连接", addMail: "添加邮箱服务", mailTitle: "邮件服务", mailBody: "为工作流提供邮件搜索、读取和本地草稿。每次发送都需确认。",
+  wecomTitle: "企业微信", wecomBody: "企业微信消息与业务通知暂未接入，当前不能连接或由工作流调用。", planned: "规划中",
+  body: "SAP 只读执行不会继承外部连接。凭据由所选运行环境管理。", mailConnections: "管理邮箱连接",
+  empty: "尚未连接邮箱服务。", runtime: "运行环境", chooseApp: "选择邮箱服务", customMcp: "自定义 HTTP MCP",
+  noMailApps: "当前未发现可用的邮箱服务。", setupUnavailable: "此运行环境暂不支持邮箱配置。", loading: "正在读取…",
+  connected: "已连接", disabled: "已停用", enabled: "已启用", unconfigured: "未配置", unavailable: "暂不可用",
+  expired: "需要重新授权", error: "连接异常", review: "需要重新确认", refresh: "刷新状态", more: "更多", permissions: "权限设置",
+  edit: "编辑连接", auth: "重新授权", enable: "恢复连接", disable: "停用连接", tools: "工具绑定", diagnosis: "连接诊断",
+  refs: "工作流引用", search: "搜索邮件", read: "读取邮件", draft: "创建本地草稿", send: "发送邮件", local: "本地可用",
+  confirm: "确认并保存权限", select: "请选择工具", off: "未启用", sendNote: "启用发送后，每封邮件仍须单独确认。",
+  success: "操作已完成。", retry: "重试", viewOnly: "仅可查看，当前无法绑定工具。", pending: "等待连接",
+  partial: "部分来源暂不可用。", chooseAgain: "请重新选择兼容工具并核对权限。", failed: "无法读取邮件服务，请重试。",
+  catalogTimeout: "读取邮箱服务超时，请重试。", optionsFailed: "无法读取运行环境，请重试。",
+  moreApps: "查找其他邮箱服务", searching: "正在查找可安装的邮箱服务…", noMoreApps: "未发现其他可安装的邮箱服务。",
+  connect: "连接邮箱", existing: "查看已有连接", authorized: "运行环境已授权", authorization: "授权状态", health: "健康状态", reconnect: "请先完成连接或授权。",
   serverId: "Server ID", displayName: "显示名称", serverUrl: "MCP 地址", authMode: "认证方式", oauth: "OAuth", bearerEnv: "Bearer Token 环境变量", noAuth: "无认证", envName: "环境变量名",
   startupTimeout: "启动超时（秒，可选）", toolTimeout: "工具超时（秒，可选）", enabledTools: "工具白名单（逗号分隔，可选）", cancel: "取消", saveConnect: "保存并连接", validating: "正在校验并保存…",
   sharedWarning: "此配置写入 Codex 用户级 config.toml，会影响同一主机上的 Codex 桌面端、CLI 与 IDE。平台不会保存 Token、邮箱密码或环境变量值。",
   polling: "已打开 OAuth 页面，正在等待 Runtime 完成认证…", pollTimeout: "认证等待超时。完成授权后请点击“刷新状态”。", installedNonCallable: "App 已安装，但尚未发现可调用的 MCP Server。请刷新目录或配置 MCP。",
-  fieldErrors: "请修正以下配置：", setupUnavailable: "当前 Runtime 不支持从前台配置邮箱服务。", appSourceFailed: "Runtime App 目录暂不可用；已配置 MCP 与自定义 MCP 仍可使用。",
+  fieldErrors: "请修正以下配置",
 } : {
-  eyebrow: "Plugins", title: "Plugins",
-  body: "Connect external capabilities such as mail to workflows. SAP read-only execution never inherits external connections.",
-  mailTitle: "Mail", mailBody: "Workflows can search and read mail and prepare local drafts. Every send requires confirmation.",
-  wecomTitle: "WeCom", planned: "Planned", wecomBody: "WeCom messaging is not connected yet and cannot be invoked by workflows.",
-  mailUnconfigured: "Not configured", mailIncomplete: "Mail operations are not fully configured", mailReady: "Ready", mailPartial: "Partially ready", mailDisabled: "Disabled", mailAuthRequired: "Reauthentication required", mailUnhealthy: "Connection unhealthy", mailUnavailable: "Status unavailable",
-  mailLocalDraft: "Local draft", mailSearch: "Search", mailRead: "Read", mailSend: "Send", mailOperationReady: "Enabled", mailOperationUnavailable: "Not configured", mailOperationDisabled: "Disabled",
-  mailConnections: "Mail connections", mailNoConnections: "No mail service is connected yet.", mailDraftNote: "Local drafts do not send mail. Each send still requires confirmation.",
-  authenticated: "Authenticated", authenticationUnknown: "Not checked", healthy: "Healthy", healthUnknown: "Not checked",
-  advanced: "Advanced settings", advancedBody: "Use only to configure HTTP MCP, inspect exact native tool bindings, or diagnose a connection.",
-  refresh: "Refresh catalog and status", loading: "Reading plugins, Runtime Apps, and MCP servers…", unavailable: "Cannot reach the local API. Start it first.",
-  addMail: "Add mail service", setupTitle: "Add mail service", setupBody: "Install a Runtime mail app when available, or configure a Streamable HTTP MCP as an advanced option.",
-  all: "All", local: "Local plugins", app: "Runtime Apps", mcp: "MCP servers", allRuntimes: "All Runtimes", allStates: "All states",
-  capability: "Tool capabilities", source: "Source", connection: "Connection", authentication: "Authentication", health: "Health", workflowRefs: "Workflow references",
-  connect: "Install / connect", refreshState: "Refresh status", disable: "Disable", enable: "Enable", healthCheck: "Health check", reconnect: "Authenticate again", editConfig: "Edit configuration",
-  configuredByRuntime: "Credentials are managed by the Runtime", adapters: "Runtime adapters", blockers: "Current blockers", tools: "Tools and normalized capability bindings", sourceStatus: "Source status",
-  bind: "Save binding", chooseOperation: "Choose a mail operation", bound: "Bound", bindingDisabled: "Saved, currently disabled", sendDisabled: "Mail send bindings start disabled. After explicit enablement, every message still requires human approval.", noItems: "No item matches the current filters.",
-  missingConnection: "Connect or authenticate first", details: "View connections, permissions, and diagnostics", success: "Operation completed.",
-  runtime: "Runtime", method: "Setup method", runtimeApp: "Runtime mail app", customMcp: "Custom HTTP MCP", chooseApp: "Choose a mail app", noMailApps: "No mail app is currently available. You can still configure an HTTP MCP.",
+  manage: "Manage connections", addMail: "Add mail service", mailTitle: "Mail service", mailBody: "Search and read mail or create local drafts in workflows. Each send requires confirmation.",
+  wecomTitle: "WeCom", wecomBody: "Messaging and business notifications are planned. Connections and workflow calls are not available yet.", planned: "Planned",
+  body: "SAP read-only runs do not inherit connections. The selected Runtime manages credentials.", mailConnections: "Manage mail connections",
+  empty: "No mail service connected yet.", runtime: "Runtime", chooseApp: "Choose mail service", customMcp: "Custom HTTP MCP",
+  noMailApps: "No compatible mail service found.", setupUnavailable: "Mail setup is unavailable for this Runtime.", loading: "Loading…",
+  connected: "Connected", disabled: "Disabled", enabled: "Enabled", unconfigured: "Not configured", unavailable: "Unavailable",
+  expired: "Reauthorization required", error: "Connection error", review: "Review required", refresh: "Refresh status", more: "More", permissions: "Permissions",
+  edit: "Edit connection", auth: "Reauthorize", enable: "Resume connection", disable: "Disable connection", tools: "Tool bindings", diagnosis: "Diagnostics",
+  refs: "Workflow references", search: "Search mail", read: "Read mail", draft: "Local draft", send: "Send mail", local: "Available locally",
+  confirm: "Confirm and save permissions", select: "Choose a tool", off: "Off", sendNote: "Each message still requires approval before sending.",
+  success: "Operation completed.", retry: "Retry", viewOnly: "Discovery only. Tools cannot be bound.", pending: "Pending connection",
+  partial: "Some sources are unavailable.", chooseAgain: "Select a compatible tool and review permissions.", failed: "Unable to load mail services. Try again.",
+  catalogTimeout: "Loading mail services timed out. Try again.", optionsFailed: "Unable to load Runtimes. Try again.",
+  moreApps: "Find more mail services", searching: "Looking for mail services to install…", noMoreApps: "No other mail services are available to install.",
+  connect: "Connect mailbox", existing: "View existing connection", authorized: "Authorized in Runtime", authorization: "Authorization", health: "Health", reconnect: "Connect and authorize first.",
   serverId: "Server ID", displayName: "Display name", serverUrl: "MCP URL", authMode: "Authentication", oauth: "OAuth", bearerEnv: "Bearer token environment variable", noAuth: "No authentication", envName: "Environment variable name",
   startupTimeout: "Startup timeout (seconds, optional)", toolTimeout: "Tool timeout (seconds, optional)", enabledTools: "Tool allowlist (comma-separated, optional)", cancel: "Cancel", saveConnect: "Save and connect", validating: "Validating and saving…",
   sharedWarning: "This writes Codex user-level config.toml and affects Codex Desktop, CLI, and IDE on the same host. The platform never stores token values, mailbox passwords, or environment-variable values.",
   polling: "OAuth opened. Waiting for the Runtime to finish authentication…", pollTimeout: "Authentication wait timed out. Finish authorization, then use Refresh status.", installedNonCallable: "The app is installed, but no callable MCP server was found. Refresh the catalog or configure MCP.",
-  fieldErrors: "Fix the following configuration issues:", setupUnavailable: "This Runtime cannot configure mail services from the UI.", appSourceFailed: "The Runtime App catalog is unavailable; configured MCP and custom MCP remain available.",
+  fieldErrors: "Check the configuration",
 };
 ---
 
 <section class="plugin-manager" data-plugin-manager data-api-base={apiBase}>
-  <header class="plugin-manager-header">
-    <div><p class="runtime-eyebrow"><Plug size={16} aria-hidden="true" />{copy.eyebrow}</p><h1>{copy.title}</h1><p>{copy.body}</p></div>
-  </header>
-
-  <div class="plugin-overview-grid" data-plugin-overview>
-    <article class="plugin-overview-card" aria-labelledby="plugin-mail-title">
-      <header class="plugin-overview-heading"><h2 id="plugin-mail-title"><MailPlus size={20} aria-hidden="true" />{copy.mailTitle}</h2><span class="plugin-status" data-mail-overall-status>{copy.loading}</span></header>
-      <p>{copy.mailBody}</p>
-      <div class="plugin-mail-connections" data-mail-connections aria-live="polite"></div>
-      <p class="plugin-mail-note">{copy.mailDraftNote}</p>
-      <div class="plugin-overview-actions">
-        <button type="button" class="secondary-button plugin-accent-button" data-add-mail>{copy.addMail}</button>
-        <button type="button" class="secondary-button" data-mail-rescan><RefreshCw size={16} aria-hidden="true" />{copy.refresh}</button>
+  <div data-plugin-overview>
+    <article class="platform-plugin-card" data-service="mail.v1" data-state="unconfigured" aria-labelledby="plugin-mail-title">
+      <header><span class="plugin-symbol"><MailPlus size={22} aria-hidden="true" /></span>
+        <div><h2 id="plugin-mail-title">{copy.mailTitle}</h2></div>
+        <span class="plugin-badge" data-mail-overall-status>{copy.loading}</span>
+      </header>
+      <div class="mail-extension-controls">
+        <button type="button" class="mail-switch" role="switch" aria-checked="false" disabled data-mail-toggle>
+          <span aria-hidden="true"></span>{locale==="zh" ? "邮件服务开关" : "Mail service"}
+        </button>
+        <button type="button" class="plugin-link" data-mail-retry hidden>{copy.retry}</button>
       </div>
+      <p role="status" data-mail-reason hidden></p>
+      <p>{copy.mailBody}</p><p data-pm-count class="plugin-context" hidden></p>
+      <footer>
+        <button type="button" class="secondary-button plugin-accent-button" data-mail-manage aria-expanded="false" aria-controls="mail-management">{copy.manage}</button>
+        <button type="button" class="secondary-button" data-add-mail aria-expanded="false" aria-controls="platform-mail">{copy.addMail}</button>
+      </footer>
     </article>
-    <article class="plugin-overview-card" aria-labelledby="plugin-wecom-title">
-      <header class="plugin-overview-heading"><h2 id="plugin-wecom-title">{copy.wecomTitle}</h2><span class="plugin-status">{copy.planned}</span></header>
+    <article class="platform-plugin-card" data-service="wecom" data-state="planned" aria-labelledby="plugin-wecom-title">
+      <header><span class="plugin-symbol"><MessagesSquare size={22} aria-hidden="true" /></span>
+        <h2 id="plugin-wecom-title">{copy.wecomTitle}</h2><span class="plugin-badge">{copy.planned}</span></header>
       <p>{copy.wecomBody}</p>
     </article>
   </div>
-  <div class="plugin-alert" data-plugin-alert hidden></div>
-
-  <details class="plugin-advanced" data-plugin-advanced>
-    <summary>{copy.advanced}</summary>
-    <div class="plugin-advanced-body">
-      <p>{copy.advancedBody}</p>
-      <div class="plugin-manager-header-actions"><button type="button" class="secondary-button" data-rescan><RefreshCw size={16} aria-hidden="true" />{copy.refresh}</button></div>
-
-  <section class="plugin-setup-panel" data-setup-panel hidden aria-labelledby="mail-setup-title">
+  <div data-mail-panels>
+  <PlatformMail />
+  <div class="plugin-alert" data-plugin-alert role="status" hidden></div>
+  <section id="mail-management" aria-labelledby="mail-management-title" hidden>
+    <header class="plugin-overview-heading">
+      <h2 id="mail-management-title" tabindex="-1">{copy.mailConnections}</h2>
+      <button type="button" class="plugin-icon-button" data-close-manage aria-label={copy.cancel}><X size={18} aria-hidden="true" /></button>
+    </header>
+    <p class="plugin-context">{locale === "zh" ? "仅工作流使用邮箱。启用发送后仍需逐封审批。" : "Mailboxes are for workflows only. Every send requires approval."}</p>
+    <p data-mail-context hidden></p>
+    <div class="plugin-mail-connections" data-mail-connections aria-live="polite"></div>
+  </section>
+  <section id="mail-setup" class="plugin-setup-panel" data-setup-panel hidden aria-labelledby="mail-setup-title">
     <header class="plugin-setup-heading">
-      <div><p class="runtime-eyebrow"><MailPlus size={16} aria-hidden="true" />{copy.addMail}</p><h2 id="mail-setup-title">{copy.setupTitle}</h2><p>{copy.setupBody}</p></div>
+      <div><h2 id="mail-setup-title">{copy.addMail}</h2><p>{copy.body}</p></div>
       <button type="button" class="plugin-icon-button" data-close-setup aria-label={copy.cancel}><X size={18} aria-hidden="true" /></button>
     </header>
-    <div class="plugin-setup-warning">{copy.sharedWarning}</div>
     <form class="plugin-setup-form" data-setup-form novalidate>
       <div class="plugin-setup-grid">
-        <label><span>{copy.runtime}</span><select name="runtime" data-setup-runtime required></select><small data-runtime-blocker></small></label>
-        <fieldset class="plugin-setup-method"><legend>{copy.method}</legend><label><input type="radio" name="mode" value="runtime_app" checked />{copy.runtimeApp}</label><label><input type="radio" name="mode" value="http_mcp" />{copy.customMcp}</label></fieldset>
+        <label><span>{copy.runtime}</span><select name="runtime" data-setup-runtime required aria-describedby="mail-runtime-status"></select><small id="mail-runtime-status" data-runtime-blocker role="status"></small></label>
+        <div data-app-setup>
+          <label><span>{copy.chooseApp}</span><select name="catalog_id" data-mail-app aria-describedby="mail-service-status" disabled></select><small id="mail-service-status" data-app-status role="status"></small></label>
+          <div class="mail-catalog-actions">
+            <button type="button" class="plugin-link" data-retry-catalog>{copy.refresh}</button>
+            <button type="button" class="plugin-link" data-more-apps hidden>{copy.moreApps}</button>
+          </div>
+          <p class="plugin-context" data-more-status role="status" hidden></p>
+        </div>
       </div>
-      <div data-app-setup>
-        <label><span>{copy.chooseApp}</span><select name="catalog_id" data-mail-app></select><small data-app-status></small></label>
-      </div>
-      <div class="plugin-setup-grid" data-mcp-setup hidden>
-        <label><span>{copy.serverId}</span><input name="native_id" maxlength="64" pattern="[A-Za-z0-9_.-]+" autocomplete="off" placeholder="company-mail" required /></label>
+      <details data-custom-mail>
+        <summary>{copy.customMcp}</summary>
+        <div class="plugin-setup-warning">{copy.sharedWarning}</div>
+        <div class="plugin-setup-grid" data-mcp-setup>
+        <label><span>{copy.serverId}</span><input name="native_id" maxlength="64" pattern="[A-Za-z0-9_.\-]+" autocomplete="off" placeholder="company-mail" required /></label>
         <label><span>{copy.displayName}</span><input name="display_name" maxlength="120" autocomplete="off" placeholder="Company Mail" /></label>
         <label class="plugin-setup-wide"><span>{copy.serverUrl}</span><input name="url" type="url" autocomplete="off" placeholder="https://mail.example.com/mcp" required /></label>
         <label><span>{copy.authMode}</span><select name="auth_mode"><option value="oauth">{copy.oauth}</option><option value="bearer_env">{copy.bearerEnv}</option><option value="none">{copy.noAuth}</option></select></label>
@@ -109,34 +119,24 @@ const copy = locale === "zh" ? {
         <label><span>{copy.toolTimeout}</span><input name="tool_timeout_sec" type="number" min="1" max="3600" /></label>
         <label class="plugin-setup-wide"><span>{copy.enabledTools}</span><input name="enabled_tools" autocomplete="off" placeholder="search_mail, read_mail, send_mail" /></label>
       </div>
+      </details>
       <div class="plugin-setup-errors" data-setup-errors hidden></div>
       <footer class="plugin-setup-actions"><button type="button" class="secondary-button" data-cancel-setup>{copy.cancel}</button><button type="submit" class="secondary-button plugin-accent-button" data-submit-setup>{copy.saveConnect}</button></footer>
     </form>
   </section>
 
-  <div class="plugin-catalog-filters">
-    <label><span>{copy.source}</span><select data-source-filter><option value="">{copy.all}</option><option value="app">{copy.app}</option><option value="mcp_server">{copy.mcp}</option></select></label>
-    <label><span>Runtime</span><select data-runtime-filter><option value="">{copy.allRuntimes}</option></select></label>
-    <label><span>{copy.connection}</span><select data-state-filter><option value="">{copy.allStates}</option><option value="ready">ready</option><option value="available">available</option><option value="installation_required">installation_required</option><option value="installed_non_callable">installed_non_callable</option><option value="authentication_required">authentication_required</option><option value="disabled">disabled</option><option value="unhealthy">unhealthy</option></select></label>
   </div>
-  <section class="plugin-adapter-panel" data-adapter-panel hidden><h2>{copy.adapters}</h2><div class="plugin-adapter-grid" data-adapter-grid></div></section>
-  <div class="plugin-grid" data-plugin-grid></div>
-    </div>
-  </details>
 </section>
 
 <script is:inline define:vars={{ copy, locale }}>
   const root = document.querySelector("[data-plugin-manager]");
-  const grid = root?.querySelector("[data-plugin-grid]");
-  const alert = root?.querySelector("[data-plugin-alert]");
-  const advanced = root?.querySelector("[data-plugin-advanced]");
-  const mailOverallStatus = root?.querySelector("[data-mail-overall-status]");
-  const mailConnections = root?.querySelector("[data-mail-connections]");
-  const adapterPanel = root?.querySelector("[data-adapter-panel]");
-  const adapterGrid = root?.querySelector("[data-adapter-grid]");
-  const sourceFilter = root?.querySelector("[data-source-filter]");
-  const runtimeFilter = root?.querySelector("[data-runtime-filter]");
-  const stateFilter = root?.querySelector("[data-state-filter]");
+  const alert = root.querySelector("[data-plugin-alert]");
+  const manage = root.querySelector("#mail-management");
+  const manageButton = root.querySelector("[data-mail-manage]");
+  const addButton = root.querySelector("[data-add-mail]");
+  const mailOverallStatus = root.querySelector("[data-mail-overall-status]");
+  const mailConnections = root.querySelector("[data-mail-connections]");
+  const custom = root.querySelector("[data-custom-mail]");
   const setupPanel = root?.querySelector("[data-setup-panel]");
   const setupForm = root?.querySelector("[data-setup-form]");
   const setupRuntime = root?.querySelector("[data-setup-runtime]");
@@ -145,92 +145,62 @@ const copy = locale === "zh" ? {
   const mcpSetup = root?.querySelector("[data-mcp-setup]");
   const mailApp = root?.querySelector("[data-mail-app]");
   const appStatus = root?.querySelector("[data-app-status]");
+  const retryCatalog = root.querySelector("[data-retry-catalog]");
+  const moreApps = root.querySelector("[data-more-apps]");
+  const moreStatus = root.querySelector("[data-more-status]");
   const envField = root?.querySelector("[data-env-field]");
   const setupErrors = root?.querySelector("[data-setup-errors]");
   const submitSetup = root?.querySelector("[data-submit-setup]");
   const apiBase = root?.dataset.apiBase;
-  const params = new URLSearchParams(window.location.search);
-  const requestedCapability = params.get("capability") || "";
-  const requestedOperation = params.get("operation") || "";
-  const requestedRuntime = params.get("runtime") || "";
-  let catalog = [];
+  let requestedRuntime = "";
   let connections = [];
-  let bindingsByConnection = new Map();
   let setupOptions = [];
   let activeSetupId = null;
   let editingConnectionId = null;
   let pollGeneration = 0;
-
+  let viewGeneration = 0;
+  let summaryGeneration = 0;
+  let manageLoad;
+  let summaryLoaded = false;
+  let saving = false;
+  const catalogs = new Map();
+  const operations = ["search", "read", "send"];
   const element = (tag, className, text) => { const node = document.createElement(tag); if (className) node.className = className; if (text != null) node.textContent = text; return node; };
-  const request = async (path, options) => { const response = await fetch(`${apiBase}${path}`, options); if (!response.ok) { let message = await response.text(); try { const value = JSON.parse(message); message = value?.detail?.message || value?.detail || message; const errors = value?.detail?.errors; if (Array.isArray(errors) && errors.length) message = `${message} ${errors.map((item) => item.message || item.code).join(" ")}`; } catch {} throw new Error(String(message)); } return response.json(); };
-  const sourceLabel = (kind) => kind === "local_plugin" ? copy.local : kind === "app" ? copy.app : copy.mcp;
-  const capabilityText = (item) => (item.capabilities || []).map((value) => `${value.capability} · ${(value.operations || []).join(", ")}`).join(" · ") || "—";
+  const request = async (path, options = {}) => {
+    const response = await fetch(apiBase + "/api/plugins/" + path, {signal: AbortSignal.timeout(30000), ...options});
+    const value = await response.json();
+    if (!response.ok) throw new Error(value.detail?.message || value.detail?.code || copy.failed);
+    return value;
+  };
+  const csrfToken = async () => {
+    const csrf = await fetch(apiBase + "/api/security/csrf", {signal:AbortSignal.timeout(10000)});
+    if (!csrf.ok) throw new Error(copy.retry);
+    return (await csrf.json()).csrf_token;
+  };
+  const write = async (path, body, method = "POST") => {
+    const headers = { "Content-Type": "application/json" };
+    if (path.endsWith("/enabled")) headers["X-SAPBA-CSRF"] = await csrfToken();
+    const scoped = /\/(connect|refresh|authenticate|enabled|commit)$/.test(path);
+    return request(scoped ? path + "?capability=mail.v1" : path, {
+      method, headers, body: body && JSON.stringify(body)
+    });
+  };
+  const action = (text, task, className = "secondary-button") => {
+    const button = element("button", className, text);
+    button.type = "button";
+    button.onclick = async () => {
+      if (button.disabled) return;
+      const generation = viewGeneration;
+      button.disabled = true;
+      try { await task(); }
+      catch (error) { if (generation === viewGeneration) showNotice(error.message, "error"); }
+      finally { button.disabled = false; }
+    };
+    return button;
+  };
   const showNotice = (text, tone = "success") => { alert.hidden = false; alert.dataset.tone = tone; alert.textContent = text; };
-  const selectedMode = () => setupForm?.querySelector('input[name="mode"]:checked')?.value || "runtime_app";
   const selectedSetupOption = () => setupOptions.find((item) => item.runtime_provider_id === setupRuntime?.value);
   const setFieldValue = (name, value) => { const field = setupForm?.elements.namedItem(name); if (field) field.value = value == null ? "" : String(value); };
-
-  const renderAdapters = (adapters) => {
-    adapterGrid.replaceChildren();
-    for (const adapter of adapters) {
-      const card = element("article", "plugin-adapter-card");
-      const head = element("div", "plugin-adapter-heading"); head.append(element("strong", "", adapter.runtime_provider_id), element("code", "", adapter.integration_backend_id));
-      card.append(head, element("span", `plugin-status status-${adapter.readiness}`, adapter.readiness));
-      card.append(element("p", "", Object.entries(adapter.features || {}).map(([name, ready]) => `${ready ? "✓" : "○"} ${name}`).join(" · ")));
-      const sourceEntries = Object.entries(adapter.source_status || {});
-      if (sourceEntries.length) card.append(element("small", "plugin-source-status", `${copy.sourceStatus}: ${sourceEntries.map(([name, value]) => `${name}=${value?.status || "unknown"}`).join(" · ")}`));
-      if ((adapter.blockers || []).length) card.append(element("small", "plugin-adapter-blocker", `${copy.blockers}: ${adapter.blockers.join(", ")}`));
-      adapterGrid.append(card);
-      if (![...runtimeFilter.options].some((option) => option.value === adapter.runtime_provider_id)) runtimeFilter.append(new Option(adapter.runtime_provider_id, adapter.runtime_provider_id));
-    }
-    adapterPanel.hidden = adapters.length === 0;
-  };
-
-  const renderSetupRuntime = () => {
-    setupRuntime.replaceChildren();
-    for (const option of setupOptions) {
-      const label = `${option.runtime_provider_id}${option.enabled ? "" : " — unavailable"}`;
-      const entry = new Option(label, option.runtime_provider_id, false, option.runtime_provider_id === (requestedRuntime || "codex"));
-      entry.disabled = !option.enabled;
-      setupRuntime.append(entry);
-    }
-    if (!setupRuntime.value) setupRuntime.value = setupOptions.find((item) => item.enabled)?.runtime_provider_id || "";
-    renderSetupMode();
-  };
-
-  const mailApps = () => catalog.filter((item) => item.source_kind === "app" && item.runtime_provider_id === setupRuntime.value && ((item.capabilities || []).some((value) => value.capability === "mail.v1") || /mail|email|outlook|gmail/i.test(`${item.name || ""} ${item.native_id || ""}`)));
-  const renderMailApps = () => {
-    mailApp.replaceChildren();
-    for (const item of mailApps()) mailApp.append(new Option(item.display?.[locale] || item.name || item.native_id, item.catalog_id));
-    const adapter = selectedSetupOption();
-    const appSource = (adapter?.source_status || {}).app;
-    appStatus.textContent = appSource?.status === "error" ? copy.appSourceFailed : mailApp.options.length ? "" : copy.noMailApps;
-    submitSetup.disabled = !mailApp.value;
-  };
-
-  const renderSetupMode = () => {
-    const option = selectedSetupOption();
-    const enabledModes = new Set((option?.modes || []).map((item) => item.id));
-    for (const radio of setupForm.querySelectorAll('input[name="mode"]')) radio.disabled = !option?.enabled || !enabledModes.has(radio.value);
-    runtimeBlocker.textContent = option?.enabled ? "" : `${copy.setupUnavailable}${(option?.blockers || []).length ? ` ${option.blockers.join(", ")}` : ""}`;
-    let mode = selectedMode();
-    const selectedRadio = setupForm.querySelector(`input[name="mode"][value="${mode}"]`);
-    if (selectedRadio?.disabled) {
-      const first = [...setupForm.querySelectorAll('input[name="mode"]')].find((radio) => !radio.disabled);
-      if (first) { first.checked = true; mode = first.value; }
-    }
-    appSetup.hidden = mode !== "runtime_app";
-    mcpSetup.hidden = mode !== "http_mcp";
-    if (mode === "runtime_app") renderMailApps(); else submitSetup.disabled = !option?.enabled;
-  };
-
-  const resetSetup = () => {
-    setupForm.reset(); activeSetupId = null; editingConnectionId = null; setupErrors.hidden = true; setupErrors.replaceChildren();
-    for (const field of setupForm.querySelectorAll("input, select")) field.disabled = false;
-    renderSetupRuntime();
-  };
-  const openSetup = () => { advanced.open = true; resetSetup(); setupPanel.hidden = false; setupPanel.scrollIntoView({ behavior: "smooth", block: "start" }); };
-  const closeSetup = () => { pollGeneration += 1; setupPanel.hidden = true; resetSetup(); };
 
   const showSetupErrors = (errors) => {
     setupErrors.replaceChildren(element("strong", "", copy.fieldErrors));
@@ -256,9 +226,9 @@ const copy = locale === "zh" ? {
   const populateSetup = (setup) => {
     activeSetupId = setup.setup_id; editingConnectionId = setup.connection_id || null;
     setupRuntime.value = setup.provider_id; setupRuntime.disabled = true;
-    const httpRadio = setupForm.querySelector('input[name="mode"][value="http_mcp"]'); httpRadio.checked = true;
-    renderSetupMode(); setupRuntime.disabled = true;
-    for (const radio of setupForm.querySelectorAll('input[name="mode"]')) radio.disabled = true;
+    custom.open = true;
+    custom.querySelector("summary").inert = true;
+    renderSetupMode();
     setFieldValue("native_id", setup.native_id); setFieldValue("display_name", setup.display_name);
     setFieldValue("url", setup.configuration?.url); setFieldValue("auth_mode", setup.configuration?.auth_mode || "oauth");
     setFieldValue("bearer_token_env_var", setup.configuration?.bearer_token_env_var); setFieldValue("startup_timeout_sec", setup.configuration?.startup_timeout_sec);
@@ -267,254 +237,616 @@ const copy = locale === "zh" ? {
     envField.hidden = setup.configuration?.auth_mode !== "bearer_env";
   };
 
-  const pollConnection = async (connectionId) => {
-    const generation = ++pollGeneration;
-    showNotice(copy.polling);
-    for (let attempt = 0; attempt < 60 && generation === pollGeneration; attempt += 1) {
-      await new Promise((resolve) => window.setTimeout(resolve, 2000));
+
+  const pathFor = (connection) => "connections/" + encodeURIComponent(connection.connection_id);
+  const connectionState = (c) => {
+    if (!c.enabled || c.status === "disabled") return "disabled";
+    if (["expired", "not_logged_in", "required", "reauthentication_required"].includes(c.auth_status)
+        || c.status === "authentication_required") return "expired";
+    if (c.bindings?.some(b => b.requires_review)) return "review";
+    if (c.status === "installation_required") return "pending";
+    if (c.status === "installed_non_callable" || !c.callable) return "viewOnly";
+    return c.ready ? "connected" : "error";
+  };
+  const toggle = root.querySelector("[data-mail-toggle]");
+  const retry = root.querySelector("[data-mail-retry]");
+  const reason = root.querySelector("[data-mail-reason]");
+  const zh = locale === "zh";
+  let switching = false;
+  let service = null;
+  function renderService(value) {
+    service = value;
+    toggle.disabled = switching || value?.revision == null;
+    toggle.setAttribute("aria-checked", String(value?.enabled === true));
+    retry.hidden = Boolean(value?.available || value?.enabled === false);
+    addButton.disabled = !value?.available;
+    manageButton.disabled = !value;
+    const message = value?.enabled === false
+      ? (zh ? "已停用。账号和权限已保留，邮件工作流暂停，恢复后仍需逐封审批。" : "Off. Accounts and permissions are retained. Mail workflows require reactivation and individual send approvals.")
+      : !value?.available ? (zh ? "邮件服务异常，无法执行邮件操作。请重试。" : "Mail operations are unavailable. Retry to check the service.")
+      : value.maintenance ? (zh ? "平台邮箱维护中，仅兼容连接可用。" : "Platform mailboxes are under maintenance. Legacy connections remain available.") : "";
+    reason.hidden = !message;
+    reason.textContent = message;
+    if (!value?.available) {
+      const tone = value?.enabled === false ? "disabled" : "error";
+      mailOverallStatus.textContent = tone === "disabled" ? copy.disabled : copy.unavailable;
+      mailOverallStatus.dataset.tone = mailOverallStatus.closest("article").dataset.state = tone;
+    }
+  }
+  const confirmImpact = (impact, account = "") => {
+    const names = zh ? {published:"已发布",draft:"工作流草稿",running:"执行中",pending_approval:"待审批",
+      sending:"已开始发送",send_outcome_unknown:"结果未知"} :
+      {published:"Published",draft:"Draft",running:"Running",pending_approval:"Pending approval",sending:"Sending",send_outcome_unknown:"Unknown outcome"};
+    return window.confirm([account || copy.mailTitle,
+      zh ? "停用后将阻止新的邮件操作，保留配置。已提交的邮件无法撤回。" :
+      "Disable new mail operations and retain settings? Messages already submitted cannot be recalled.",
+      copy.refs + " · " + impact.items.length, ...impact.items.map(i => names[i.kind] + " · " + i.id)].join("\n"));
+  };
+  const confirmAccount = async c => {
+    const state = await request("mail/state?connection_id=" + encodeURIComponent(c.connection_id));
+    return confirmImpact(state.impact,c.display_name) ? state.impact.digest : null;
+  };
+  async function switchService(enabled) {
+    if (switching) return;
+    switching = toggle.disabled = retry.disabled = true;
+    const generation = viewGeneration;
+    let changed = false;
+    try {
+      const current = await request("mail/state");
+      if (generation !== viewGeneration) return;
+      if (current.revision !== service?.revision) throw new Error(copy.retry);
+      if (!enabled && !confirmImpact(current.impact)) return;
+      const token = await csrfToken();
+      if (generation !== viewGeneration) return;
+      await request("mail/state", {method:"PUT",headers:{"Content-Type":"application/json","X-SAPBA-CSRF":token},
+        body:JSON.stringify({enabled,revision:current.revision,impact_digest:current.impact.digest})});
+      changed = true;
+      catalogs.clear();
+      ++pollGeneration;
+      if (generation === viewGeneration && (!setupPanel.hidden || !platform.section.hidden)) show(null);
+    } catch {
+      showNotice(zh ? "未能切换，请核对最新状态和引用后重试。" : "Could not switch. Review current status and references and retry.","error");
+    } finally {
+      switching = retry.disabled = false;
+      await loadConnections(!manage.hidden);
+      if (changed && document.activeElement === document.body) toggle.focus();
+    }
+  }
+  toggle.onclick = () => switchService(!service?.enabled);
+  retry.onclick = () => service?.revision == null ? loadConnections(!manage.hidden) : switchService(true);
+  const loadConnections = async (detail = false) => {
+    const id = ++summaryGeneration;
+    try {
+      const value = await request("connections?capability=mail.v1" + (detail ? "&include_bindings=true" : ""));
+      if (id !== summaryGeneration) return false;
+      connections = value.items;
+      summaryLoaded = true;
+      const states = connections.map(connectionState);
+      const summary = root.querySelector("[data-pm-count]");
+      summary.hidden = !states.length;
+      const healthy=states.filter(s=>s==="connected").length, expired=states.filter(s=>s==="expired").length;
+      summary.textContent = locale==="zh" ? states.length+" 个邮箱账号 · "+healthy+" 个正常 · "+expired+" 个需要重新授权"
+        : states.length+" accounts · "+healthy+" ready · "+expired+" need authorization";
+      const state = states.includes("review") ? "review" : states.includes("expired") ? "expired"
+        : states.includes("connected") ? "connected" : states[0] || "unconfigured";
+      const tone = ["connected", "unconfigured", "disabled"].includes(state) ? state : "error";
+      mailOverallStatus.textContent = state === "viewOnly" ? copy.unavailable : copy[state];
+      mailOverallStatus.dataset.tone = tone;
+      mailOverallStatus.closest("article").dataset.state = tone;
+      renderService(value.service ?? {enabled:true,available:true});
+      if (detail && !manage.hidden) {
+        if (service.available && !service.maintenance) renderConnections();
+        else {
+          mailConnections.replaceChildren(element("p","",reason.textContent));
+          for (const c of connections) {
+            if (service.available && c.origin !== "platform") continue;
+            mailConnections.append(element("p","",c.display_name+" · "+(c.enabled?copy.enabled:copy.disabled)));
+          }
+          if (service.available) renderConnections(true);
+        }
+      }
+      root.dispatchEvent(new Event("mail-state"));
+      return true;
+    } catch (error) {
+      if (id !== summaryGeneration) return false;
+      summaryLoaded = false;
+      renderService(null);
+      mailOverallStatus.textContent = copy.unavailable;
+      mailOverallStatus.closest("article").dataset.state = "error";
+      mailOverallStatus.dataset.tone = "error";
+      root.dispatchEvent(new Event("mail-state"));
+      mailConnections.replaceChildren(element("p", "", copy.failed), action(copy.retry, () => loadConnections(true)));
+      return false;
+    }
+  };
+
+  const loadCatalog = async (query, options = {}) => {
+    const items = [];
+    let offset = 0;
+    do {
+      const page = await request("catalog" + query + "&limit=100&offset=" + offset, options);
+      items.push(...page.items);
+      offset = page.next_offset;
+    } while (offset != null);
+    return items;
+  };
+  const discover = (runtime, force = false) => {
+    if (!runtime) return Promise.resolve([]);
+    if (!force && catalogs.has(runtime)) return catalogs.get(runtime);
+    const query = "?capability=mail.v1&runtime_provider_id=" + encodeURIComponent(runtime);
+    const pending = (async () => {
+      const items = force ? (await write("catalog/refresh" + query)).items : await loadCatalog(query);
+      return items.filter(item => item.runtime_provider_id === runtime && item.source_kind !== "local_plugin"
+        && item.capabilities?.some(entry => entry.capability === "mail.v1"));
+    })();
+    catalogs.set(runtime, pending);
+    pending.catch(() => { if (catalogs.get(runtime) === pending) catalogs.delete(runtime); });
+    return pending;
+  };
+
+  const permissions = async (c, panel, showTools = false) => {
+    if (!c.callable || !c.ready) return;
+    const generation = viewGeneration;
+    panel.replaceChildren(element("p", "", copy.loading));
+    panel.hidden = false;
+    const items = await discover(c.provider_id);
+    if (generation !== viewGeneration || !panel.isConnected || panel.hidden || panel.dataset.mode !== String(showTools)) return;
+    const item = items.find(i => i.catalog_id === c.catalog_id && i.native_id === c.native_id
+      && i.integration_backend_id === c.backend_id && i.source_kind === "mcp_server"
+      && (!i.connection || i.connection.connection_id === c.connection_id));
+    if (!item || !item.compatibility?.supported) {
+      panel.replaceChildren(element("p", "", copy.unavailable));
+      return;
+    }
+    const form = element("form", "mail-permissions");
+    const controls = [];
+    for (const operation of operations) {
+      const saved = c.bindings.find(b => b.operation === operation);
+      const tools = item.tools.filter(t => !t.display_only && t.mail_operation === operation && t.schema_hash);
+      const previous = saved && tools.find(t => t.native_tool === saved.native_tool && t.schema_hash === saved.schema_hash);
+      const invalid = saved && (!previous || saved.requires_review);
+      const only = tools.length === 1 && !tools[0].manual_selection && !invalid;
+      const chosen = previous || (only ? tools[0] : null);
+      const row = element("div", "mail-permission");
+      const checkbox = element("input");
+      checkbox.type = "checkbox";
+      checkbox.name = operation;
+      checkbox.checked = Boolean(chosen && (saved ? saved.enabled : operation !== "send"));
+      checkbox.disabled = !tools.length;
+      const label = element("label");
+      label.append(checkbox, copy[operation]);
+      row.append(label);
+      const select = element("select");
+      select.setAttribute("aria-label", copy[operation] + " · " + copy.tools);
+      select.dataset.toolFor = operation;
+      select.append(new Option(copy.select, ""));
+      for (const tool of tools) select.append(new Option(tool.native_tool, tool.native_tool));
+      select.value = chosen?.native_tool || "";
+      if (invalid) row.append(element("small", "plugin-binding-state", copy.chooseAgain));
+      if (!tools.length) row.append(element("small", "", copy.unavailable));
+      else if (showTools || !only) row.append(select);
+      else if (previous?.enabled) row.append(element("small", "", copy.enabled));
+      select.onchange = () => { checkbox.checked = !!select.value && operation !== "send"; };
+      controls.push({operation, checkbox, select, tools, saved, invalid});
+      form.append(row);
+    }
+    const save = element("button", "secondary-button plugin-accent-button", copy.confirm);
+    save.type = "submit";
+    save.disabled = controls.every(x => !x.tools.length);
+    form.append(element("small", "", copy.sendNote), save);
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      if (save.disabled || generation !== viewGeneration) return;
+      const changes = [];
+      for (const {operation, checkbox, select, tools, saved, invalid} of controls) {
+        const tool = tools.find(t => t.native_tool === select.value);
+        if (!tool && (checkbox.checked || (saved?.enabled && !invalid))) {
+          showNotice(copy.select + " · " + copy[operation], "error");
+          select.focus();
+          return;
+        }
+        if (!tool || (!checkbox.checked && !saved?.enabled) ||
+            (saved && !invalid && saved.native_tool === tool.native_tool && saved.enabled === checkbox.checked)) continue;
+        changes.push({operation, payload: {native_server:c.native_id, native_tool:tool.native_tool,
+          expected_schema_hash:tool.schema_hash, enabled:checkbox.checked}});
+      }
+      form.inert = true;
+      save.disabled = true;
+      let message = copy.success;
+      let failed = false;
       try {
-        const value = await request(`/api/plugins/connections/${encodeURIComponent(connectionId)}/refresh`, { method: "POST" });
-        if (["ready", "disabled"].includes(value.connection?.status)) { showNotice(copy.success); await load(true); return; }
-        if (value.connection?.status === "installed_non_callable") { showNotice(copy.installedNonCallable); await load(true); return; }
-      } catch (error) { if (attempt === 59) showNotice(error.message, "error"); }
+        for (const change of changes) {
+          if (generation !== viewGeneration) return;
+          await write(pathFor(c) + "/bindings/mail.v1/" + change.operation, change.payload, "PUT");
+        }
+      } catch (error) { message = error.message; failed = true; catalogs.delete(c.provider_id); }
+      finally {
+        if (generation === viewGeneration) {
+          await loadConnections(true);
+          if (generation === viewGeneration) showNotice(message, failed ? "error" : "success");
+        }
+      }
+    };
+    panel.replaceChildren(form);
+    panel.scrollIntoView({block:"nearest"});
+  };
+
+  const renderConnections = (legacyOnly=false) => {
+    if (!legacyOnly) mailConnections.replaceChildren();
+    const rows = connections.filter(c => c.origin==="platform" ? !legacyOnly : !requestedRuntime || requestedRuntime === c.provider_id);
+    if (!rows.length) mailConnections.append(element("p", "plugin-mail-empty", copy.empty));
+    for (const c of rows) {
+      const state = connectionState(c);
+      const row = element("section", "plugin-mail-connection");
+      row.dataset.connectionId = c.connection_id;
+      const heading = element("div", "plugin-mail-connection-heading");
+      heading.append(element("strong", "", c.display_name + " · " + c.provider_id), element("span", "plugin-status", copy[state]));
+      const list = element("ul", "plugin-mail-operation-list");
+      for (const op of ["search", "read", "draft", "send"]) {
+        const binding = c.bindings?.find(b => b.operation === op);
+        const label = op === "draft" ? copy.local : binding?.requires_review ? copy.review
+          : c.origin==="platform" && state==="expired" ? copy.expired
+          : c.origin==="platform" && !c.available_operations.includes(op) ? (locale==="zh"?"需要授权":"Authorization required")
+          : c.origin==="runtime" && !binding?.enabled && c.available_operations && !c.available_operations.includes(op)
+            ? (locale==="zh"?"暂不兼容":"Not compatible")
+          : !binding?.enabled ? copy.off : c.ready && c.callable ? copy.enabled : copy.unavailable;
+        list.append(element("li", "", copy[op] + " · " + label));
+      }
+      const buttons = element("div", "plugin-mail-connection-actions");
+      const panel = element("div", "mail-permission-panel");
+      panel.hidden = true;
+      const more = element("details", "mail-more");
+      more.append(element("summary", "secondary-button", copy.more));
+      if (c.origin==="platform") {
+        platform.render(c,row,heading,list,buttons,more);
+        mailConnections.append(row);
+        continue;
+      }
+      if(c.origin==="runtime") {
+        more.append(action(locale==="zh"?"迁移到平台管理":"Migrate to platform",()=>platform.choose(c),"plugin-link"));
+        for(const target of connections.filter(item=>item.origin==="platform" && item.ready)){
+          more.append(action((locale==="zh"?"迁移工作流至 ":"Migrate workflows to ")+target.address,()=>platform.impacts(c,target),"plugin-link"));
+        }
+      }
+      const showPermissions = async (tools) => {
+        if (!panel.hidden && panel.dataset.mode === String(tools)) { panel.hidden = true; return; }
+        panel.dataset.mode = String(tools);
+        try { await permissions(c, panel, tools); }
+        catch (error) { panel.replaceChildren(element("p", "", copy.failed)); throw error; }
+      };
+      const refresh = async (toggle) => {
+        const generation = viewGeneration;
+        if (toggle) {
+          const digest = c.enabled ? await confirmAccount(c) : null;
+          if (c.enabled && !digest) return;
+          await write(pathFor(c) + "/enabled", {enabled:!c.enabled,impact_digest:digest}, "PUT");
+        }
+        else await write(pathFor(c) + "/refresh");
+        catalogs.delete(c.provider_id);
+        if (generation === viewGeneration) await loadConnections(true);
+      };
+      buttons.append(action(copy.refresh, () => refresh(false)));
+      if (c.ready && c.callable) {
+        const button = action(copy.permissions, () => showPermissions(false));
+        button.dataset.permissions = "";
+        buttons.append(button);
+        more.append(action(copy.tools, () => showPermissions(true), "plugin-link"));
+      }
+      if (!c.runtime_managed_auth && c.source_kind === "mcp_server" && c.enabled && (state === "expired" || c.auth_status === "logged_in")) {
+        more.append(action(copy.auth, async () => {
+          const token = viewGeneration;
+          const result = await write(pathFor(c) + "/authenticate");
+          if (token === viewGeneration) await authorize(result);
+        }, "plugin-link"));
+      }
+      if (c.custom_mail) more.append(action(copy.edit, () => openSetup(c), "plugin-link"));
+      if (c.callable || c.custom_mail) more.append(action(c.enabled ? copy.disable : copy.enable, () => refresh(true), "plugin-link"));
+      more.append(element("p", "", [copy.diagnosis, c.status, c.auth_status, c.health_status].join(" · ")),
+                  element("p", "", copy.refs + " · " + (c.workflow_reference_count ?? 0)));
+      buttons.append(more);
+      row.append(heading, list, buttons, panel);
+      mailConnections.append(row);
+    }
+  };
+  const navigate = (opened) => root.dispatchEvent(new CustomEvent("mail-navigate", {detail:opened}));
+  const show = (section) => {
+    ++viewGeneration;
+    ++pollGeneration;
+    alert.hidden = true;
+    manage.hidden = section !== manage;
+    setupPanel.hidden = section !== setupPanel;
+    platform.section.hidden = section !== platform.section;
+    if (platform.section.hidden) platform.clear();
+    manageButton.setAttribute("aria-expanded", String(!manage.hidden));
+    addButton.setAttribute("aria-expanded", String(!setupPanel.hidden || !platform.section.hidden));
+    if (section) section.scrollIntoView({block:"nearest"});
+    return viewGeneration;
+  };
+  const focusConnection = async (id) => {
+    const row = Array.from(mailConnections.children).find(el => el.dataset.connectionId === id);
+    if (row) {
+      row.scrollIntoView({block:"nearest"});
+      const c = connections.find(item => item.connection_id === id);
+      if (c?.ready && c.callable && !c.bindings.length) row.querySelector("[data-permissions]")?.click();
+    }
+  };
+  const authorize = async result => {
+    const c = result.connection;
+    if (result.url) window.open(result.url, "_blank", "noopener,noreferrer");
+    if (!c) return;
+    const generation = ++pollGeneration;
+    const poll = result.outcome === "open_auth_url" || result.outcome === "open_install_url" || !!result.url;
+    if (!poll) return;
+    catalogs.delete(c.provider_id);
+    showNotice(copy.polling);
+    for (let attempt = 0; attempt < 60 && generation === pollGeneration; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      if (generation !== pollGeneration) return;
+      try {
+        const value = await write(pathFor(c) + "/refresh");
+        if (generation !== pollGeneration) return;
+        if (["ready", "disabled", "installed_non_callable"].includes(value.connection?.status)) {
+          catalogs.delete(c.provider_id);
+          showNotice(value.connection.status === "installed_non_callable" ? copy.installedNonCallable : copy.success);
+          if (await loadConnections(true)) await focusConnection(c.connection_id);
+          return;
+        }
+      } catch (error) { if (attempt === 59 && generation === pollGeneration) showNotice(error.message, "error"); }
     }
     if (generation === pollGeneration) showNotice(copy.pollTimeout, "error");
   };
 
-  const beginAuthentication = async (connectionId) => {
-    const value = await request(`/api/plugins/connections/${encodeURIComponent(connectionId)}/authenticate`, { method: "POST" });
-    if (value.url) window.open(value.url, "_blank", "noopener,noreferrer");
-    if (value.connection?.connection_id) void pollConnection(value.connection.connection_id);
+  let choices = [];
+  let setupState = "idle";
+  let retryEdit = null;
+  const setupFailure = error => error?.name === "TimeoutError" ? copy.catalogTimeout : copy.failed;
+  const setCatalogState = (state, message = "", items = []) => {
+    setupState = state;
+    choices = items;
+    const busy = state === "options" || state === "loading";
+    mailApp.replaceChildren(...items.map(item => new Option(item.display?.[locale] || item.name || item.native_id, item.catalog_id)));
+    mailApp.setAttribute("aria-busy", String(busy));
+    appStatus.dataset.state = state;
+    appStatus.textContent = message;
+    retryCatalog.disabled = busy || state === "unavailable";
+    retryCatalog.textContent = state === "failed" || state === "optionsFailed" ? copy.retry : copy.refresh;
+    moreApps.hidden = !selectedSetupOption()?.find_available_apps || busy || state === "optionsFailed" || state === "unavailable";
+    moreApps.disabled = false;
+    moreStatus.hidden = true;
+    moreStatus.textContent = "";
+    renderSetupMode();
   };
-
-  const editConnection = async (item) => {
-    openSetup();
+  const renderSetupMode = () => {
+    const item = choices.find(i => i.catalog_id === mailApp.value);
+    const existing = item && connections.find(c => c.catalog_id === item.catalog_id && c.provider_id === setupRuntime.value);
+    const unavailable = item && (item.compatibility?.supported === false ||
+      (item.source_kind === "app" && (item.installed || item.installable === false)));
+    appSetup.hidden = custom.open;
+    // Native details hides its fields when collapsed. Its toggle event fires after opening.
+    mailApp.disabled = custom.open || !choices.length;
+    submitSetup.disabled = saving || !selectedSetupOption()?.enabled ||
+      (!custom.open && (!item || (unavailable && !existing)));
+    submitSetup.textContent = saving ? copy.validating : custom.open ? copy.saveConnect : existing ? copy.existing : copy.connect;
+    if (item) {
+      const state = (unavailable || item.source_kind === "app") ? copy.viewOnly : existing ? copy[connectionState(existing)]
+        : item.auth_status === "logged_in" ? copy.authorized : copy.reconnect;
+      const available = item.capabilities.find(cap => cap.capability === "mail.v1")?.operations || [];
+      const labels = operations.filter(op => available.includes(op)).map(op => copy[op]);
+      appStatus.textContent = [state, ...labels].join(" · ");
+    }
+  };
+  const selectRuntime = async (force = false) => {
+    const id = ++viewGeneration;
+    const runtime = setupRuntime.value;
+    const option = selectedSetupOption();
+    setupErrors.hidden = true;
+    setupForm.elements.namedItem("native_id").disabled = false;
+    activeSetupId = null;
+    custom.open = false;
+    custom.hidden = !option?.modes?.some(m => m.id === "http_mcp" && m.enabled !== false) || !option?.enabled;
+    runtimeBlocker.textContent = option?.enabled ? "" : copy.setupUnavailable;
+    if (!option?.enabled) return setCatalogState("unavailable");
+    setCatalogState("loading", copy.loading);
     try {
-      const value = await request("/api/plugins/setup-drafts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ integration_backend_id: item.integration_backend_id, mode: "http_mcp", connection_id: item.connection.connection_id }) });
-      populateSetup(value.setup);
-    } catch (error) { showSetupErrors([{ message: error.message }]); }
-  };
-
-  const mailOperationsForTool = (item, tool) => {
-    const serverIdentity = `${item.native_id || ""} ${item.name || ""}`.toLowerCase();
-    const toolIdentity = `${tool.native_tool || ""} ${tool.title || ""}`.toLowerCase();
-    if (!["mail", "email", "gmail", "outlook"].some((word) => serverIdentity.includes(word) || toolIdentity.includes(word))) return [];
-    const operations = [];
-    if (["search", "list", "query", "find"].some((word) => toolIdentity.includes(word))) operations.push("search");
-    if (["read", "get", "fetch"].some((word) => toolIdentity.includes(word))) operations.push("read");
-    if (["send", "reply", "forward"].some((word) => toolIdentity.includes(word))) operations.push("send");
-    return operations;
-  };
-
-  const createBindingControl = (item, tool) => {
-    const existingBindings = (item.bindings || []).filter((value) => value.capability === "mail.v1" && value.native_tool === tool.native_tool);
-    const operations = [...new Set([...mailOperationsForTool(item, tool), ...existingBindings.map((value) => value.operation)])];
-    const preferredBinding = existingBindings.find((value) => value.enabled) || existingBindings[0];
-    const wrap = element("div", `plugin-tool-binding${existingBindings.length ? " is-bound" : ""}`);
-    const summary = element("div");
-    summary.append(element("strong", "", tool.title || tool.native_tool), element("code", "", tool.native_tool));
-    if (existingBindings.length) {
-      const stateText = existingBindings.map((value) => `${copy.bound}: mail.v1/${value.operation}${value.enabled ? "" : ` · ${copy.bindingDisabled}`}`).join(" · ");
-      summary.append(element("small", `plugin-binding-state${existingBindings.some((value) => value.enabled) ? " is-active" : " is-disabled"}`, stateText));
-    }
-    const select = element("select");
-    select.append(new Option(copy.chooseOperation, ""));
-    for (const operation of operations) select.append(new Option(`mail.v1/${operation}`, operation));
-    if (preferredBinding) select.value = preferredBinding.operation;
-    const bind = element("button", "secondary-button", copy.bind);
-    const syncBindState = () => { bind.disabled = !item.connection || !select.value; };
-    select.addEventListener("change", syncBindState);
-    syncBindState();
-    bind.addEventListener("click", async () => {
-      bind.disabled = true;
-      try {
-        if (!item.connection) throw new Error(copy.missingConnection);
-        const operation = select.value;
-        if (!operation) return;
-        const existing = (item.bindings || []).find((value) => value.capability === "mail.v1" && value.operation === operation && value.native_tool === tool.native_tool);
-        const enableBinding = operation !== "send" || Boolean(existing);
-        if (operation === "send" && enableBinding && !window.confirm(copy.sendDisabled)) return;
-        await request(`/api/plugins/connections/${encodeURIComponent(item.connection.connection_id)}/bindings/mail.v1/${operation}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ native_server: item.native_id, native_tool: tool.native_tool, expected_schema_hash: tool.schema_hash, enabled: enableBinding, argument_mapping: existing?.snapshot?.argument_mapping || {} }) });
-        showNotice(operation === "send" && !enableBinding ? copy.sendDisabled : copy.success); await load();
-      } catch (error) { showNotice(error.message, "error"); } finally { syncBindState(); }
-    });
-    wrap.append(summary, select, bind); return wrap;
-  };
-
-  const render = () => {
-    grid.replaceChildren();
-    const visible = catalog.filter((item) => {
-      const capabilities = item.capabilities || [];
-      const mailMatch = item.source_kind !== "local_plugin" && capabilities.some((entry) => entry.capability === "mail.v1");
-      const requestedMatch = !requestedCapability || capabilities.some((entry) => entry.capability === requestedCapability && (!requestedOperation || (entry.operations || []).includes(requestedOperation)));
-      return mailMatch && requestedMatch && (!sourceFilter.value || item.source_kind === sourceFilter.value) && (!runtimeFilter.value || item.runtime_provider_id === runtimeFilter.value) && (!stateFilter.value || item.connection_status === stateFilter.value);
-    });
-    if (!visible.length) grid.append(element("p", "plugin-empty", copy.noItems));
-    for (const item of visible) {
-      const card = element("article", "plugin-card"); const heading = element("header", "plugin-card-heading"); const titleWrap = element("div");
-      titleWrap.append(element("h2", "", item.display?.[locale] || item.name || item.native_id), element("code", "", `${item.integration_backend_id} · ${item.native_id}`));
-      heading.append(titleWrap, element("span", `plugin-status status-${item.connection_status}`, item.connection_status));
-      const facts = element("dl", "plugin-facts"); facts.append(element("dt", "", copy.source), element("dd", "", `${sourceLabel(item.source_kind)}${item.runtime_provider_id ? ` · ${item.runtime_provider_id}` : ""}`), element("dt", "", copy.authentication), element("dd", "", item.auth_status || "—"), element("dt", "", copy.health), element("dd", "", item.health_status || "—"), element("dt", "", copy.workflowRefs), element("dd", "", String(item.workflow_reference_count || 0)));
-      const capabilities = element("section", "plugin-card-section"); capabilities.append(element("h3", "", copy.capability), element("p", "", capabilityText(item)));
-      if (item.connection_status === "installed_non_callable") capabilities.append(element("p", "plugin-inline-warning", copy.installedNonCallable));
-      const detail = element("details", "plugin-card-details"); detail.append(element("summary", "", copy.details)); const detailBody = element("div", "plugin-card-detail-body"); detailBody.append(element("p", "", copy.configuredByRuntime));
-      if ((item.compatibility?.blockers || []).length) detailBody.append(element("p", "plugin-adapter-blocker", `${copy.blockers}: ${item.compatibility.blockers.join(", ")}`));
-      const callableTools = (item.tools || []).filter((tool) => !tool.display_only && (mailOperationsForTool(item, tool).length || (item.bindings || []).some((binding) => binding.capability === "mail.v1" && binding.native_tool === tool.native_tool)));
-      if (callableTools.length) { detailBody.append(element("h3", "", copy.tools)); for (const tool of callableTools) detailBody.append(createBindingControl(item, tool)); } detail.append(detailBody);
-      const actions = element("footer", "plugin-card-actions");
-      if (!item.connection) {
-        const connect = element("button", "secondary-button", copy.connect); connect.disabled = item.compatibility?.supported === false;
-        connect.addEventListener("click", async () => { connect.disabled = true; try { const value = await request(`/api/plugins/catalog/${encodeURIComponent(item.catalog_id)}/connect`, { method: "POST" }); if (value.url) window.open(value.url, "_blank", "noopener,noreferrer"); showNotice(copy.success); if (value.connection?.connection_id && value.outcome === "open_auth_url") void pollConnection(value.connection.connection_id); else await load(true); } catch (error) { showNotice(error.message, "error"); } finally { connect.disabled = false; } }); actions.append(connect);
-      } else {
-        const refresh = element("button", "secondary-button", copy.refreshState); const toggle = element("button", "secondary-button", item.enabled ? copy.disable : copy.enable);
-        refresh.addEventListener("click", async () => { refresh.disabled = true; try { await request(`/api/plugins/connections/${encodeURIComponent(item.connection.connection_id)}/refresh`, { method: "POST" }); await load(); } catch (error) { showNotice(error.message, "error"); } finally { refresh.disabled = false; } });
-        toggle.addEventListener("click", async () => { toggle.disabled = true; try { await request(`/api/plugins/connections/${encodeURIComponent(item.connection.connection_id)}/enabled`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: !item.enabled }) }); await load(); } catch (error) { showNotice(error.message, "error"); } finally { toggle.disabled = false; } }); actions.append(refresh, toggle);
-        if (["required", "expired", "not_logged_in", "notLoggedIn"].includes(item.auth_status) || item.connection_status === "authentication_required") {
-          const authenticate = element("button", "secondary-button", copy.reconnect); authenticate.addEventListener("click", async () => { authenticate.disabled = true; try { await beginAuthentication(item.connection.connection_id); } catch (error) { showNotice(error.message, "error"); } finally { authenticate.disabled = false; } }); actions.append(authenticate);
-        }
-        if (item.source_kind === "mcp_server" && item.connection.metadata?.configuration_origin === "platform_user_config") {
-          const edit = element("button", "secondary-button", copy.editConfig); edit.addEventListener("click", () => void editConnection(item)); actions.append(edit);
-        }
-      }
-      card.append(heading, capabilities, facts, detail, actions); grid.append(card);
-    }
-  };
-
-  const renderMailOverview = () => {
-    mailConnections.replaceChildren();
-    const mailItems = catalog.filter((item) => item.source_kind !== "local_plugin" && (item.capabilities || []).some((entry) => entry.capability === "mail.v1"));
-    const mailConnectionsList = connections.filter((connection) =>
-      mailItems.some((item) => item.connection?.connection_id === connection.connection_id)
-      || (bindingsByConnection.get(connection.connection_id) || []).some((binding) => binding.capability === "mail.v1")
-      || (connection.metadata?.catalog_snapshot?.capabilities || []).some((entry) => entry.capability === "mail.v1")
-    );
-    if (!mailConnectionsList.length) {
-      mailOverallStatus.textContent = copy.mailUnconfigured;
-      mailConnections.append(element("p", "plugin-mail-empty", copy.mailNoConnections));
+      const result = await discover(runtime, force);
+      if (id !== viewGeneration) return;
+      setCatalogState("ready", result.length ? "" : copy.noMailApps, result);
+    } catch (error) {
+      if (id === viewGeneration) setCatalogState("failed", setupFailure(error));
       return;
     }
-    let readyConnectionCount = 0;
-    let partiallyReadyCount = 0;
-    const connectionStates = [];
-    for (const connection of mailConnectionsList) {
-      const item = catalog.find((entry) => entry.connection?.connection_id === connection.connection_id);
-      const bindings = (bindingsByConnection.get(connection.connection_id) || []).filter((binding) => binding.capability === "mail.v1");
-      const connectionReady = connection.enabled && connection.status === "ready" && !["failed", "unhealthy", "unavailable"].includes(connection.health_status) && !["expired", "not_logged_in", "required", "reauthentication_required"].includes(connection.auth_status);
-      const operationStatus = (operation) => {
-        const binding = bindings.find((entry) => entry.operation === operation);
-        if (!binding) return copy.mailOperationUnavailable;
-        if (!binding.enabled) return copy.mailOperationDisabled;
-        const tool = (item?.tools || []).find((entry) => !entry.display_only && entry.native_tool === binding.native_tool && entry.schema_hash === binding.schema_hash);
-        const bindingSafe = operation === "send" ? binding.side_effect && binding.approval_policy === "always" : binding.read_only;
-        return connectionReady && item?.compatibility?.supported !== false && item?.native_id === binding.native_server && bindingSafe && tool ? copy.mailOperationReady : copy.mailOperationUnavailable;
-      };
-      const statuses = ["search", "read", "send"].map(operationStatus);
-      const readyCount = statuses.filter((status) => status === copy.mailOperationReady).length;
-      if (readyCount === 3) readyConnectionCount += 1;
-      else if (readyCount) partiallyReadyCount += 1;
-      let state = readyCount === 3 ? copy.mailReady : readyCount ? copy.mailPartial : copy.mailIncomplete;
-      if (!connection.enabled || connection.status === "disabled") state = copy.mailDisabled;
-      else if (["authentication_required", "not_logged_in", "expired", "required", "reauthentication_required"].includes(connection.status) || ["not_logged_in", "expired", "required", "reauthentication_required"].includes(connection.auth_status)) state = copy.mailAuthRequired;
-      else if (["unhealthy", "failed", "unavailable"].includes(connection.status) || ["unhealthy", "failed", "unavailable"].includes(connection.health_status)) state = copy.mailUnhealthy;
-      connectionStates.push(state);
-      const row = element("section", "plugin-mail-connection");
-      row.dataset.connectionId = connection.connection_id;
-      const heading = element("div", "plugin-mail-connection-heading");
-      heading.append(element("strong", "", connection.display_name || connection.native_id), element("span", "plugin-status", state));
-      row.append(heading);
-      const authLabel = ["logged_in", "authenticated"].includes(connection.auth_status) ? copy.authenticated : state === copy.mailAuthRequired ? copy.mailAuthRequired : copy.authenticationUnknown;
-      const healthLabel = ["healthy", "ok", "ready"].includes(connection.health_status) ? copy.healthy : state === copy.mailUnhealthy ? copy.mailUnhealthy : copy.healthUnknown;
-      const facts = element("p", "plugin-mail-connection-facts", `${copy.authentication}: ${authLabel} · ${copy.health}: ${healthLabel}`);
-      row.append(facts);
-      const operations = element("ul", "plugin-mail-operation-list");
-      for (const [label, status] of [[copy.mailSearch, statuses[0]], [copy.mailRead, statuses[1]], [copy.mailLocalDraft, copy.mailOperationReady], [copy.mailSend, statuses[2]]]) {
-        const entry = element("li", "", `${label}: ${status}`);
-        operations.append(entry);
-      }
-      row.append(operations);
-      const actions = element("div", "plugin-mail-connection-actions");
-      const refresh = element("button", "secondary-button", copy.refreshState);
-      refresh.type = "button";
-      refresh.addEventListener("click", async () => { refresh.disabled = true; try { await request(`/api/plugins/connections/${encodeURIComponent(connection.connection_id)}/refresh`, { method: "POST" }); await load(true); } catch (error) { showNotice(error.message, "error"); } finally { refresh.disabled = false; } });
-      actions.append(refresh);
-      if (state === copy.mailAuthRequired) {
-        const authenticate = element("button", "secondary-button", copy.reconnect);
-        authenticate.type = "button";
-        authenticate.addEventListener("click", async () => { authenticate.disabled = true; try { await beginAuthentication(connection.connection_id); } catch (error) { showNotice(error.message, "error"); } finally { authenticate.disabled = false; } });
-        actions.append(authenticate);
-      }
-      const toggle = element("button", "secondary-button", connection.enabled ? copy.disable : copy.enable);
-      toggle.type = "button";
-      toggle.addEventListener("click", async () => { toggle.disabled = true; try { await request(`/api/plugins/connections/${encodeURIComponent(connection.connection_id)}/enabled`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: !connection.enabled }) }); await load(true); } catch (error) { showNotice(error.message, "error"); } finally { toggle.disabled = false; } });
-      actions.append(toggle);
-      row.append(actions);
-      mailConnections.append(row);
-    }
-    mailOverallStatus.textContent = readyConnectionCount ? copy.mailReady
-      : partiallyReadyCount ? copy.mailPartial
-      : connectionStates.includes(copy.mailAuthRequired) ? copy.mailAuthRequired
-      : connectionStates.includes(copy.mailUnhealthy) ? copy.mailUnhealthy
-      : connectionStates.every((state) => state === copy.mailDisabled) ? copy.mailDisabled
-      : copy.mailIncomplete;
-  };
-
-  const load = async (force = false) => {
+    // A diagnostic failure must never discard successfully discovered services.
     try {
-      const optionsPromise = request("/api/plugins/setup-options?capability=mail.v1").catch(() => ({ items: [] }));
-      let catalogResult;
-      if (force) catalogResult = await request("/api/plugins/catalog/refresh", { method: "POST" });
-      else {
-        const items = []; let offset = 0;
-        do { const page = await request(`/api/plugins/catalog?offset=${offset}&limit=100`); items.push(...(page.items || [])); offset = page.next_offset == null ? -1 : Number(page.next_offset); } while (offset >= 0);
-        catalogResult = { items };
+      const adapters = await request("runtime-adapters");
+      if (id !== viewGeneration) return;
+      const current = adapters.items.find(item => item.runtime_provider_id === runtime);
+      if (current?.last_error || Object.values(current?.source_status || {}).some(source => source.status === "error")) {
+        catalogs.delete(runtime);
+        if (choices.length) runtimeBlocker.textContent = copy.partial;
+        else if (!moreApps.disabled) setCatalogState("failed", copy.failed);
       }
-      const [adapterResult, setupResult, connectionResult] = await Promise.all([request("/api/plugins/runtime-adapters"), optionsPromise, request("/api/plugins/connections")]);
-      catalog = catalogResult.items || []; setupOptions = setupResult.items || []; connections = connectionResult.items || [];
-      bindingsByConnection = new Map(await Promise.all(connections.map(async (connection) => {
-        const response = await request(`/api/plugins/connections/${encodeURIComponent(connection.connection_id)}/bindings`);
-        return [connection.connection_id, response.items || []];
-      })));
-      const statusByRuntime = Object.fromEntries((adapterResult.items || []).map((item) => [item.runtime_provider_id, item.source_status || {}]));
-      for (const option of setupOptions) option.source_status = statusByRuntime[option.runtime_provider_id] || {};
-      renderAdapters(adapterResult.items || []); renderSetupRuntime(); alert.hidden = true; render(); renderMailOverview();
-    } catch (error) { mailOverallStatus.textContent = copy.mailUnavailable; showNotice(error?.message || copy.unavailable, "error"); }
+    } catch { if (id === viewGeneration) runtimeBlocker.textContent = copy.partial; }
   };
-
-  setupRuntime?.addEventListener("change", renderSetupMode);
-  for (const radio of setupForm?.querySelectorAll('input[name="mode"]') || []) radio.addEventListener("change", renderSetupMode);
-  setupForm?.elements.namedItem("auth_mode")?.addEventListener("change", (event) => { envField.hidden = event.currentTarget.value !== "bearer_env"; });
-  setupForm?.addEventListener("submit", async (event) => {
-    event.preventDefault(); setupErrors.hidden = true; submitSetup.disabled = true; const oldText = submitSetup.textContent; submitSetup.textContent = copy.validating;
+  const openSetup = async (edit = null) => {
+    const id = show(setupPanel);
+    setupForm.reset();
+    retryEdit = edit;
+    setupOptions = [];
+    setupRuntime.disabled = true;
+    setupForm.elements.namedItem("native_id").disabled = false;
+    setupRuntime.replaceChildren();
+    custom.querySelector("summary").inert = false;
+    custom.open = false;
+    custom.hidden = true;
+    envField.hidden = true;
+    activeSetupId = editingConnectionId = null;
+    setupErrors.hidden = true;
+    runtimeBlocker.textContent = copy.loading;
+    setCatalogState("options");
     try {
-      if (selectedMode() === "runtime_app") {
-        const item = catalog.find((value) => value.catalog_id === mailApp.value); if (!item) throw new Error(copy.noMailApps);
-        const result = await request(`/api/plugins/catalog/${encodeURIComponent(item.catalog_id)}/connect`, { method: "POST" });
-        if (result.url) window.open(result.url, "_blank", "noopener,noreferrer"); closeSetup(); showNotice(result.outcome === "open_install_url" ? copy.success : copy.polling);
-        if (result.connection?.connection_id) void pollConnection(result.connection.connection_id); else window.setTimeout(() => void load(true), 2000);
+      const options = await request("setup-options?capability=mail.v1");
+      if (id !== viewGeneration) return;
+      setupOptions = options.items;
+      setupRuntime.disabled = !setupOptions.some(option => option.enabled);
+      const selected = edit?.provider_id || requestedRuntime || setupOptions.find(o => o.enabled)?.runtime_provider_id;
+      for (const option of setupOptions) {
+        const provider = option.runtime_provider_id;
+        const entry = new Option(provider, provider, false, provider === selected);
+        entry.disabled = !option.enabled || Boolean(requestedRuntime && provider !== requestedRuntime);
+        setupRuntime.append(entry);
+      }
+      setupRuntime.value = selected || "";
+      if (requestedRuntime && !selectedSetupOption()) {
+        setupRuntime.append(new Option(requestedRuntime, requestedRuntime, true, true));
+        setupRuntime.disabled = true;
+      }
+      if (edit) {
+        setupRuntime.disabled = true;
+        const result = await write("setup-drafts", {integration_backend_id:edit.backend_id,mode:"http_mcp",connection_id:edit.connection_id});
+        if (id !== viewGeneration) return;
+        runtimeBlocker.textContent = "";
+        custom.hidden = false;
+        setCatalogState("ready");
+        populateSetup(result.setup);
       } else {
-        const payload = setupPayload();
-        let setup;
-        if (activeSetupId) setup = (await request(`/api/plugins/setup-drafts/${encodeURIComponent(activeSetupId)}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(setupUpdatePayload(payload)) })).setup;
-        else setup = (await request("/api/plugins/setup-drafts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) })).setup;
-        activeSetupId = setup.setup_id;
-        const validation = await request(`/api/plugins/setup-drafts/${encodeURIComponent(activeSetupId)}/validate`, { method: "POST" });
-        if (!validation.valid) { showSetupErrors(validation.errors || []); return; }
-        const result = await request(`/api/plugins/setup-drafts/${encodeURIComponent(activeSetupId)}/commit`, { method: "POST" });
-        if (result.url) window.open(result.url, "_blank", "noopener,noreferrer");
-        const commitWarning = result.authentication_warning?.message || result.reload_warning?.message;
-        closeSetup(); showNotice(commitWarning || (result.outcome === "open_auth_url" ? copy.polling : copy.success), commitWarning ? "error" : "success"); await load(true);
-        if (result.connection?.connection_id && result.outcome === "open_auth_url") void pollConnection(result.connection.connection_id);
+        setupRuntime.focus();
+        await selectRuntime();
       }
-    } catch (error) { showSetupErrors([{ message: error.message }]); }
-    finally { submitSetup.disabled = false; submitSetup.textContent = oldText; }
+    } catch (error) {
+      if (id !== viewGeneration) return;
+      runtimeBlocker.textContent = edit ? "" : copy.optionsFailed;
+      setCatalogState("optionsFailed", edit ? setupFailure(error) : "");
+    }
+  };
+  const closeSetup = () => {
+    if (saving) return;
+    if (new URLSearchParams(location.search).get("capability") === "mail.v1" || new URLSearchParams(location.search).get("tab") === "external") {
+      show(manage);
+      manageLoad = loadConnections(true);
+    }
+    else show(null);
+    addButton.focus();
+  };
+  setupRuntime.onchange = () => {
+    for (const field of mcpSetup.querySelectorAll("input")) field.value = "";
+    setFieldValue("auth_mode", "oauth");
+    envField.hidden = true;
+    void selectRuntime();
+  };
+  mailApp.onchange = custom.ontoggle = renderSetupMode;
+  retryCatalog.onclick = () => {
+    if (setupState === "optionsFailed") void openSetup(retryEdit);
+    else void selectRuntime(true);
+  };
+  moreApps.onclick = async () => {
+    const id = viewGeneration;
+    const runtime = setupRuntime.value;
+    moreApps.disabled = retryCatalog.disabled = true;
+    moreStatus.hidden = false;
+    moreStatus.textContent = copy.searching;
+    try {
+      const other = await loadCatalog("?capability=mail.v1&source_kind=app&runtime_provider_id=" + encodeURIComponent(runtime),
+        {signal: AbortSignal.timeout(90000)});
+      if (id !== viewGeneration) return;
+      const available = other.filter(item => item.runtime_provider_id === runtime && item.source_kind === "app"
+        && item.installable && !item.installed && item.capabilities?.some(cap => cap.capability === "mail.v1")
+        && !choices.some(choice => choice.catalog_id === item.catalog_id));
+      if (!available.length) { moreStatus.textContent = copy.noMoreApps; return; }
+      const selected = mailApp.value;
+      setCatalogState("ready", "", [...choices, ...available]);
+      if (selected) mailApp.value = selected;
+      renderSetupMode();
+      moreApps.hidden = true;
+      mailApp.focus();
+    } catch (error) {
+      if (id === viewGeneration) moreStatus.textContent = setupFailure(error);
+    } finally {
+      if (id === viewGeneration) moreApps.disabled = retryCatalog.disabled = false;
+    }
+  };
+  setupForm.elements.namedItem("auth_mode").onchange = event => { envField.hidden = event.target.value !== "bearer_env"; };
+  setupForm.onsubmit = async event => {
+    event.preventDefault();
+    if (saving || submitSetup.disabled) return;
+    const id = viewGeneration;
+    saving = true;
+    setupForm.inert = true;
+    setupErrors.hidden = true;
+    renderSetupMode();
+    try {
+      let result;
+      if (custom.open) {
+        const payload = setupPayload();
+        const value = activeSetupId
+          ? await write("setup-drafts/" + encodeURIComponent(activeSetupId), setupUpdatePayload(payload), "PUT")
+          : await write("setup-drafts", payload);
+        if (id !== viewGeneration) return;
+        activeSetupId = value.setup.setup_id;
+        const path = "setup-drafts/" + encodeURIComponent(activeSetupId);
+        const validation = await write(path + "/validate");
+        if (id !== viewGeneration) return;
+        if (!validation.valid) { showSetupErrors(validation.errors); return; }
+        result = await write(path + "/commit");
+        catalogs.delete(setupRuntime.value);
+      } else {
+        const item = choices.find(i => i.catalog_id === mailApp.value && i.runtime_provider_id === setupRuntime.value);
+        if (!item) throw new Error(copy.noMailApps);
+        const existing = connections.find(c => c.catalog_id === item.catalog_id && c.provider_id === setupRuntime.value);
+        result = existing ? {connection:existing} : await write("catalog/" + encodeURIComponent(item.catalog_id) + "/connect");
+      }
+      if (id !== viewGeneration) return;
+      const c = result.connection;
+      // Navigation owns the batch read. Do not request each connection again.
+      if (!manage.hidden || new URLSearchParams(location.search).get("capability") === "mail.v1"
+          || new URLSearchParams(location.search).get("tab") === "external") {
+        show(manage);
+        manageLoad = loadConnections(true);
+      } else navigate(true);
+      const token = viewGeneration;
+      const warning = result.authentication_warning?.message || result.reload_warning?.message;
+      if (warning) showNotice(warning, "error");
+      const auth = authorize(result);
+      if (await manageLoad && token === viewGeneration && c) await focusConnection(c.connection_id);
+      void auth.catch(error => { if (token === viewGeneration) showNotice(error.message,"error"); });
+    } catch (error) { if (id === viewGeneration) showSetupErrors([error]); }
+    finally { saving = false; setupForm.inert = false; renderSetupMode(); }
+  };
+  root.addEventListener("mail-route", event => {
+    const {core, panel, params} = event.detail;
+    show(panel ? manage : null);
+    requestedRuntime = params.get("runtime") || "";
+    if (core) { ++summaryGeneration; return; }
+    ++summaryGeneration;
+    const context = root.querySelector("[data-mail-context]");
+    const op = params.get("operation");
+    context.textContent = [requestedRuntime, operations.includes(op) || op === "draft" ? copy[op] : op].filter(Boolean).join(" · ");
+    context.hidden = !context.textContent;
+    if (panel) {
+      mailConnections.replaceChildren(element("p", "", copy.loading));
+      manageLoad = loadConnections(true);
+      root.querySelector("#mail-management-title").focus({preventScroll:true});
+    } else if (!summaryLoaded) void loadConnections();
   });
-
-  for (const control of [sourceFilter, runtimeFilter, stateFilter]) control?.addEventListener("change", render);
-  if (requestedRuntime) runtimeFilter.dataset.requestedValue = requestedRuntime;
-  root?.querySelector("[data-add-mail]")?.addEventListener("click", openSetup);
-  root?.querySelector("[data-close-setup]")?.addEventListener("click", closeSetup);
-  root?.querySelector("[data-cancel-setup]")?.addEventListener("click", closeSetup);
-  root?.querySelector("[data-rescan]")?.addEventListener("click", async (event) => { event.currentTarget.disabled = true; try { await load(true); } finally { event.currentTarget.disabled = false; } });
-  root?.querySelector("[data-mail-rescan]")?.addEventListener("click", async (event) => { event.currentTarget.disabled = true; try { await load(true); } finally { event.currentTarget.disabled = false; } });
-  load().then(() => { if (runtimeFilter.dataset.requestedValue) { runtimeFilter.value = runtimeFilter.dataset.requestedValue; render(); } });
+  manageButton.onclick = () => {
+    if (!manage.hidden) navigate(false);
+    else if ((!setupPanel.hidden || !platform.section.hidden) && (location.search.includes("capability=mail.v1") || location.search.includes("tab=external"))) closeSetup();
+    else navigate(true);
+  };
+  const platform = root.querySelector("#platform-mail").initialize({
+    root, apiBase, locale, copy, element, action, show, confirmAccount, close:closeSetup, legacy:()=>openSetup(),
+    generation:()=>viewGeneration, manage:async()=>{
+      if(!location.search.includes("capability=mail.v1") && !location.search.includes("tab=external"))navigate(true);
+      else if(manage.hidden){show(manage);await loadConnections(true);}
+      else await loadConnections(true);
+    }
+  });
+  addButton.onclick = () => { if (setupPanel.hidden && platform.section.hidden) void platform.choose(); else closeSetup(); };
+  root.querySelector("[data-close-manage]").onclick = () => { navigate(false); manageButton.focus(); };
+  root.querySelector("[data-close-setup]").onclick = closeSetup;
+  root.querySelector("[data-cancel-setup]").onclick = closeSetup;
+  root.addEventListener("keydown", event => {
+    if (event.key !== "Escape") return;
+    if (!setupPanel.hidden || !platform.section.hidden) closeSetup();
+    else if (!manage.hidden) { navigate(false); manageButton.focus(); }
+  });
 </script>

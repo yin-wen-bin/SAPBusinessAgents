@@ -15,8 +15,9 @@ def wait(client,run_id,statuses):
 
 
 @pytest.mark.parametrize('provider',['codex','workbuddy'])
-def test_real_api_submission_clarification_resume_and_persistence(tmp_path,provider):
-    app=fixture_app(tmp_path,provider)
+@pytest.mark.parametrize('delivery_status',['completed','inconclusive'])
+def test_real_api_submission_clarification_resume_and_persistence(tmp_path,provider,delivery_status):
+    app=fixture_app(tmp_path,provider,delivery_status=delivery_status)
     with TestClient(app) as client:
         response=client.post('/api/runs',json={'mode':'free_query','query':QUERY})
         assert response.status_code==202,response.text
@@ -30,7 +31,9 @@ def test_real_api_submission_clarification_resume_and_persistence(tmp_path,provi
         answer=client.post('/api/runs/'+run_id+'/input',json={'input':'公司代码1710','inputRequestId':control})
         assert answer.status_code==202,answer.text
         finished=wait(client,run_id,{'completed','failed','inconclusive'})
-        assert finished['status']=='completed',finished.get('error')
+        assert finished['status']==delivery_status,finished.get('error')
+        if delivery_status=='inconclusive':
+            assert 'offline_fixture_not_business_PASS' in str(finished['result'])
         assert finished['result']['completeness']['source_complete'] is True
         assert finished['result']['presentation']['validation_ref']
         assert finished['result']['harness']['stop_reason']!='limit_reached'

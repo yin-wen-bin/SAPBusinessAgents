@@ -1,28 +1,49 @@
 ---
+import { Boxes, Database, BookOpen, Network, Puzzle, RefreshCw, Search, ShieldCheck, X } from "@lucide/astro";
+import "../styles/plugin-management.css";
 import type { Locale } from "../lib/types";
 
 interface Props { locale: Locale }
 const { locale } = Astro.props;
 const api = import.meta.env.PUBLIC_SAPBA_API_URL || "http://127.0.0.1:8765";
+const zh = locale === "zh";
+// Only components bundled with the site can extend the drawer.
+const presentations = [
+  { id: "embedded-sap-odata", Icon: Database, text: zh ? "为查询和工作流提供只读 SAP 数据。" : "Read SAP data for queries and workflows." },
+  { id: "business-agent-catalog", Icon: Boxes, text: zh ? "管理业务 Agent 包及其可执行版本。" : "Manage business Agent packages and executable versions." },
+  { id: "sapskillhub", Icon: BookOpen, text: zh ? "发现并运行 SAPSkillhub 只读技能。" : "Find and run read-only SAPSkillhub skills." },
+  { id: "codex-runtime", Icon: Network, text: zh ? "将 Agent 任务交给选定的 Runtime 执行。" : "Route Agent tasks to the selected Runtime." },
+  { id: "", Icon: Puzzle, text: "" },
+];
 const copy = locale === "zh" ? {
-  title: "平台插件", description: "管理本机已批准的插件包、运行状态和配置。",
-  refresh: "重新扫描", loading: "正在读取平台插件…", empty: "没有可用的平台插件。",
+  title: "插件管理", core: "系统核心插件", extensions: "可扩展插件",
+  coreHint: "这些插件由平台统一维护，是系统运行所需的基础能力。", dependencies: "依赖", purpose: "用途",
+  normal: "正常", unconfigured: "未配置", partial: "部分可用", planned: "规划中", connected: "已连接", search: "搜索插件名称或 ID", filter: "按状态筛选", all: "全部状态",
+  clear: "清空筛选", noMatch: "没有符合条件的插件。", history: "历史记录", optional: "可选插件", more: "更多操作",
+  update: "可升级至", close: "关闭", discard: "有未保存的更改，确定放弃吗？", error: "异常", running: "任务执行中", unavailable: "不可安装",
+  retry: "重试", unavailablePlugin: "找不到此插件。",
+  status: "运行状态", refresh: "重新扫描", loading: "正在加载插件…", empty: "暂无插件。",
   install: "安装", enable: "启用", disable: "停用", health: "健康检查", upgrade: "升级", rollback: "回滚", uninstall: "卸载", configure: "配置",
   version: "当前版本", availableVersion: "可用版本", rollbackVersion: "可回滚版本", publisher: "发布者", source: "来源",
-  capabilities: "能力", permissions: "权限", details: "能力、权限与诊断", noPermissions: "未申请额外权限",
-  installed: "已安装", available: "待安装", enabled: "已启用", disabled: "已停用", protected: "核心插件", busy: "插件任务正在执行",
+  capabilities: "能力", permissions: "权限", details: "插件详情", noPermissions: "未申请额外权限",
+  installed: "已安装", available: "待安装", enabled: "已启用", disabled: "已停用", protected: "系统必需", busy: "插件任务正在执行",
   builtIn: "平台内置", localPackage: "可信本地包", disableFirst: "升级、回滚或卸载前请先停用插件。",
   uninstallConfirm: "卸载此插件？用户配置和历史记录将保留。", done: "操作完成。", failed: "操作失败，请核对当前状态。",
   noHealth: "尚未检查", healthy: "健康检查通过", unhealthy: "健康检查未通过", scanErrors: "部分插件包未通过校验",
   states: { discovered: "待检查", starting: "检查中", ready: "可用", degraded: "部分可用", failed: "异常", stopped: "已停止", disabled: "已停用" },
   permissionNames: { sap_read: "SAP 只读", sap_write: "SAP 写入", filesystem_write: "文件写入", arbitrary_shell: "Shell", arbitrary_code: "代码执行" },
 } : {
-  title: "Platform plugins", description: "Manage approved local plugin packages, runtime status, and settings.",
-  refresh: "Rescan", loading: "Loading platform plugins…", empty: "No platform plugins are available.",
+  title: "Plugin management", core: "System core plugins", extensions: "Extensions",
+  coreHint: "The platform maintains these required plugins and their versions.", dependencies: "Dependencies", purpose: "Purpose",
+  normal: "Healthy", unconfigured: "Not configured", partial: "Partially available", planned: "Planned", connected: "Connected", search: "Search by plugin name or ID", filter: "Filter by status", all: "All statuses",
+  clear: "Clear filters", noMatch: "No matching plugins.", history: "History", optional: "Optional", more: "More actions",
+  update: "Update to", close: "Close", discard: "Discard unsaved changes?", error: "Error", running: "Running tasks", unavailable: "Unavailable",
+  retry: "Retry", unavailablePlugin: "Plugin not found.",
+  status: "Runtime status", refresh: "Rescan", loading: "Loading plugins…", empty: "No plugins available.",
   install: "Install", enable: "Enable", disable: "Disable", health: "Health check", upgrade: "Upgrade", rollback: "Roll back", uninstall: "Uninstall", configure: "Configure",
   version: "Current version", availableVersion: "Available version", rollbackVersion: "Rollback version", publisher: "Publisher", source: "Source",
-  capabilities: "Capabilities", permissions: "Permissions", details: "Capabilities, permissions, and diagnostics", noPermissions: "No additional permissions requested",
-  installed: "Installed", available: "Available to install", enabled: "Enabled", disabled: "Disabled", protected: "Core plugin", busy: "Plugin tasks are running",
+  capabilities: "Capabilities", permissions: "Permissions", details: "Plugin details", noPermissions: "No additional permissions requested",
+  installed: "Installed", available: "Available to install", enabled: "Enabled", disabled: "Disabled", protected: "Required", busy: "Plugin tasks are running",
   builtIn: "Built into the platform", localPackage: "Trusted local package", disableFirst: "Disable this plugin before upgrading, rolling back, or uninstalling.",
   uninstallConfirm: "Uninstall this plugin? User settings and history will be retained.", done: "Operation completed.", failed: "Operation failed. Check the current state.",
   noHealth: "Not checked", healthy: "Health check passed", unhealthy: "Health check failed", scanErrors: "Some plugin packages failed validation",
@@ -31,270 +52,59 @@ const copy = locale === "zh" ? {
 };
 ---
 
-<section class="platform-plugins" data-platform-plugins data-api={api} data-locale={locale} data-copy={JSON.stringify(copy)} aria-labelledby="platform-plugin-title">
-  <header>
-    <div><h2 id="platform-plugin-title">{copy.title}</h2><p>{copy.description}</p></div>
-    <button type="button" class="secondary-button" data-platform-plugin-rescan>{copy.refresh}</button>
-  </header>
-  <p data-platform-plugin-status role="status" aria-live="polite">{copy.loading}</p>
-  <ul data-platform-plugin-errors hidden></ul>
-  <p data-platform-no-packages hidden>{locale === "zh" ? "暂无可安装的已批准插件包。" : "No approved packages are available to install."}</p>
-  <div class="platform-plugin-grid" data-platform-plugin-list></div>
-</section>
+<div class="plugin-hub plugin-manager" data-platform-plugins data-api={api} data-locale={locale} data-copy={JSON.stringify(copy)}>
+  <header class="plugin-manager-header"><h1>{copy.title}</h1></header>
+  <nav class="plugin-tabs" aria-label={copy.title}>
+    <button data-section="extensions" aria-pressed="true" aria-controls="platform-plugins">
+      <Puzzle size={18} aria-hidden="true" />{copy.extensions}<span data-count="extensions"></span>
+    </button>
+    <button data-section="core" aria-pressed="false" aria-controls="platform-plugins">
+      <ShieldCheck size={18} aria-hidden="true" />{copy.core}<span data-count="core"></span>
+    </button>
+  </nav>
+  <section id="platform-plugins" aria-label={copy.title}>
+    <p data-core-hint hidden>{copy.coreHint}</p>
+    <div class="plugin-toolbar">
+      <label><Search size={18} aria-hidden="true" /><input type="search" data-plugin-search aria-label={copy.search} placeholder={copy.search} /></label>
+      <select data-plugin-filter aria-label={copy.filter}>
+        <option value="">{copy.all}</option>
+        {(["installed", "available", "enabled", "disabled", "running", "error", "unavailable"] as const).map(key => <option value={key}>{copy[key]}</option>)}
+      </select>
+      <button class="secondary-button" type="button" data-platform-plugin-rescan><RefreshCw size={16} aria-hidden="true" />{copy.refresh}</button>
+    </div>
+    <div class="plugin-results" hidden><output data-plugin-count></output><button type="button" data-plugin-clear>{copy.clear}</button></div>
+    <div class="plugin-feedback">
+      <p data-platform-plugin-status role="status">{copy.loading}</p>
+      <button class="secondary-button" data-retry hidden>{copy.retry}</button>
+    </div>
+    <ul data-platform-plugin-errors hidden></ul>
+    <p data-plugin-empty hidden></p>
+    <div class="platform-plugin-grid">
+      <div data-platform-plugin-list></div>
+      <slot />
+    </div>
+  </section>
+  {presentations.map(({id, Icon, text}) => <template data-presentation={id} data-description={text}
+    data-dependency={({
+      "business-agent-catalog": zh ? "业务 Agent 清单与可执行版本" : "Agent manifests and executable versions",
+      "codex-runtime": zh ? "系统设置中选定的 Runtime 及其 SDK" : "The Runtime and SDK selected in Settings",
+      "embedded-sap-odata": zh ? "SAP 服务地址、凭据与 OData 服务目录" : "SAP URL, credentials and OData catalog",
+      "sapskillhub": zh ? "已批准的 SAPSkillhub 技能和技能目录" : "Approved SAPSkillhub skills and registry",
+    } as Record<string, string>)[id]}><Icon size={22} aria-hidden="true" /></template>)}
+  <dialog class="plugin-drawer" aria-labelledby="plugin-drawer-title" data-plugin-drawer>
+    <header>
+      <div><h2 id="plugin-drawer-title"></h2><small data-drawer-id></small></div>
+      <button type="button" class="secondary-button" data-drawer-close aria-label={copy.close} autofocus><X size={18} aria-hidden="true" /></button>
+    </header>
+    <nav class="plugin-tabs" data-drawer-nav aria-label={copy.details}></nav>
+    <div class="plugin-drawer-body">
+      <section data-plugin-details aria-label={copy.details}></section>
+    </div>
+  </dialog>
+</div>
 
 <script>
-  interface Plugin {
-    plugin_id: string;
-    version: string;
-    name: Record<string, string>;
-    publisher: string;
-    enabled: boolean;
-    installed?: boolean;
-    managed?: boolean;
-    configurable?: boolean;
-    can_disable?: boolean;
-    busy?: boolean;
-    status: string;
-    source?: string;
-    rollback_version?: string | null;
-    capabilities: { capability: string; operations: string[] }[];
-    permissions: Record<string, boolean>;
-    health?: { ok?: boolean; code?: string; error?: { code?: string } } | null;
-    error?: { code?: string; message?: string } | null;
-  }
+  import { initPluginManager } from "../lib/pluginManager";
   const root = document.querySelector<HTMLElement>("[data-platform-plugins]");
-  if (root) {
-    const copy = JSON.parse(root.dataset.copy || "{}");
-    const locale = root.dataset.locale || "en";
-    const zh = locale === "zh";
-    const list = root.querySelector<HTMLElement>("[data-platform-plugin-list]")!;
-    const status = root.querySelector<HTMLElement>("[data-platform-plugin-status]")!;
-    let pending = false;
-    const request = async (path: string, method = "GET", payload?: unknown) => {
-      const headers: Record<string, string> = {};
-      if (method !== "GET") {
-        headers["X-SAPBA-Action"] = "plugin-lifecycle";
-        headers["Content-Type"] = "application/json";
-      }
-      const response = await fetch(`${root.dataset.api}${path}`, {
-        method, headers, ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
-      });
-      const value = await response.json();
-      if (!response.ok) {
-        throw new Error(value.detail?.code || (typeof value.detail === "string" ? value.detail : response.statusText));
-      }
-      return value;
-    };
-    const element = <T extends keyof HTMLElementTagNameMap>(tag: T, text = "") => {
-      const node = document.createElement(tag);
-      node.textContent = text;
-      return node;
-    };
-    const newer = (left: string, right: string) => left.localeCompare(right, "en", { numeric: true }) > 0;
-    const run = async (operation: () => Promise<unknown>) => {
-      if (pending) return;
-      pending = true;
-      root.querySelectorAll<HTMLButtonElement>("button").forEach((button) => { button.disabled = true; });
-      let message = copy.done;
-      try { await operation(); }
-      catch (error) { message = `${copy.failed} ${error instanceof Error ? error.message : String(error)}`; }
-      try { await load(); }
-      catch (error) { message = `${message} ${String(error)}`; }
-      finally {
-        pending = false;
-        root.querySelector<HTMLButtonElement>("[data-platform-plugin-rescan]")!.disabled = false;
-        status.textContent = message;
-        document.dispatchEvent(new CustomEvent("platform-plugins-changed"));
-      }
-    };
-    const renderPlugin = (plugin: Plugin, releases: Plugin[], installed: boolean) => {
-      const card = element("article");
-      card.className = "platform-plugin-card";
-      card.dataset.platformPlugin = plugin.plugin_id;
-      const heading = element("h3", plugin.name?.[locale] || plugin.name?.en || plugin.plugin_id);
-      card.append(heading);
-      const summary = element("p", installed
-        ? `${copy.installed} · ${plugin.enabled ? copy.enabled : copy.disabled} · ${copy.states[plugin.status] || plugin.status}`
-        : copy.available);
-      summary.dataset.pluginState = installed ? plugin.status : "available";
-      card.append(summary);
-      const metadata = element("dl");
-      const row = (label: string, value: string, marker?: string) => {
-        const detail = element("dd", value);
-        if (marker) detail.setAttribute(marker, "");
-        metadata.append(element("dt", label), detail);
-      };
-      if (installed) row(copy.version, plugin.version, "data-plugin-current-version");
-      row(copy.publisher, plugin.publisher);
-      row(copy.source, plugin.managed || !installed ? copy.localPackage : copy.builtIn);
-      if (plugin.rollback_version) row(copy.rollbackVersion, plugin.rollback_version, "data-plugin-rollback-version");
-      card.append(metadata);
-      const actions = element("div");
-      actions.className = "platform-plugin-actions";
-      const button = (action: string, text: string, work: (() => Promise<unknown>) | null, disabled = false) => {
-        const node = element("button", text);
-        node.type = "button";
-        node.className = "secondary-button";
-        node.dataset.pluginAction = action;
-        node.disabled = disabled;
-        if (work) node.onclick = () => { void run(work); };
-        actions.append(node);
-        return node;
-      };
-      const base = `/api/plugins/${encodeURIComponent(plugin.plugin_id)}`;
-      const candidates = releases.filter((release) => !installed || newer(release.version, plugin.version));
-      if (candidates.length && (!installed || plugin.managed)) {
-        const label = element("label", copy.availableVersion);
-        const select = element("select");
-        select.dataset.pluginVersion = "";
-        for (const release of candidates) {
-          const option = element("option", release.version);
-          option.value = release.version;
-          select.append(option);
-        }
-        label.append(select);
-        actions.append(label);
-        const action = installed ? "upgrade" : "install";
-        button(action, installed ? copy.upgrade : copy.install,
-          () => request(`${base}/installation`, "PUT", { action, version: select.value }),
-          installed && (plugin.enabled || Boolean(plugin.busy)));
-      }
-      if (installed) {
-        if (plugin.can_disable !== false) {
-          button("toggle", plugin.enabled ? copy.disable : copy.enable,
-            () => request(`${base}/enabled`, "PUT", { enabled: !plugin.enabled }), Boolean(plugin.busy));
-        } else card.append(element("p", copy.protected));
-        button("health", copy.health, () => request(`${base}/health`, "POST"));
-        if (plugin.managed) {
-          if (plugin.rollback_version) {
-            button("rollback", copy.rollback,
-              () => request(`${base}/installation`, "PUT", { action: "rollback", version: plugin.rollback_version }),
-              plugin.enabled || Boolean(plugin.busy));
-          }
-          button("uninstall", copy.uninstall, async () => {
-            if (window.confirm(copy.uninstallConfirm)) return request(`${base}/installation`, "DELETE");
-          }, plugin.enabled || Boolean(plugin.busy));
-          if (plugin.enabled) card.append(element("p", copy.disableFirst));
-        }
-        if (plugin.managed && plugin.configurable) {
-          const form = element("form");
-          form.hidden = true;
-          const edit = element("textarea");
-          edit.rows = 6;
-          edit.setAttribute("aria-label", zh ? "自定义配置（JSON）" : "Setting overrides (JSON)");
-          const effective = element("pre");
-          const save = element("button", zh ? "保存配置" : "Save settings");
-          save.type = "submit";
-          save.className = "primary-button";
-          save.disabled = plugin.enabled || Boolean(plugin.busy);
-          form.append(element("p", zh ? "当前生效配置" : "Effective settings"), effective,
-            element("p", zh ? "自定义配置（JSON），留空对象 {} 恢复包默认值。" : "Overrides (JSON). Use {} for package defaults."), edit, save);
-          const toggle = button("configure", copy.configure, null);
-          toggle.setAttribute("aria-expanded", "false");
-          toggle.onclick = async () => {
-            if (!form.hidden) {
-              form.hidden = true;
-              toggle.setAttribute("aria-expanded", "false");
-              return;
-            }
-            toggle.disabled = true;
-            try {
-              const data = await request(`${base}/configuration`);
-              if (data.version !== plugin.version) throw new Error("plugin_version_conflict");
-              effective.textContent = JSON.stringify(data.values, null, 2);
-              edit.value = JSON.stringify(data.overrides, null, 2);
-              form.hidden = false;
-              toggle.setAttribute("aria-expanded", "true");
-              edit.focus();
-            } catch (error) { status.textContent = `${copy.failed} ${String(error)}`; }
-            finally { toggle.disabled = false; }
-          };
-          form.onsubmit = (event) => {
-            event.preventDefault();
-            if (pending || save.disabled) return;
-            let values;
-            try { values = JSON.parse(edit.value); }
-            catch { status.textContent = zh ? "配置需要有效的 JSON。" : "Enter valid JSON."; edit.focus(); return; }
-            void run(() => request(`${base}/configuration`, "PUT", { version: plugin.version, values }));
-          };
-          card.append(form);
-        }
-      }
-      if (plugin.busy) card.append(element("p", copy.busy));
-      card.append(actions);
-      const details = element("details");
-      details.append(element("summary", copy.details));
-      details.append(element("h4", copy.capabilities));
-      const capabilities = element("ul");
-      for (const capability of plugin.capabilities || []) {
-        capabilities.append(element("li", `${capability.capability} · ${capability.operations.join(", ")}`));
-      }
-      details.append(capabilities, element("h4", copy.permissions));
-      const permissions = Object.entries(plugin.permissions || {}).filter(([, allowed]) => allowed)
-        .map(([name]) => copy.permissionNames[name] || name);
-      details.append(element("p", permissions.join(" · ") || copy.noPermissions));
-      if (installed) {
-        const health = plugin.health;
-        details.append(element("p", health ? health.ok ? copy.healthy : copy.unhealthy : copy.noHealth));
-        const diagnostic = plugin.error?.code || health?.code || health?.error?.code;
-        if (diagnostic) details.append(element("p", diagnostic));
-      }
-      card.append(details);
-      return card;
-    };
-    const load = async () => {
-      const [plugins, releases] = await Promise.all([
-        request("/api/plugins"), request("/api/plugins/local-releases"),
-      ]);
-      const installed = new Map<string, Plugin>((plugins as Plugin[]).map((plugin) => [plugin.plugin_id, plugin]));
-      const available = new Map<string, Plugin[]>();
-      for (const release of releases.items as Plugin[]) {
-        const values = available.get(release.plugin_id) || [];
-        values.push(release);
-        available.set(release.plugin_id, values);
-      }
-      for (const values of available.values()) values.sort((a, b) => b.version.localeCompare(a.version, "en", { numeric: true }));
-      const ids = [...new Set([...installed.keys(), ...available.keys()])].sort();
-      root.querySelector<HTMLElement>("[data-platform-no-packages]")!.hidden =
-        [...available.keys()].some((id) => !installed.has(id));
-      list.replaceChildren(...ids.map((id) => renderPlugin(installed.get(id) || available.get(id)![0], available.get(id) || [], installed.has(id))));
-      status.textContent = ids.length ? "" : copy.empty;
-      if (releases.errors?.length) status.textContent = `${copy.scanErrors} (${releases.errors.length})`;
-      const errors = root.querySelector<HTMLUListElement>("[data-platform-plugin-errors]")!;
-      errors.replaceChildren(...(releases.errors || []).map((error: { source?: string; code?: string; error?: string }) =>
-        element("li", [error.source, error.code || error.error].filter(Boolean).join(" · "))));
-      errors.hidden = !errors.childElementCount;
-    };
-    root.querySelector<HTMLButtonElement>("[data-platform-plugin-rescan]")!.onclick = () => {
-      void run(() => request("/api/plugins/rescan", "POST"));
-    };
-    void load().catch((error) => { status.textContent = `${copy.failed} ${String(error)}`; });
-  }
+  if (root) initPluginManager(root);
 </script>
-
-<style>
-  .platform-plugins { margin-top: 1.25rem; padding: 1.25rem; border: 1px solid var(--border, #d6dce2); border-radius: 12px; }
-  header { display: flex; justify-content: space-between; align-items: start; flex-wrap: wrap; gap: .75rem; }
-  h2 { margin: 0 0 .5rem; }
-  header p { margin: 0; }
-  [data-platform-plugin-status] { overflow-wrap: anywhere; }
-  [data-platform-plugin-errors] { overflow-wrap: anywhere; }
-  [hidden] { display: none !important; }
-  .platform-plugin-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); gap: 1rem; }
-  .platform-plugins :global(.platform-plugin-card) { min-width: 0; padding: 1rem; border: 1px solid var(--border, #d6dce2); border-radius: 8px; overflow-wrap: anywhere; }
-  .platform-plugins :global(h3), .platform-plugins :global(h4) { margin: 0 0 .5rem; }
-  .platform-plugins :global(dl) { display: grid; grid-template-columns: max-content 1fr; gap: .35rem .75rem; }
-  .platform-plugins :global(dd) { margin: 0; min-width: 0; }
-  .platform-plugins :global(.platform-plugin-actions) { display: flex; flex-wrap: wrap; gap: .5rem; align-items: end; margin-block: .75rem; }
-  .platform-plugins :global(.secondary-button) { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; border: 1px solid var(--color-border-strong, #b9c7d9); border-radius: 4px; background: white; color: var(--color-text, #142d4e); padding: 7px 12px; cursor: pointer; font: inherit; font-weight: 650; text-decoration: none; }
-  .platform-plugins :global(label) { display: grid; gap: .25rem; }
-  .platform-plugins :global(select) { min-height: 44px; max-width: 100%; border: 1px solid var(--color-border-strong, #b9c7d9); border-radius: 4px; padding: .35rem .5rem; background: white; color: inherit; font: inherit; }
-  .platform-plugins :global(button:focus-visible), .platform-plugins :global(a:focus-visible), .platform-plugins :global(select:focus-visible) { outline: 2px solid var(--color-accent, #075ceb); outline-offset: 3px; }
-  .platform-plugins :global(button:disabled) { opacity: .55; cursor: not-allowed; }
-  .platform-plugins :global(textarea) { width: 100%; box-sizing: border-box; padding: .5rem; font: inherit; }
-  .platform-plugins :global(pre) { white-space: pre-wrap; overflow-wrap: anywhere; }
-  .platform-plugins :global(details) { margin-top: .75rem; }
-  .platform-plugins :global(summary) { cursor: pointer; margin-bottom: .75rem; }
-  .platform-plugins :global(ul) { padding-inline-start: 1.25rem; }
-  @media (max-width: 550px) { .platform-plugins { padding: .85rem; } }
-</style>

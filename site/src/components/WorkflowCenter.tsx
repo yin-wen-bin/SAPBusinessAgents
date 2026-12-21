@@ -591,6 +591,11 @@ function WorkflowVersionHistory({ workflowId, currentWorkflow, agents, locale, a
   return <section className="workflow-detail-section workflow-version-history"><h2>{t.versionHistory}</h2>{error && <p className="workflow-catalog-error">{error}</p>}<div className="workflow-version-table">{versions.map((version) => <article key={version.version}><div><strong>v{version.version}</strong><span>{version.current ? t.currentVersion : t.archivedVersion}</span></div><div><PublicationBadge publication={{ validation_status: version.validation_status, validation_run_id: version.validation_run_id, validated_at: version.validated_at, evidence_gap_codes: [], acknowledgement_recorded: false }} locale={locale} /></div><button onClick={() => view(version)}>{t.viewVersion}</button></article>)}</div>{selected && <div className="workflow-version-preview"><button onClick={() => setSelected(null)}>{t.closeVersion}</button><h3>{selected.title[locale]} · v{selected.version}</h3><p>{selected.description[locale]}</p><ol>{selected.nodes.map((node) => <li key={node.id}>{agents.get(node.agentId)?.title?.[locale] ?? node.agentId} · v{node.agentVersion ?? "—"}</li>)}</ol><p>{t.inputs}: {Object.keys(selected.inputSchema.properties).join(", ") || "—"}</p><p>{t.outputs}: {Object.keys(selected.outputSchema.properties).join(", ") || "—"}</p></div>}</section>;
 }
 
+function callerInputs(workflow: WorkflowDetail) {
+  const owned = new Set((workflow.integrationInputs ?? []).map(i => String(i.targetPort)));
+  return Object.entries(workflow.inputSchema.properties).filter(([name]) => !owned.has(name));
+}
+
 function WorkflowRunForm({ workflow, locale, apiBase, runPath }: { workflow: WorkflowDetail; locale: Locale; apiBase: string; runPath: string }) {
   const t = copy[locale];
   const [values, setValues] = useState<Record<string, string | boolean>>({});
@@ -600,7 +605,7 @@ function WorkflowRunForm({ workflow, locale, apiBase, runPath }: { workflow: Wor
 
   useEffect(() => {
     const defaults: Record<string, string | boolean> = {};
-    for (const [name, schema] of Object.entries(workflow.inputSchema.properties)) {
+    for (const [name, schema] of callerInputs(workflow)) {
       if (typeof schema.default === "boolean") defaults[name] = schema.default;
       else if (schema.default != null && typeof schema.default !== "object") defaults[name] = String(schema.default);
     }
@@ -637,7 +642,7 @@ function WorkflowRunForm({ workflow, locale, apiBase, runPath }: { workflow: Wor
   };
 
   return (
-    <section id="workflow-run-form" className="workflow-detail-section workflow-run-form"><h2>{t.executeTitle}</h2><p>{t.executeHelp}</p><form onSubmit={submit}><div className="workflow-run-fields">{Object.entries(workflow.inputSchema.properties).map(([name, schema]) => {
+    <section id="workflow-run-form" className="workflow-detail-section workflow-run-form"><h2>{t.executeTitle}</h2><p>{t.executeHelp}</p><form onSubmit={submit}><div className="workflow-run-fields">{callerInputs(workflow).map(([name, schema]) => {
       const type = scalarType(schema);
       const label = schema.title?.[locale] ?? name;
       const value = values[name] ?? "";
@@ -654,7 +659,7 @@ function parseWorkflowInput(workflow: WorkflowDetail, values: Record<string, str
   const t = copy[locale];
   const output: Record<string, unknown> = {};
   const required = new Set(workflow.inputSchema.required ?? []);
-  for (const [name, schema] of Object.entries(workflow.inputSchema.properties)) {
+  for (const [name, schema] of callerInputs(workflow)) {
     const type = scalarType(schema);
     const raw = values[name];
     if (type === "boolean") {

@@ -1917,6 +1917,11 @@ def test_agent_status_matches_terminal_three_stage_verdict() -> None:
         verdict = manifest["validation"]["verdict"]
         expected = "passed" if verdict == "PASS" else verdict.lower()
         allowed = {f"Three-stage live acceptance {expected}"}
+        if manifest["validation"].get("acceptanceMode") == "runtime_trial_review":
+            from sap_business_agents_platform.manifests import _valid_review_receipt
+            assert verdict == "PASS" and _valid_review_receipt(manifest["validation"])
+            assert manifest["status"] == "Runtime trial review passed"
+            continue
         if manifest["validation"].get("acceptanceMode") == "deterministic_runtime":
             allowed.add(f"Live acceptance {expected}")
         assert manifest["status"] in allowed

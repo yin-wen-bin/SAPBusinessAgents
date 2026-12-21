@@ -1,0 +1,297 @@
+<section class="plugin-setup-panel" id="platform-mail" hidden aria-labelledby="pm-title">
+  <header class="plugin-setup-heading">
+    <h2 id="pm-title" tabindex="-1"></h2>
+    <button type="button" class="plugin-icon-button" data-pm-close>×</button>
+  </header>
+  <div data-pm-content></div>
+  <p role="status" data-pm-status></p>
+</section>
+
+<script is:inline>
+document.querySelector("#platform-mail").initialize = function (context) {
+  const {apiBase, locale, copy, element: el, action, show, close, legacy, manage, generation} = context;
+  const section = this, content = section.querySelector("[data-pm-content]");
+  const zh = locale === "zh", t = (cn, en) => zh ? cn : en;
+  const title = section.querySelector("h2"), notice = section.querySelector("[data-pm-status]");
+  const closeButton = section.querySelector("[data-pm-close]");
+  closeButton.setAttribute("aria-label",copy.cancel);
+  closeButton.onclick = close;
+  const labels = {gmail:"Gmail", outlook:"Outlook · Microsoft 365", qq:t("QQ 邮箱","QQ Mail"),
+    "163":t("网易 163","NetEase 163"),"126":t("网易 126","NetEase 126"),yeah:"Yeah.net",
+    imap:t("其他邮箱","Other mail")};
+  const auth = t("登录并授权","Sign in and authorize"), unavailable = t("需要授权","Authorization required");
+  const settings = new URL("../../settings/?section=mail",location.href);
+  settings.pathname = location.pathname.replace(/plugins\/?$/, "settings/");
+  const messages = {
+    mail_organization_denied:t("组织策略限制了该授权，请联系 Microsoft 管理员。","Your organization blocked consent. Contact your Microsoft administrator."),
+    mail_scope_missing:t("授权范围不足，请重新登录并允许所选操作。","Sign in again to grant the requested access."),
+    mail_identity_mismatch:t("账号不一致，请为新账号单独添加连接。","Account mismatch. Add a separate connection for a different account."),
+    mail_account_exists:t("邮箱已添加，请在管理连接中修改。","Mailbox already connected. Edit it in Manage connections."),
+    mail_session_expired:t("验证已过期，请重新验证。","Verification expired. Verify again."),
+    mail_authentication_failed:t("登录失败，请检查账号、客户端授权码和协议开关。","Authentication failed. Check the user, app password and mail protocols."),
+    mail_certificate_error:t("证书验证失败，请检查主机名及受信任证书。","Certificate verification failed. Check host and trusted CA."),
+    mail_timeout:t("连接超时，请检查服务器设置后重试。","Connection timed out. Check the server settings and retry."),
+    mail_host_denied:t("此网络地址未获管理员允许。","The administrator has not allowed this network address."),
+    mail_configuration_invalid:t("请检查邮箱、服务器地址、加密方式和端口。","Check the mailbox, server, encryption and port."),
+    mail_address_mismatch:t("邮箱地址与所选类型不匹配。","Address does not match the selected provider."),
+    mail_authorization_denied:t("未完成授权，请重试。","Authorization denied. Try again."),
+    mail_reauthorization_required:copy.expired,
+    mail_application_required:t("请先在系统设置中配置授权应用。","Set up the OAuth app in Settings first.")
+  };
+  const request = async (path, data, method = data ? "POST" : "GET") => {
+    const options = {method,headers:{"Content-Type":"application/json"},signal:AbortSignal.timeout(15000)};
+    if (data || path.startsWith("oauth/")) {
+      const csrf = await fetch(apiBase+"/api/security/csrf", {signal:options.signal});
+      if (!csrf.ok) throw new Error(copy.failed);
+      options.headers["X-SAPBA-CSRF"] = (await csrf.json()).csrf_token;
+    }
+    if (data) options.body = JSON.stringify(data);
+    const response = await fetch(apiBase+"/api/plugins/mail/"+path,options);
+    const result = await response.json();
+    if (!response.ok) {
+      const code = result.detail?.code;
+      throw new Error(messages[code] || [copy.failed,code].filter(Boolean).join(" · "));
+    }
+    return result;
+  };
+  let step = 0;
+  function screen(label) {
+    const id = ++step;
+    const token = show(section);
+    title.textContent = label;
+    title.focus({preventScroll:true});
+    content.replaceChildren();
+    notice.textContent = "";
+    notice.removeAttribute("data-error");
+    return () => id === step && generation() === token;
+  }
+  const update = (text,error=false) => { notice.textContent=text;notice.dataset.error=String(error); };
+  const protect = (current,task) => async () => {
+    try { await task(); }
+    catch (error) { if(current()) update(error.name==="TimeoutError" ? messages.mail_timeout : error.message,true); }
+  };
+  const primary = "secondary-button plugin-accent-button";
+  const newLink = (url,name) => { const a=el("a","plugin-link",name);a.href=url;return a; };
+  const choose = async (migration=null) => {
+    const active=screen(migration ? t("迁移到平台管理","Migrate to platform") : copy.addMail);
+    const options=el("div","pm-types");
+    const compat=el("details","pm-compat");
+    compat.append(el("summary","",t("兼容接入（运行环境 / 自定义 MCP）","Compatibility (Runtime / custom MCP)")),
+      action(t("使用兼容接入","Use compatibility connection"),legacy));
+    content.append(el("p","plugin-context",t("选择邮箱类型。仅工作流可以使用已授权的邮箱。","Choose a provider. Only workflows can use authorized mailboxes.")),options,compat);
+    if(migration) {
+      compat.hidden=true;
+      content.prepend(el("p","",migration.display_name+" · "+copy.refs+" "+(migration.workflow_reference_count ?? 0)),
+        el("p","",t("请重新登录并核对账号。旧连接与已发布工作流会保留。","Sign in again and verify the account. Existing connections and published workflows remain intact.")));
+    }
+    update(copy.loading);
+    try {
+      const result=await request("providers");
+      if(!active()) return;
+      update(result.enabled ? "" : copy.disabled);
+      for(const item of result.items){
+        const p=item.provider;
+        const card=action(labels[p],()=>configure(item,null,migration),"pm-provider");
+        card.dataset.provider=p;
+        card.append(el("small","",p==="gmail" ? "Google OAuth" : p==="outlook" ? "Microsoft OAuth" :
+          p==="imap" ? "IMAP / SMTP" : t("客户端授权码","App password")));
+        options.append(card);
+      }
+    } catch(error){
+      if(active()){ update(copy.failed,true);options.append(action(copy.retry,()=>choose(migration))); }
+    }
+  };
+  function configure(item,c=null,migration=null,send=false){
+    const p=item.provider;
+    const active=screen(labels[p]+" · "+(c ? copy.edit : copy.addMail));
+    const back=action(t("返回","Back"),()=>c ? manage() : choose(migration));
+    if (p==="gmail" || p==="outlook") {
+      if(!item.configured) {
+        content.append(el("p","",messages.mail_application_required),newLink(settings,t("邮箱授权应用","Mail authorization apps")),back);
+        return;
+      }
+      const sendBox=el("input");sendBox.type="checkbox"; sendBox.checked=send || !!c?.bindings.some(b=>b.operation==="send" && b.enabled);
+      const ask=el("label","pm-grant",t("同时申请发信权限","Also request send access"));ask.prepend(sendBox);
+      const begin=action(auth,protect(active,async()=>{
+        const popup=window.open("about:blank","_blank");
+        if(popup) popup.opener=null;
+        update(copy.loading);
+        let session;
+        try { session=await request("oauth/start",{provider:p,connection_id:c?.connection_id,send:sendBox.checked}); }
+        catch(error){popup?.close();throw error;}
+        if(!active()){popup?.close();return;}
+        if(popup) popup.location.replace(session.url);
+        else { const link=newLink(session.url,auth);link.target="_blank";link.rel="noreferrer";content.append(link); }
+        update(t("请在浏览器中完成授权，完成后回到这里。","Complete authorization in your browser, then return here."));
+        while(active()){
+          await new Promise(resolve=>setTimeout(resolve,1600));
+          if(!active())return;
+          const status=await request("oauth/"+session.session_id);
+          if(!active())return;
+          if(status.status==="ready"){permissions(c,status,migration,sendBox.checked);return;}
+          if(status.status==="failed")throw new Error(messages[status.code] || copy.failed);
+        }
+      }),primary);
+      content.append(el("p","",c?.address || t("默认只申请读取权限。","Only read access is requested by default.")),ask,el("p","plugin-context",copy.sendNote),back,begin);
+      return;
+    }
+    const form=el("form","pm-form");form.autocomplete="off";
+    const config=c?.configuration || {};
+    function field(name,label,value="",type="text",required=true){
+      const box=el("label","",label), input=el("input");
+      input.name=name;input.type=type;input.required=required;input.value=value;
+      if(type==="password")input.autocomplete="new-password";
+      if(type==="number"){input.min=1;input.max=65535;}
+      box.append(input);form.append(box);return input;
+    }
+    field("address",t("邮箱地址","Email address"),c?.address,"email").readOnly=!!c;
+    field("password",p==="imap"?t("收信凭据","Incoming password"):t("客户端授权码","App password"),"","password");
+    if(p==="imap"){
+      for(const protocol of ["imap","smtp"]){
+        const key=protocol+"_",name=protocol.toUpperCase(),conf=config[protocol]||{};
+        field(key+"host",name+t(" 服务器"," server"),conf.host);
+        field(key+"username",name+t(" 账号（默认邮箱地址）"," user (defaults to email)"),conf.username,"text",false);
+        const port=field(key+"port",name+t(" 端口"," port"),conf.port || (protocol==="imap"?993:465),"number");
+        const label=el("label","",name+" TLS"), mode=el("select");mode.name=key+"security";
+        mode.add(new Option("TLS","tls"));mode.add(new Option("STARTTLS","starttls"));mode.value=conf.security || "tls";
+        port.oninput=()=>{if(port.value==="587")mode.value="starttls";};
+        label.append(mode);form.append(label);
+      }
+      field("smtp_password",t("发信凭据（留空沿用收信凭据）","Outgoing password (defaults to incoming)"),"","password",false);
+    }
+    let busy=false;
+    const test=protocol=>protect(active,async()=>{
+      if(busy || !form.reportValidity())return;
+      busy=true; update(t("正在验证连接，不会发送邮件…","Checking connections without sending mail…"));
+      const payload=Object.fromEntries(new FormData(form));
+      if(p==="imap")for(const key of ["imap_port","smtp_port"])payload[key]=Number(payload[key]);
+      form.inert=true;
+      try{
+        const ticket=await request("accounts/validate",{...payload,provider:p,protocol,connection_id:c?.connection_id});
+        if(!active())return;
+        if(protocol) update(protocol.toUpperCase()+" · "+copy.success);
+        else {form.reset();permissions(c,ticket,migration);}
+      } finally {busy=false;form.inert=false;}
+    });
+    form.onsubmit=event=>{event.preventDefault();void test(null)();};
+    const controls=el("div","pm-buttons");
+    controls.append(back);
+    if(p==="imap")for(const key of ["imap","smtp"]) controls.append(action(t("检查 ","Test ")+key.toUpperCase(),test(key)));
+    const next=el("button",primary,t("检查连接","Check connection"));next.type="submit";controls.append(next);
+    form.append(controls);content.append(form);
+  }
+  function permissions(c,ticket=null,migration=null,send=false){
+    const data=ticket || c, active=screen(copy.permissions);
+    const selected=new Set(c ? c.bindings.filter(b=>b.enabled).map(b=>b.operation) : ["search","read"]);
+    if(send)selected.add("send");
+    const form=el("div","pm-permissions");
+    form.append(el("strong","",data.address));
+    for(const op of ["search","read","send"]){
+      const row=el("label","pm-grant",copy[op]), box=el("input");
+      box.type="checkbox";box.name=op;box.disabled=!data.available_operations.includes(op);
+      box.checked=!box.disabled && selected.has(op);row.prepend(box);
+      if(box.disabled){
+        row.append(el("small","",unavailable));
+        if(!ticket)row.append(action(t("补充授权","Grant access"),()=>configure({provider:c.provider_id,configured:true},c,null,true),"plugin-link"));
+      }
+      form.append(row);
+    }
+    const save=action(copy.confirm,protect(active,async()=>{
+      const permissions=Array.from(form.querySelectorAll("input:checked")).map(i=>i.name);
+      const result=ticket ? await request("accounts",{ticket:ticket.ticket,permissions}) :
+        await request("accounts/"+c.connection_id+"/permissions",{permissions},"PUT");
+      if(!active())return;
+      if(migration)await impacts(migration,result);
+      else await manage();
+    }),primary);
+    save.dataset.pmSave="";
+    form.append(el("p","plugin-context",copy.sendNote),action(copy.cancel,close),save);
+    content.append(form);
+  }
+  async function impacts(c,target=null,disconnect=false){
+    const active=screen(disconnect?t("解除连接","Disconnect"):copy.refs);
+    const path="accounts/"+c.connection_id;
+    update(copy.loading);
+    await protect(active,async()=>{
+      const refs=(await request(path+"/references")).items;
+      if(!active())return;
+      update("");
+      content.append(el("p","",c.display_name+" · "+copy.refs+" "+refs.length));
+      if(target)content.append(el("p","",target.address+" · "+t("只创建新草稿。请重新验证并发布。","Only new drafts are created. Validate and publish separately.")));
+      for(const ref of refs){
+        const row=el("p","",ref.id+" · "+ref.version);
+        if(target){
+          const button=action(t("创建新修订","Create revision"),protect(active,async()=>{
+            const result=await request(path+"/migration",{target:target.connection_id,reference:ref});
+            row.replaceChildren(el("strong","",ref.id+" · "+copy.success),el("code","",result.draft_id));
+          }));
+          row.append(button);
+        }
+        content.append(row);
+      }
+      content.append(action(copy.cancel,manage));
+      if(disconnect){
+        content.append(el("p","",t("将删除本机凭据，引用此连接的工作流将无法继续访问邮箱。历史及审计记录保留。","Local credentials will be deleted. Referencing workflows will lose access. History and audit records remain.")),
+          action(t("确认解除连接","Confirm disconnect"),protect(active,async()=>{
+            await request(path,{confirm:c.connection_id,references:refs},"DELETE");if(active()) await manage();
+          })));
+      }
+    })();
+  }
+  function render(c,row,heading,list,buttons,more){
+    const path="accounts/"+c.connection_id;
+    const refresh=async(data={},suffix="/test",method="POST")=>{
+      const token=generation();
+      try {await request(path+suffix,data,method);}
+      catch(error) {
+        if(token===generation()){
+          await manage();
+          if(token===generation())throw error;
+        }
+        return;
+      }
+      if(token===generation())await manage();
+    };
+    const edit=()=>configure({provider:c.provider_id,configured:true},c);
+    if (c.enabled) buttons.append(action(copy.refresh,()=>refresh()));
+    if(c.ready) buttons.append(action(copy.permissions,()=>permissions(c)));
+    more.append(action(copy.displayName,async()=>{
+      const name=window.prompt(copy.displayName,c.display_name);
+      if(name?.trim())await refresh({display_name:name.trim()},"","PUT");
+    },"plugin-link"), action(["gmail","outlook"].includes(c.provider_id)?copy.auth:copy.edit,edit,"plugin-link"),
+      action(c.enabled?copy.disable:copy.enable,async()=>{
+        const digest=c.enabled?await context.confirmAccount(c):null;
+        if (!c.enabled || digest) await refresh({enabled:!c.enabled,impact_digest:digest},"","PUT");
+      },"plugin-link"),
+      action(copy.refs+" · "+c.workflow_reference_count,()=>impacts(c),"plugin-link"),
+      action(t("查看操作日志","View audit log"),async()=>{
+        const active=screen(t("操作日志","Audit log"));
+        await protect(active,async()=>{
+          const events=(await request(path+"/audit")).items;
+          if(active())for(const item of events)content.append(el("p","",item.created_at+" · "+item.event_type));
+        })();
+      },"plugin-link"),action(t("解除连接","Disconnect"),()=>impacts(c,null,true),"plugin-link"));
+    buttons.append(more);
+    row.append(heading,el("p","plugin-context",t("平台管理","Platform managed")+" · "+labels[c.provider_id]+" · "+c.address),
+      list,el("p","plugin-context",copy.refs+" · "+c.workflow_reference_count),buttons);
+  }
+  return {choose,render,section,impacts,clear:()=>{content.replaceChildren();notice.textContent="";}};
+};
+</script>
+<style is:global>
+  #platform-mail { min-width:0; overflow-wrap:anywhere; }
+  #platform-mail .pm-types, .pm-form {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:12px;margin:16px 0}
+  #platform-mail .pm-provider {display:grid;text-align:left;padding:18px 16px;gap:5px;min-width:0;white-space:normal;line-height:1.5;background:#f8faff;border:1px solid #d9e2f4;color:#132952;border-radius:12px;font-weight:650}
+  #platform-mail .pm-provider:hover,#platform-mail .pm-provider:focus-visible {border-color:#2563eb;background:#edf4ff}
+  #platform-mail small {color:#566b90;font-weight:400}
+  #platform-mail .pm-grant,.pm-buttons {display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:12px 0}
+  #platform-mail .pm-grant input {width:18px;height:18px}
+  #platform-mail .pm-buttons {grid-column:1/-1}
+  #platform-mail .pm-form label {display:grid;gap:6px;min-width:0;font-size:14px}
+  #platform-mail .pm-form :is(input,select) {width:100%;min-width:0;box-sizing:border-box;border:1px solid #bccae1;border-radius:8px;padding:10px}
+  #platform-mail .pm-compat {padding:12px 0;border-top:1px solid #dfe6f2}
+  #platform-mail summary {cursor:pointer;color:#365180}
+  #platform-mail .secondary-button {margin:6px 8px 6px 0;white-space:normal;max-width:100%}
+  #platform-mail [data-error=true] {color:#a4430b}
+  .plugin-mail-connection {min-width:0;overflow-wrap:anywhere}
+</style>

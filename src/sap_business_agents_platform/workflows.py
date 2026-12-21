@@ -992,6 +992,10 @@ def _validate_integration_contracts(workflow: dict[str, Any], source: str) -> No
                 code="workflow_integration_operation_invalid",
             )
         _validate_fixed_binding(item, location, approval_required=False)
+        for flag in ("includeBody", "extractPurchaseOrder"):
+            if flag in item and (item["operation"] != "read" or item.get("integrationBackendId") != "platform-mail"
+                                 or type(item[flag]) is not bool):
+                raise WorkflowError(f"{location}.{flag} requires a platform mail read")
         target_port = str(item.get("targetPort") or "")
         if target_port not in workflow_ports or target_port in target_ports:
             raise WorkflowError(
@@ -1061,6 +1065,12 @@ def _validate_fixed_binding(
         )
     if not isinstance(item.get("bindingSnapshot"), dict):
         raise WorkflowError(f"{location}.bindingSnapshot must be an object")
+    if item.get("integrationBackendId") == "platform-mail":
+        snapshot = item["bindingSnapshot"]
+        if (not snapshot.get("adapterVersion") or snapshot.get("runtimeProviderId")
+                or any(snapshot.get(k) != item[k] for k in ("connectionId", "integrationBackendId",
+                                                         "nativeServer", "nativeTool", "schemaHash"))):
+            raise WorkflowError("Invalid platform mail snapshot.", code="workflow_integration_binding_unpinned")
     if approval_required and item.get("approvalPolicy") != "always":
         raise WorkflowError(
             f"{location}.approvalPolicy must be always for mail sending",

@@ -9,7 +9,7 @@ from contextvars import ContextVar
 import hashlib
 from pathlib import Path
 
-from .work_assistant_schemas import argument_error, schema
+from .work_assistant_schemas import SCHEMA, argument_error, schema
 from .runtime_admission import RuntimeAdmissionRequest, prepare as prepare_admission
 from .runtime_contract import (RuntimeContractError, await_business, cleanup_binding,
                                current_execution_owner, execution_owner, remaining_budget)
@@ -163,11 +163,22 @@ def decode_result(value):
     return value
 
 
+EDIT_INSTRUCTIONS = """
+The user requests a draft edit. The platform's prepare tool is permitted in this restricted
+session. It validates an in-memory candidate only. It cannot write files or save a revision.
+Use it before finishing. A text plan cannot create a candidate. Review the saved values and
+use the exact JSON pointers from the goal. For each required field use edits, keep (reviewed
+unchanged paths only), or recommendations (object of separate pointer to raw string).
+Check both languages for matching business scope. Repair validation gaps with prepare.
+Use complete only after verification. If information is missing use clarify or blocked."""
+
+
 class NativeTools:
     """One non-serializable capability. Neither the prompt nor the SDK chooses the store or owner."""
     def __init__(self, names, call):
         self.call = call
         self.on_invalid = None
+        self.edit_feedback = None
         from jsonschema import Draft202012Validator
         self.specs = [{"name":name,"description":description,"inputSchema":schema(name)}
                       for name, description in names.items()]
@@ -213,15 +224,26 @@ class NativeTools:
         try:
             if not isinstance(arguments,dict):
                 raise ValueError
-            if set(arguments) == {"arguments_json"}:  # legacy callbacks; not advertised
+            legacy = set(arguments) == {"arguments_json"}
+            if legacy:  # legacy callbacks; not advertised
                 data = json.loads(arguments["arguments_json"], object_pairs_hook=unique)
             else:
                 data = arguments
+            if not isinstance(data, dict):
+                raise ValueError
+            if name == "prepare" and isinstance(data.get("recommendations"), str):
+                # Some SDKs encode this object one extra time. Never parse edits or
+                # infer a value from prose. Invalid text keeps its original field error.
+                try:
+                    decoded = json.loads(data["recommendations"], object_pairs_hook=unique)
+                except (ValueError, RecursionError):
+                    decoded = None
+                if isinstance(decoded, dict):
+                    data = {**data, "recommendations": decoded}
+            if not legacy or name in SCHEMA:
                 problem = next(self.validators[name].iter_errors(data), None)
                 if problem:
                     invalid = argument_error(problem)
-            if not isinstance(data, dict):
-                raise ValueError
             key = hashlib.sha256(json.dumps([name, data], sort_keys=True, allow_nan=False).encode()).digest()
         except (TypeError, ValueError, RecursionError):
             # Do not leave an older candidate eligible for auto-save after a malformed replacement.
@@ -393,8 +415,9 @@ async def run_native_task(planner, *, envelope, operation_id):
     tools = state["tools"]
     data = safe_context(envelope, limit=None, collection_limit=None, max_depth=None, schema_keys=True)
     body = json.dumps(_wire_context(data), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    prompt = INSTRUCTIONS + "\nPlatform context JSON:\n" + body
-    sections = {"instructions": len(INSTRUCTIONS), "context": len(body), "tools": len(json.dumps(tools.specs))}
+    instructions = INSTRUCTIONS + (EDIT_INSTRUCTIONS if tools.edit_feedback else "")
+    prompt = instructions + "\nPlatform context JSON:\n" + body
+    sections = {"instructions": len(instructions), "context": len(body), "tools": len(json.dumps(tools.specs))}
     tools.sizes = {"promptBytes":len(prompt.encode()), "contextBytes":len(body.encode()),
                    "toolSchemaBytes":len(json.dumps(tools.specs,ensure_ascii=False,separators=(",",":")).encode())}
     images = state.get("images") if state.get("image_binding") == state["key"] else None

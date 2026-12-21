@@ -18,7 +18,7 @@ from .managed_rules import ManagedRuleError, execute_managed_rule, source_digest
 from .manifests import ManifestError
 from .runtime_contract import RuntimeContractError
 from .workflow_assistant import apply_checked_draft, checked_draft_change
-from .workflow_candidate import ROOT_FIELDS, pointer_parts
+from .workflow_candidate import ROOT_FIELDS, change_paths, pointer_parts
 from .work_assistant_diagnostics import contract_digest, schema_orders, display_state
 
 
@@ -118,7 +118,7 @@ def _proposal(proposal):
         _fail("check_invalid")
 
 
-def _separate_fields(goal, edits, checks, suggestions):
+def _separate_fields(goal, edits, checks, suggestions, keep):
     """An assistant proposal cannot authorize a rename or change of catalogue."""
     from .agent_identity import validate_agent_id
     from .manifests import ALLOWED_CATALOG_MODULES
@@ -148,6 +148,13 @@ def _separate_fields(goal, edits, checks, suggestions):
 
     for path, value in {**{k:v for k,v in fixed.items() if k in scoped}, **suggestions}.items():
         suggest(path,value)
+    # A reviewed, explicit keep on an all-fields request is a recommendation
+    # of the saved value. Validate it like any other suggestion, never an edit.
+    if goal.get("all"):
+        for path in sorted(scoped.intersection(keep) - set(goal.get("preserve", []))):
+            if path not in goal.get("requiredActions", []):
+                suggest(path, fields[path])
+                actions.append({"path":path, "from":"keep", "to":"recommendation"})
     allowed, tests = [], []
     for edit in edits:
         path = edit["path"]
@@ -258,7 +265,8 @@ def stage(args, previous, journal, goal):
     kind = journal.turn["target"]["kind"]
     _specs(kind,checks)
     if kind=="agent":
-        edits,checks,advice,moves = _separate_fields(goal,edits,checks,args.get("recommendations",{}))
+        edits,checks,advice,moves = _separate_fields(goal,edits,checks,args.get("recommendations",{}),
+                                                     args.get("keep", []))
         journal.advice = advice
         journal.routing = moves
     # Never journal a model guess that contradicts a value specified by the user.
@@ -332,7 +340,21 @@ def _build(service, target, draft, material, edits):
         invalid=lambda: _fail("workflow_edit_invalid"))
     reject_projection_artifacts(candidate, material)
     _assert_editable_projection("workflow", draft, material, candidate, edits)
-    return candidate, checked_draft_change(service, draft, candidate)
+    checked_draft_change(service, draft, candidate)
+    # The generic display diff replaces arrays as a whole. Verify the actual
+    # fields instead, keeping length changes scoped to the collection.
+    changes = []
+    for parts in change_paths(material, candidate):
+        path = "/" + "/".join(part.replace("~", "~0").replace("/", "~1") for part in parts)
+        change = {"path": path}
+        for key, document in (("before", material), ("after", candidate)):
+            try:
+                change[key] = _pointer(document, path)
+            except RuntimeContractError:
+                pass  # Added or removed property.
+        change["change"] = "remove" if "after" not in change else "replace" if "before" in change else "add"
+        changes.append(change)
+    return candidate, changes
 
 
 def _specs(kind, tests):

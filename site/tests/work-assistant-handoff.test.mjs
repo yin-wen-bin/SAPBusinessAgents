@@ -1,6 +1,27 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {matchingHandoff,pinHandoff,attachHandoff} from "../src/lib/workAssistant.ts";
+import {matchingHandoff,pinHandoff,attachHandoff,draftSync,sameWorkRevision} from "../src/lib/workAssistant.ts";
+
+for (const kind of ["agent", "workflow"]) {
+  test(`${kind} follows only newer confirmed, clean revisions of the same draft`, () => {
+    const before = {kind,id:"draft",revision:3};
+    const page = {...before,revision:4};
+    assert.equal(draftSync(before,page,false,false), "advance");
+    assert.equal(draftSync(before,page,true,false), "dirty");
+    assert.equal(draftSync(before,page,false,true), "review");
+    assert.equal(draftSync(before,before,false,false), "current");
+    assert.equal(draftSync(page,before,false,false), "behind");
+    for (const revision of [undefined, 0, -1, 1.1, "4", NaN, Number.MAX_SAFE_INTEGER+1]) {
+      assert.equal(draftSync(before,{...page,revision},false,false), "loading");
+    }
+    for (const other of [{...page,id:"other"}, {...page,kind:kind==="agent"?"workflow":"agent"}]) {
+      assert.equal(draftSync(before,other,false,false), "other");
+      assert.equal(sameWorkRevision(page,other), false);
+    }
+    assert.equal(sameWorkRevision(before,page), false);
+    assert.equal(sameWorkRevision(page,{...page}), true);
+  });
+}
 
 test("original form uses only the matching turn, draft and revision; no execution on prefill", async()=>{
   const values=new Map(), writes=[];

@@ -31,7 +31,8 @@ export function initializeSettingsNavigation() {
   const previous = new Map<string, boolean>();
   let items: Runtime[] = [], currentDefault: string | null = null;
   let active = new URL(location.href).searchParams.get("provider") || "";
-  let section = new URL(location.href).searchParams.get("section") === "history" ? "history" : "runtime";
+  const getSection = (key: string | null) => key === "mail" || key === "history" ? key : "runtime";
+  let section: string = getSection(new URL(location.href).searchParams.get("section"));
   let collapsed = history.state?.settingsCollapsed === true;
   const rows = new Map<string, HTMLElement>();
   const names = new Map([["workbuddy", "WorkBuddy"], ["codex", "Codex"]]);
@@ -148,7 +149,7 @@ export function initializeSettingsNavigation() {
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     event.preventDefault(); section = link.dataset.settingsSection!; updateURL(true); display(); requestRead();
   }));
-  window.addEventListener("popstate", () => { collapsed = history.state?.settingsCollapsed === true; const params = new URL(location.href).searchParams; active = params.get("provider") || ""; section = params.get("section") === "history" ? "history" : "runtime"; display(); requestRead(); });
+  window.addEventListener("popstate", () => { collapsed = history.state?.settingsCollapsed === true; const params = new URL(location.href).searchParams; active = params.get("provider") || ""; section = getSection(params.get("section")); display(); requestRead(); });
   document.addEventListener("sapba:settings-state", ((event: CustomEvent) => {
     for (const row of shell.querySelectorAll<HTMLElement>("[data-environment]")) rows.set(row.dataset.environment!, row);
     items = event.detail.items; currentDefault = event.detail.defaultProviderId; display(); }) as EventListener);

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+from contextlib import nullcontext
 import hashlib
 import json
 import re
@@ -19,6 +21,25 @@ from pydantic import RootModel
 
 
 MAIL_CAPABILITY = "mail.v1"
+
+
+# Native SDK catalog reads must survive an unavailable mail matcher.
+def _mail_matcher(name, default):
+    def match(*args, **kwargs):
+        try:
+            from . import mail_tools
+        except (ImportError, SyntaxError):
+            return default()
+        return getattr(mail_tools, name)(*args, **kwargs)
+    return match
+
+
+known_mail_service = _mail_matcher("known_mail_service", bool)
+mail_candidates = _mail_matcher("mail_candidates", list)
+mail_capabilities = _mail_matcher("mail_capabilities", list)
+mail_provider = _mail_matcher("mail_provider", lambda: None)
+match_mail_tool = _mail_matcher("match_mail_tool", lambda: None)
+
 MAIL_OPERATIONS = {"search", "read", "draft", "send"}
 READ_ONLY_MAIL_OPERATIONS = {"search", "read"}
 INTEGRATION_FEATURES = (
@@ -259,7 +280,8 @@ class CodexAppServerIntegrationAdapter:
         self.capabilities = deepcopy(capabilities)
         self.transport = transport or CodexAppServerTransport(self.repository_root)
         self._catalog: list[dict[str, Any]] | None = None
-        self._tools: dict[tuple[str, str], dict[str, Any]] = {}
+        self._mail_catalog: list[dict[str, Any]] | None = None
+        self._discovery_lock = asyncio.Lock()
         self._source_status: dict[str, dict[str, Any]] = {
             "app": {"status": "unknown"},
             "mcp_server": {"status": "unknown"},
@@ -286,6 +308,7 @@ class CodexAppServerIntegrationAdapter:
         return {
             "configuration_scope": "user",
             "credential_owner": "runtime",
+            "find_available_apps": True,
             "modes": [
                 {
                     "id": "runtime_app",
@@ -411,7 +434,7 @@ class CodexAppServerIntegrationAdapter:
             await self.transport.request("config/mcpServer/reload", {})
         except Exception as exc:
             reload_warning = _public_error(exc)
-        self._catalog = None
+        self._catalog = self._mail_catalog = None
         servers = await self._load_source("mcp_server", self._list_mcp_servers)
         item = next(
             (value for value in servers if value.get("native_id") == native_id),
@@ -443,7 +466,7 @@ class CodexAppServerIntegrationAdapter:
     async def begin_authentication(
         self, connection: dict[str, Any]
     ) -> dict[str, Any]:
-        if connection.get("source_kind") != "mcp_server":
+        if connection.get("source_kind") != "mcp_server" or _hosted_mail(connection):
             raise IntegrationError(
                 "This connection does not support MCP OAuth.",
                 code="runtime_integration_authentication_unavailable",
@@ -474,6 +497,7 @@ class CodexAppServerIntegrationAdapter:
     async def list_catalog(self, force_refresh: bool = False) -> list[dict[str, Any]]:
         if self._catalog is not None and not force_refresh:
             return deepcopy(self._catalog)
+        self._mail_catalog = None
         if force_refresh:
             try:
                 await self.transport.request("config/mcpServer/reload", {})
@@ -488,6 +512,54 @@ class CodexAppServerIntegrationAdapter:
         servers = await self._load_source("mcp_server", self._list_mcp_servers)
         self._catalog = [*apps, *servers]
         return deepcopy(self._catalog)
+
+    async def list_mail_catalog(
+        self, force_refresh: bool = False, *, available_apps: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Discover installed mail services without paging the public app directory."""
+        if available_apps:
+            # A slow directory search must not hold the SDK lock used by connected mailboxes.
+            directory = (CodexAppServerTransport(self.repository_root)
+                         if isinstance(self.transport, CodexAppServerTransport) else self.transport)
+            try:
+                return await self._list_apps(force_refresh=force_refresh, directory=directory)
+            finally:
+                if directory is not self.transport:
+                    await directory.close()
+        async with self._discovery_lock:
+            if self._mail_catalog is not None and not force_refresh:
+                return deepcopy(self._mail_catalog)
+            if force_refresh:
+                self._catalog = self._mail_catalog = None
+            apps = await self._load_source("app", self._installed_mail_apps)
+            servers = await self._load_source("mcp_server", self._list_mcp_servers)
+            items = _mail_services(apps, servers)
+            if all(source["status"] == "ready" for source in self._source_status.values()):
+                self._mail_catalog = items
+            return deepcopy(items)
+
+    async def _installed_mail_apps(self) -> list[dict[str, Any]]:
+        result = await self.transport.request("app/installed", {})
+        installed = {app["id"]: app for app in result.get("apps", []) if isinstance(app, dict) and app.get("id")}
+        # Older clients only return an opaque app ID. Resolve just the missing labels.
+        missing = [key for key, app in installed.items() if not (app.get("runtimeName") or app.get("name"))]
+        labels = {}
+        for start in range(0, len(missing), 100):
+            response = await self.transport.request(
+                "app/read", {"appIds": missing[start:start + 100], "includeTools": True}
+            )
+            labels.update({app["id"]: app.get("name") for app in response.get("apps", []) if app.get("id")})
+        items = []
+        for key, app in installed.items():
+            name = app.get("runtimeName") or app.get("name") or labels.get(key) or key
+            if known_mail_service(name) or known_mail_service(key):
+                items.append({
+                    "source_kind": "app", "native_id": key, "name": name, "installed": True,
+                    "enabled": app.get("enabled") is not False, "callable": app.get("callable") is True,
+                    "connection_status": "installed_non_callable", "auth_status": "runtime_managed",
+                    "tools": [], "capabilities": [{"capability": MAIL_CAPABILITY, "operations": []}],
+                })
+        return items
 
     async def _load_source(self, source_kind: str, loader: Any) -> list[dict[str, Any]]:
         try:
@@ -574,7 +646,17 @@ class CodexAppServerIntegrationAdapter:
     async def refresh_status(self, connection: dict[str, Any]) -> dict[str, Any]:
         native_id = str(connection.get("native_id") or "")
         source_kind = str(connection.get("source_kind") or "")
-        items = await self.list_catalog(force_refresh=True)
+        if source_kind == "mcp_server":
+            self._catalog = self._mail_catalog = None
+            if _hosted_mail(connection):
+                items = await self.list_mail_catalog(force_refresh=True)
+            else:
+                items = await self._load_source("mcp_server", self._list_mcp_servers)
+        elif known_mail_service(connection.get("display_name") or native_id):
+            self._catalog = self._mail_catalog = None
+            items = await self._load_source("app", self._installed_mail_apps)
+        else:
+            items = await self.list_catalog(force_refresh=True)
         item = next(
             (
                 value
@@ -585,6 +667,8 @@ class CodexAppServerIntegrationAdapter:
             None,
         )
         if item is None:
+            if source_kind == "app" and connection.get("status") == "installation_required":
+                return {"status": "installation_required"}
             return {
                 "status": "unavailable",
                 "auth_status": "unknown",
@@ -604,6 +688,9 @@ class CodexAppServerIntegrationAdapter:
     async def set_enabled(
         self, connection: dict[str, Any], enabled: bool
     ) -> dict[str, Any]:
+        if _hosted_mail(connection):
+            # Disabling a mailbox must not disable every connector on the shared server.
+            return await self.refresh_status(connection) if enabled else {"status": "disabled"}
         native_id = _safe_config_segment(str(connection.get("native_id") or ""))
         source_kind = str(connection.get("source_kind") or "")
         prefix = "apps" if source_kind == "app" else "mcp_servers"
@@ -615,14 +702,20 @@ class CodexAppServerIntegrationAdapter:
                 "mergeStrategy": "replace",
             },
         )
-        self._catalog = None
+        self._catalog = self._mail_catalog = None
         return await self.refresh_status(connection)
 
     async def get_tool_contract(
         self, native_server: str, native_tool: str
     ) -> dict[str, Any]:
-        await self.list_catalog(force_refresh=True)
-        contract = self._tools.get((native_server, native_tool))
+        # Revalidate the exact tool at grant and invocation time, never a cached summary.
+        if native_server.startswith("codex_apps:"):
+            servers = await self.list_mail_catalog(force_refresh=True)
+        else:
+            servers = await self._load_source("mcp_server", self._list_mcp_servers)
+        contract = next((tool for item in servers
+                         if item["source_kind"] == "mcp_server" and item["native_id"] == native_server
+                         for tool in item["tools"] if tool["native_tool"] == native_tool), None)
         if contract is None:
             raise IntegrationError(
                 "The selected Runtime tool is not available.",
@@ -643,7 +736,7 @@ class CodexAppServerIntegrationAdapter:
             "mcpServer/tool/call",
             {
                 "threadId": thread_id,
-                "server": str(binding["native_server"]),
+                "server": "codex_apps" if _hosted_mail(connection) else str(binding["native_server"]),
                 "tool": str(binding["native_tool"]),
                 "arguments": deepcopy(arguments),
             },
@@ -654,26 +747,32 @@ class CodexAppServerIntegrationAdapter:
     async def close(self) -> None:
         await self.transport.close()
 
-    async def _list_apps(self, *, force_refresh: bool = False) -> list[dict[str, Any]]:
+    async def _list_apps(self, *, force_refresh: bool = False, directory: Any = None) -> list[dict[str, Any]]:
+        mail_only = directory is not None
+        transport = directory if mail_only else self.transport
         raw_apps: list[dict[str, Any]] = []
         cursor: str | None = None
         while True:
-            params: dict[str, Any] = {"limit": 100}
-            if force_refresh:
+            params: dict[str, Any] = {"limit": 1000 if mail_only else 100}
+            if force_refresh and not cursor:
                 params["forceRefetch"] = True
             if cursor:
                 params["cursor"] = cursor
-            response = await self.transport.request("app/list", params)
+            response = await transport.request("app/list", params)
             page = response.get("data") or response.get("items") or []
-            raw_apps.extend(item for item in page if isinstance(item, dict))
+            raw_apps.extend(item for item in page if isinstance(item, dict) and (
+                not mail_only or known_mail_service(str(item.get("name") or ""))
+                or known_mail_service(str(item.get("id") or ""))
+            ))
             cursor = str(response.get("nextCursor") or response.get("next_cursor") or "")
             if not cursor:
                 break
         details: dict[str, dict[str, Any]] = {}
-        app_ids = [str(item.get("id") or "") for item in raw_apps if item.get("id")]
+        app_ids = [str(item.get("id") or "") for item in raw_apps if item.get("id")
+                   and (not mail_only or not item.get("installUrl"))]
         for start in range(0, len(app_ids), 100):
             try:
-                response = await self.transport.request(
+                response = await transport.request(
                     "app/read",
                     {"appIds": app_ids[start : start + 100], "includeTools": True},
                 )
@@ -684,7 +783,7 @@ class CodexAppServerIntegrationAdapter:
                 continue
         installed: dict[str, dict[str, Any]] = {}
         try:
-            response = await self.transport.request(
+            response = await transport.request(
                 "app/installed",
                 {"forceRefresh": True} if force_refresh else {},
             )
@@ -694,11 +793,13 @@ class CodexAppServerIntegrationAdapter:
                 if isinstance(item, dict) and item.get("id")
             }
         except Exception:
+            if mail_only:
+                raise
             installed = {}
         apps: list[dict[str, Any]] = []
         for raw in raw_apps:
             app_id = str(raw.get("id") or "")
-            if not app_id:
+            if not app_id or (mail_only and app_id in installed):
                 continue
             detail = details.get(app_id) or raw
             installed_item = installed.get(app_id)
@@ -735,7 +836,6 @@ class CodexAppServerIntegrationAdapter:
 
     async def _list_mcp_servers(self) -> list[dict[str, Any]]:
         servers: list[dict[str, Any]] = []
-        self._tools.clear()
         cursor: str | None = None
         while True:
             params: dict[str, Any] = {"limit": 100, "detail": "toolsAndAuthOnly"}
@@ -749,11 +849,9 @@ class CodexAppServerIntegrationAdapter:
                 server_id = str(
                     raw.get("name") or raw.get("id") or raw.get("serverName") or ""
                 )
-                if not server_id:
+                if not server_id or server_id.startswith("codex_apps:"):
                     continue
                 tools = _normalize_native_tools(raw.get("tools") or {})
-                for tool in tools:
-                    self._tools[(server_id, tool["native_tool"])] = tool
                 servers.append(
                     {
                         "source_kind": "mcp_server",
@@ -900,6 +998,18 @@ class WorkBuddyIntegrationAdapter(UnavailableIntegrationAdapter):
     pass
 
 
+def _protected_draft(value):
+    from .security import LocalSecretProtector
+    data = _json({"draft": value["draft"], "revision": value.get("revision", 1)}).encode()
+    blob = LocalSecretProtector.protect(data, purpose="mail-draft:" + value["action_id"])
+    return _json({"protected": base64.b64encode(blob).decode()})
+
+
+def _draft_digest(action):
+    version = action.get("revision", 1)
+    return _digest(action["draft"] if version == 1 else [version, action["draft"]])
+
+
 class IntegrationStateStore:
     def __init__(self, path: Path) -> None:
         self.path = path.resolve()
@@ -924,9 +1034,9 @@ class IntegrationStateStore:
             raise IntegrationError("Integration connection not found.", code="integration_connection_not_found")
         return self._connection(row)
 
-    def upsert_connection(self, value: dict[str, Any]) -> dict[str, Any]:
+    def upsert_connection(self, value: dict[str, Any], *, db=None) -> dict[str, Any]:
         now = _timestamp()
-        with self._lock, self._connect() as conn:
+        with self._lock, (nullcontext(db) if db is not None else self._connect()) as conn:
             conn.execute(
                 """
                 INSERT INTO integration_connections (
@@ -962,6 +1072,8 @@ class IntegrationStateStore:
                     now,
                 ),
             )
+            if db is not None:
+                return value
             conn.commit()
         return self.get_connection(str(value["connection_id"]))
 
@@ -1038,9 +1150,9 @@ class IntegrationStateStore:
             conn.commit()
             return int(cursor.rowcount)
 
-    def save_binding(self, value: dict[str, Any]) -> dict[str, Any]:
+    def save_binding(self, value: dict[str, Any], *, db=None) -> dict[str, Any]:
         now = _timestamp()
-        with self._lock, self._connect() as conn:
+        with self._lock, (nullcontext(db) if db is not None else self._connect()) as conn:
             conn.execute(
                 """
                 INSERT INTO integration_bindings (
@@ -1074,6 +1186,8 @@ class IntegrationStateStore:
                     _json(value.get("snapshot") or {}), now, now,
                 ),
             )
+            if db is not None:
+                return value
             conn.commit()
         return self.get_binding(str(value["binding_id"]))
 
@@ -1102,6 +1216,10 @@ class IntegrationStateStore:
     def save_action(self, value: dict[str, Any]) -> dict[str, Any]:
         now = _timestamp()
         with self._lock, self._connect() as conn:
+            if value.get("status") in {"draft", "pending_approval"}:
+                from .mail_control import require_current
+                conn.execute("BEGIN IMMEDIATE")
+                require_current(conn)
             conn.execute(
                 """
                 INSERT INTO integration_actions (
@@ -1116,13 +1234,16 @@ class IntegrationStateStore:
                 """,
                 (
                     value["action_id"], value["run_id"], value["action_type"], value["status"],
-                    value.get("connection_id"), value.get("binding_id"), _json(value["draft"]),
+                    value.get("connection_id"), value.get("binding_id"), _protected_draft(value),
                     value["draft_digest"], value["idempotency_key"],
                     _json(value.get("result")) if value.get("result") is not None else None,
                     value.get("approved_by"), value.get("approved_at"),
                     value.get("created_at") or now, now,
                 ),
             )
+            if value["status"] not in {"draft", "pending_approval"}:
+                conn.execute("UPDATE mail_delivery_attempts SET status=? WHERE action_id=?",
+                             (value["status"], value["action_id"]))
             conn.commit()
         return self.get_action(str(value["action_id"]))
 
@@ -1150,11 +1271,29 @@ class IntegrationStateStore:
             ).fetchone()
         return self._action(row) if row is not None else None
 
+    def edit_draft(self, action_id, draft, expected):
+        from .mail_control import require_current
+        with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            require_current(db)
+            action = self.get_action(action_id)
+            if action["status"] not in {"pending_approval", "draft"} or (
+                action["draft_digest"] != expected or _draft_digest(action) != expected
+            ):
+                raise IntegrationError("Review the latest draft.", code="integration_draft_tampered")
+            action.update(draft=_validate_mail_draft(draft), revision=action.get("revision", 1) + 1)
+            db.execute("UPDATE integration_actions SET draft_json=?, draft_digest=?, updated_at=? WHERE action_id=?",
+                       (_protected_draft(action), _draft_digest(action), _timestamp(), action_id))
+        self.audit("mail_draft_edited", action_id, {"revision": action["revision"]})
+        return self.get_action(action_id)
+
     def claim_mail_send(
-        self, action_id: str, expected_draft_digest: str
+        self, action_id: str, expected_draft_digest: str, actor: str = "local", *, revision=None
     ) -> dict[str, Any]:
+        from .mail_control import require_current
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            require_current(conn, revision)
             row = conn.execute(
                 "SELECT * FROM integration_actions WHERE action_id = ?", (action_id,)
             ).fetchone()
@@ -1164,12 +1303,12 @@ class IntegrationStateStore:
                     code="integration_action_not_found",
                 )
             action = self._action(row)
-            if action["draft_digest"] != expected_draft_digest:
+            if action["draft_digest"] != expected_draft_digest or _draft_digest(action) != action["draft_digest"]:
                 raise IntegrationError(
                     "The mail draft changed after review.",
                     code="integration_draft_tampered",
                 )
-            if action["status"] in {"sent", "rejected"}:
+            if action["status"] in {"sent", "rejected", "accepted", "partial", "failed"}:
                 return action
             if action["status"] == "sending":
                 raise IntegrationError(
@@ -1187,8 +1326,13 @@ class IntegrationStateStore:
                     code="integration_action_not_approvable",
                 )
             conn.execute(
-                "UPDATE integration_actions SET status = ?, updated_at = ? WHERE action_id = ?",
-                ("sending", _timestamp(), action_id),
+                "UPDATE integration_actions SET status=?,approved_by=?,approved_at=?,updated_at=? WHERE action_id=?",
+                ("sending", actor, _timestamp(), _timestamp(), action_id),
+            )
+            conn.execute(
+                "INSERT INTO mail_delivery_attempts VALUES (?,?,?,?,?,?,?)",
+                (action["idempotency_key"], action_id, action["run_id"], expected_draft_digest,
+                 actor, _timestamp(), "sending"),
             )
             conn.commit()
         return self.get_action(action_id)
@@ -1208,12 +1352,12 @@ class IntegrationStateStore:
                     code="integration_action_not_found",
                 )
             action = self._action(row)
-            if action["draft_digest"] != expected_draft_digest:
+            if action["draft_digest"] != expected_draft_digest or _draft_digest(action) != action["draft_digest"]:
                 raise IntegrationError(
                     "The mail draft changed after review.",
                     code="integration_draft_tampered",
                 )
-            if action["status"] in {"sent", "rejected"}:
+            if action["status"] in {"sent", "rejected", "accepted", "partial", "failed"}:
                 return action
             if action["status"] != "pending_approval":
                 raise IntegrationError(
@@ -1356,6 +1500,14 @@ class IntegrationStateStore:
     def _action(row: sqlite3.Row) -> dict[str, Any]:
         value = dict(row)
         value["draft"] = _loads(value.pop("draft_json"), {})
+        if "protected" in value["draft"]:
+            from .security import LocalSecretProtector
+            try:
+                raw = LocalSecretProtector.unprotect(base64.b64decode(value["draft"]["protected"]),
+                                                     purpose="mail-draft:" + value["action_id"])
+                value.update(json.loads(raw))
+            except Exception:
+                raise IntegrationError("Cannot verify this draft.", code="integration_draft_tampered") from None
         raw_result = value.pop("result_json")
         value["result"] = _loads(raw_result, None) if raw_result else None
         return value
@@ -1369,13 +1521,19 @@ class IntegrationGateway:
         state: IntegrationStateStore,
         adapters: list[RuntimeIntegrationAdapter],
     ) -> None:
+        from .mail_control import MailController
+        self.mail = MailController(state)
         self.local_plugins = local_plugins
         self.sdk_manager = sdk_manager
         self.state = state
         self.adapters = {adapter.backend_id: adapter for adapter in adapters}
         self._catalog: dict[str, dict[str, Any]] = {}
         self._adapter_errors: dict[str, dict[str, str]] = {}
+        self._missing_catalog_items: set[str] = set()
         self._setup_commit_locks: dict[str, asyncio.Lock] = {}
+
+    def require_mail(self, revision=None):
+        return self.mail.require(revision)
 
     def runtime_adapters(self) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
@@ -1387,6 +1545,7 @@ class IntegrationGateway:
         return result
 
     def setup_options(self, capability: str | None = None) -> list[dict[str, Any]]:
+        self.require_mail()
         if capability and capability != MAIL_CAPABILITY:
             raise IntegrationError(
                 "Unsupported integration setup capability.",
@@ -1401,6 +1560,7 @@ class IntegrationGateway:
                     "runtime_provider_id": adapter.provider_id,
                     "integration_backend_id": adapter.backend_id,
                     "capability": capability or MAIL_CAPABILITY,
+                    "find_available_apps": bool(setup.get("find_available_apps")),
                     "configuration_scope": setup.get("configuration_scope"),
                     "credential_owner": setup.get("credential_owner") or "runtime",
                     "modes": deepcopy(setup.get("modes") or []),
@@ -1416,6 +1576,7 @@ class IntegrationGateway:
         return result
 
     async def create_setup_draft(self, value: dict[str, Any]) -> dict[str, Any]:
+        revision = self.require_mail()
         backend_id = str(value.get("integration_backend_id") or "")
         adapter = self._adapter(backend_id)
         self._assert_setup_supported(adapter)
@@ -1448,6 +1609,7 @@ class IntegrationGateway:
             display_name = display_name or connection["display_name"]
             if not configuration:
                 configuration = await adapter.read_setup_configuration(connection)
+                self.require_mail(revision)
 
         _ensure_setup_payload_storage_safe(configuration)
         draft = self.state.save_setup_draft(
@@ -1483,6 +1645,7 @@ class IntegrationGateway:
     def update_setup_draft(
         self, setup_id: str, value: dict[str, Any]
     ) -> dict[str, Any]:
+        self.require_mail()
         draft = self.state.get_setup_draft(setup_id)
         if draft["status"] in {"committed", "configuration_outcome_unknown"}:
             raise IntegrationError(
@@ -1505,10 +1668,12 @@ class IntegrationGateway:
         return self.state.save_setup_draft(draft)
 
     async def validate_setup_draft(self, setup_id: str) -> dict[str, Any]:
+        revision = self.require_mail()
         draft = self.state.get_setup_draft(setup_id)
         adapter = self._adapter(draft["backend_id"])
         self._assert_setup_supported(adapter)
         validation = await adapter.validate_setup(draft)
+        self.require_mail(revision)
         if validation.get("configuration"):
             draft["configuration"] = deepcopy(validation["configuration"])
         draft["errors"] = deepcopy(validation.get("errors") or [])
@@ -1527,6 +1692,7 @@ class IntegrationGateway:
             return await self._commit_setup_draft_once(setup_id)
 
     async def _commit_setup_draft_once(self, setup_id: str) -> dict[str, Any]:
+        revision = self.require_mail()
         draft = self.state.get_setup_draft(setup_id)
         if draft["status"] == "committed":
             result = deepcopy(draft.get("result") or {})
@@ -1545,6 +1711,7 @@ class IntegrationGateway:
             )
 
         validation = await self.validate_setup_draft(setup_id)
+        self.require_mail(revision)
         draft = validation["setup"]
         if not validation["valid"]:
             raise IntegrationError(
@@ -1555,6 +1722,7 @@ class IntegrationGateway:
         adapter = self._adapter(draft["backend_id"])
         try:
             committed = await adapter.commit_setup(draft)
+            self.require_mail(revision)
         except IntegrationError as exc:
             if exc.code == "configuration_outcome_unknown":
                 draft.update(
@@ -1578,6 +1746,7 @@ class IntegrationGateway:
         normalized = self._normalize_runtime_item(adapter, raw_item, connection, [])
         normalized["catalog_id"] = catalog_id
         self._catalog[catalog_id] = normalized
+        self._missing_catalog_items.discard(catalog_id)
         status = str(normalized.get("connection_status") or "unknown")
         if status == "available":
             status = "ready"
@@ -1625,6 +1794,7 @@ class IntegrationGateway:
         if needs_oauth:
             try:
                 auth_result = await adapter.begin_authentication(connection)
+                self.require_mail(revision)
             except Exception as exc:
                 authentication_warning = _public_error(exc)
             else:
@@ -1673,9 +1843,13 @@ class IntegrationGateway:
         }
 
     async def authenticate_connection(self, connection_id: str) -> dict[str, Any]:
+        revision = self.require_mail()
         connection = self.state.get_connection(connection_id)
+        if connection["backend_id"] == self.mail.backend_id:
+            raise IntegrationError("Use platform mail settings.", code="mail_managed_account")
         adapter = self._adapter(connection["backend_id"])
         result = await adapter.begin_authentication(connection)
+        self.require_mail(revision)
         connection.update(
             status=result.get("status") or "authentication_required",
             auth_status=result.get("auth_status") or connection["auth_status"],
@@ -1698,7 +1872,89 @@ class IntegrationGateway:
                 detail={"provider_id": adapter.provider_id, "blockers": description.get("blockers") or []},
             )
 
+    def _supports_binding(self, connection: dict) -> bool:
+        if connection["backend_id"] == self.mail.backend_id:
+            return self.mail.enabled
+        adapter = self.adapters.get(connection["backend_id"])
+        return bool(adapter and adapter.provider_id == connection["provider_id"]
+                    and connection["source_kind"] == "mcp_server"
+                    and adapter.describe_capabilities().get("features", {}).get("directToolCall"))
+
+    def _current_tools(self, connection: dict) -> list[dict]:
+        if connection["catalog_id"] in self._missing_catalog_items:
+            return []
+        cached = self._catalog.get(connection["catalog_id"])
+        snapshot = (connection.get("metadata") or {}).get("catalog_snapshot") or {}
+        return (cached or snapshot).get("tools") or []
+
+    def _compatible_binding(self, connection: dict, binding: dict) -> bool:
+        if connection["backend_id"] == self.mail.backend_id:
+            return self.mail.compatible(connection, binding)
+        contract = binding["snapshot"].get("contract") or {}
+        operation = binding["operation"]
+        send = operation == "send"
+        match = match_mail_tool(connection["native_id"], contract, custom=_custom_mail(connection))
+        if not (match and match[0] == operation and not contract.get("display_only")
+                and binding["native_server"] == connection["native_id"]
+                and binding["native_tool"] == contract.get("native_tool")
+                and binding["schema_hash"] == _tool_schema_hash(contract) == _tool_schema_hash(binding)
+                and binding["side_effect"] == send and binding["read_only"] != send
+                and binding["approval_policy"] == ("always" if send else "none")
+                and binding["snapshot"].get("provider_id") == connection["provider_id"]
+                and binding["snapshot"].get("backend_id") == connection["backend_id"]):
+            return False
+        tools = self._current_tools(connection)
+        return any(
+            t.get("native_tool") == binding["native_tool"] and not t.get("display_only")
+            and t.get("schema_hash", _tool_schema_hash(t)) == binding["schema_hash"]
+            and match_mail_tool(connection["native_id"], {**contract, **t}, custom=_custom_mail(connection)) == match
+            for t in tools
+        )
+
+    def mail_connections(self, include_bindings: bool = False) -> list[dict]:
+        """Batch projection from saved data. This path never discovers or starts a Runtime."""
+        by_connection: dict[str, list[dict]] = {}
+        for binding in self.state.list_bindings():
+            if binding["capability"] == MAIL_CAPABILITY:
+                by_connection.setdefault(binding["connection_id"], []).append(binding)
+        items = []
+        for connection in self.state.list_connections():
+            bindings = by_connection.get(connection["connection_id"], [])
+            if connection["backend_id"] == self.mail.backend_id:
+                if connection["status"] != "disconnected":
+                    items.append(self.mail.summary(connection, bindings))
+                continue
+            native_id = connection["native_id"]
+            if not (bindings or _custom_mail(connection) or known_mail_service(native_id)
+                    or (connection["source_kind"] == "app" and known_mail_service(connection["display_name"]))
+                    or any(t.get("mail_operation") for t in self._current_tools(connection))
+                    or mail_candidates(native_id, self._current_tools(connection))):
+                continue
+            item = {k: v for k, v in connection.items() if k != "metadata"}
+            item["origin"] = "runtime"
+            item["runtime_provider_id"] = connection["provider_id"]
+            item["available_operations"] = sorted({match[0] for tool in self._current_tools(connection)
+                if (match := match_mail_tool(native_id, tool, custom=_custom_mail(connection))) and not tool.get("display_only")})
+            item["custom_mail"] = _custom_mail(connection)
+            item["runtime_managed_auth"] = _hosted_mail(connection)
+            item["ready"] = _ready(connection) and connection["catalog_id"] not in self._missing_catalog_items
+            item["callable"] = self._supports_binding(connection)
+            summaries = []
+            for binding in bindings:
+                valid = self._compatible_binding(connection, binding) and item["callable"]
+                summary = {"operation": binding["operation"], "enabled": binding["enabled"],
+                           "requires_review": not valid}
+                if valid and include_bindings:
+                    summary.update(native_tool=binding["native_tool"], schema_hash=binding["schema_hash"])
+                summaries.append(summary)
+            item["bindings"] = summaries
+            items.append(item)
+        return items
+
     async def workflow_catalog(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        if not self.mail.status(initialize=True)["available"]:
+            value = {"items": [], "bindings": []}
+            return {**value, "digest": _digest(value)}
         connections = {
             item["connection_id"]: item for item in self.state.list_connections()
         }
@@ -1707,38 +1963,31 @@ class IntegrationGateway:
                 force_refresh=True, capability=MAIL_CAPABILITY
             )
         else:
-            catalog = [
-                deepcopy(item)
-                for item in self._catalog.values()
-                if item.get("source_kind") != "local_plugin"
-                and _has_capability(item, MAIL_CAPABILITY)
-            ]
-            if not catalog:
-                for connection in connections.values():
-                    snapshot = (connection.get("metadata") or {}).get(
-                        "catalog_snapshot"
-                    )
-                    if isinstance(snapshot, dict) and _has_capability(
-                        snapshot, MAIL_CAPABILITY
-                    ):
-                        catalog.append(
-                            {
-                                **deepcopy(snapshot),
-                                "catalog_id": connection["catalog_id"],
-                                "source_kind": connection["source_kind"],
-                                "integration_backend_id": connection["backend_id"],
-                                "runtime_provider_id": connection["provider_id"],
-                                "native_id": connection["native_id"],
-                                "name": connection["display_name"],
-                                "connection": deepcopy(connection),
-                                "connection_status": connection["status"],
-                                "auth_status": connection["auth_status"],
-                                "compatibility": {"supported": True, "blockers": []},
-                            }
-                        )
+            items = self._catalog.copy()
+            for connection in connections.values():
+                if connection["catalog_id"] in self._missing_catalog_items:
+                    continue
+                snapshot = connection.get("metadata", {}).get("catalog_snapshot") or {}
+                item = items.get(connection["catalog_id"], snapshot)
+                items[connection["catalog_id"]] = {
+                    **item, "tools": item.get("tools", []), "catalog_id": connection["catalog_id"],
+                    "source_kind": connection["source_kind"], "integration_backend_id": connection["backend_id"],
+                    "runtime_provider_id": connection["provider_id"], "native_id": connection["native_id"],
+                    "name": connection["display_name"], "connection": connection,
+                    "connection_status": connection["status"], "auth_status": connection["auth_status"],
+                }
+            catalog = [projected for item in items.values() if (projected := _mail_projection(item))]
+        catalog.extend(self.mail.catalog(c) for c in connections.values()
+                       if c["backend_id"] == self.mail.backend_id and c["status"] != "disconnected" and self.mail.enabled)
         bindings: list[dict[str, Any]] = []
         for binding in self.state.list_bindings():
             connection = connections.get(binding["connection_id"])
+            if binding["capability"] == MAIL_CAPABILITY and not (
+                connection and self._supports_binding(connection) and self._compatible_binding(connection, binding)
+                and _ready(connection) and (not force_refresh or connection["backend_id"] == self.mail.backend_id
+                                            or connection["catalog_id"] in self._catalog)
+            ):
+                continue
             bindings.append(
                 {
                     "binding_id": binding["binding_id"],
@@ -1747,9 +1996,9 @@ class IntegrationGateway:
                     "integration_backend_id": (
                         connection.get("backend_id") if connection else None
                     ),
-                    "runtime_provider_id": (
-                        connection.get("provider_id") if connection else None
-                    ),
+                    "runtime_provider_id": (connection["provider_id"] if connection and
+                                            connection["backend_id"] != self.mail.backend_id else None),
+                    "adapter_version": (connection.get("metadata", {}).get("adapter_version") if connection else None),
                     "connection_id": binding["connection_id"],
                     "connection_status": (
                         connection.get("status") if connection else "unavailable"
@@ -1798,8 +2047,10 @@ class IntegrationGateway:
         status: str | None = None,
         capability: str | None = None,
     ) -> list[dict[str, Any]]:
+        if capability == MAIL_CAPABILITY:
+            revision = self.require_mail()
         items: list[dict[str, Any]] = []
-        for plugin in self.local_plugins.list():
+        for plugin in (() if capability == MAIL_CAPABILITY else self.local_plugins.list()):
             catalog_id = f"local:{plugin['plugin_id']}"
             item = {
                 "catalog_id": catalog_id,
@@ -1836,10 +2087,19 @@ class IntegrationGateway:
                 binding
             )
         for adapter in self.adapters.values():
+            if provider_id and adapter.provider_id != provider_id:
+                continue
+            mail_loader = getattr(adapter, "list_mail_catalog", None) if capability == MAIL_CAPABILITY else None
+            apps_only = bool(mail_loader and source_kind == "app")
             try:
-                native_items = await adapter.list_catalog(force_refresh=force_refresh)
+                if mail_loader:
+                    native_items = await mail_loader(force_refresh=force_refresh, available_apps=apps_only)
+                else:
+                    native_items = await adapter.list_catalog(force_refresh=force_refresh)
                 self._adapter_errors.pop(adapter.backend_id, None)
             except Exception as exc:
+                if apps_only:
+                    raise IntegrationError("Cannot load available mail apps.", code="mail_catalog_unavailable") from exc
                 native_items = []
                 # Adapter discovery failures are returned through capability status;
                 # they never make local plugins disappear.
@@ -1847,6 +2107,23 @@ class IntegrationGateway:
                     "code": str(getattr(exc, "code", "runtime_catalog_unavailable")),
                     "message": _public_error(exc)["message"],
                 }
+            # A directory search is not a refresh of connected servers. Likewise an
+            # installed-only scan cannot invalidate previously found installation links.
+            def in_scope(entry: dict) -> bool:
+                if apps_only:
+                    return entry["source_kind"] == "app" and not entry.get("installed", True)
+                if mail_loader:
+                    return entry["source_kind"] == "mcp_server" or (
+                        entry.get("installed", True) and entry.get("status") != "installation_required"
+                        and known_mail_service(entry.get("name") or entry.get("display_name") or entry["native_id"])
+                    )
+                return not _hosted_mail(entry)
+
+            self._catalog = {key: value for key, value in self._catalog.items()
+                             if value["integration_backend_id"] != adapter.backend_id or not in_scope(value)}
+            self._missing_catalog_items.update(
+                c["catalog_id"] for c in connections.values() if c["backend_id"] == adapter.backend_id and in_scope(c)
+            )
             for raw in native_items:
                 catalog_id = _catalog_id(adapter.backend_id, str(raw["source_kind"]), str(raw["native_id"]))
                 connection = connections.get(
@@ -1862,7 +2139,11 @@ class IntegrationGateway:
                 )
                 normalized["catalog_id"] = catalog_id
                 self._catalog[catalog_id] = normalized
+                self._missing_catalog_items.discard(catalog_id)
                 items.append(normalized)
+        if capability == MAIL_CAPABILITY:
+            self.require_mail(revision)
+            items = [projected for item in items if (projected := _mail_projection(item))]
         return [
             deepcopy(item)
             for item in items
@@ -1931,12 +2212,17 @@ class IntegrationGateway:
 
     async def connect(self, catalog_id: str) -> dict[str, Any]:
         if catalog_id not in self._catalog:
+            self.require_mail()
             await self.list_catalog()
         item = self._catalog.get(catalog_id)
         if item is None or item.get("source_kind") == "local_plugin":
             raise IntegrationError("Plugin catalog item not found.", code="plugin_catalog_item_not_found")
         adapter = self._adapter(str(item["integration_backend_id"]))
+        is_mail = bool(_mail_projection(item))
+        revision = self.require_mail() if is_mail else None
         result = await adapter.begin_connection(item)
+        if is_mail:
+            self.require_mail(revision)
         connection_id = _stable_id(
             "connection", adapter.backend_id, str(item["source_kind"]), str(item["native_id"])
         )
@@ -1976,8 +2262,12 @@ class IntegrationGateway:
         return {**result, "connection": connection}
 
     async def refresh_connection(self, connection_id: str) -> dict[str, Any]:
+        revision = self.require_mail()
         connection = self.state.get_connection(connection_id)
+        if connection["backend_id"] == self.mail.backend_id:
+            raise IntegrationError("Use platform mail settings.", code="mail_managed_account")
         result = await self._adapter(connection["backend_id"]).refresh_status(connection)
+        self.require_mail(revision)
         connection.update(
             status=result.get("status") or connection["status"],
             auth_status=result.get("auth_status") or connection["auth_status"],
@@ -1985,6 +2275,9 @@ class IntegrationGateway:
             metadata={**connection.get("metadata", {}), **(result.get("metadata") or {})},
         )
         saved = self.state.upsert_connection(connection)
+        self._catalog.pop(connection["catalog_id"], None)
+        if result.get("metadata", {}).get("catalog_snapshot"):
+            self._missing_catalog_items.discard(connection["catalog_id"])
         self.state.audit("connection_refreshed", connection_id, {"status": saved["status"], "auth_status": saved["auth_status"]})
         return saved
 
@@ -1992,14 +2285,27 @@ class IntegrationGateway:
         self, connection_id: str, enabled: bool
     ) -> dict[str, Any]:
         connection = self.state.get_connection(connection_id)
+        if connection["backend_id"] == self.mail.backend_id:
+            raise IntegrationError("Use platform mail settings.", code="mail_managed_account")
+        if any(item["connection_id"] == connection_id for item in self.mail_connections()):
+            # A mixed MCP server may be shared with files and other SDK tools.
+            # The switch belongs to this platform connection only.
+            self.require_mail()
+            saved = self.state.upsert_connection({**connection, "enabled": enabled})
+            self.state.audit("connection_enabled_changed", connection_id, {"enabled": enabled})
+            return saved
         result = await self._adapter(connection["backend_id"]).set_enabled(connection, enabled)
         connection.update(
             enabled=enabled,
             status=result.get("status") or ("ready" if enabled else "disabled"),
             auth_status=result.get("auth_status") or connection["auth_status"],
             health_status=result.get("health_status") or connection["health_status"],
+            metadata={**connection["metadata"], **(result.get("metadata") or {})},
         )
         saved = self.state.upsert_connection(connection)
+        self._catalog.pop(connection["catalog_id"], None)
+        if result.get("metadata", {}).get("catalog_snapshot"):
+            self._missing_catalog_items.discard(connection["catalog_id"])
         self.state.audit("connection_enabled_changed", connection_id, {"enabled": enabled})
         return saved
 
@@ -2015,15 +2321,26 @@ class IntegrationGateway:
         expected_schema_hash: str | None = None,
         argument_mapping: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        revision = self.require_mail()
         _validate_capability_operation(capability, operation)
         connection = self.state.get_connection(connection_id)
+        if connection["backend_id"] == self.mail.backend_id:
+            raise IntegrationError("Use platform mail settings.", code="mail_managed_account")
         if native_server != connection["native_id"]:
             raise IntegrationError(
                 "The native server must match the fixed connection.",
                 code="integration_binding_connection_mismatch",
             )
         adapter = self._adapter(connection["backend_id"])
+        if not self._supports_binding(connection):
+            raise IntegrationError("This connection is display-only.", code="integration_binding_unsupported")
+        if enabled and not _ready(connection):
+            raise IntegrationError("The integration connection is not ready.", code="connection_required")
         contract = await adapter.get_tool_contract(native_server, native_tool)
+        self.require_mail(revision)
+        match = match_mail_tool(native_server, contract, custom=_custom_mail(connection))
+        if not match or match[0] != operation or contract.get("display_only") or contract.get("native_tool") != native_tool:
+            raise IntegrationError("Tool is incompatible with this mail operation.", code="integration_tool_incompatible")
         schema_hash = _tool_schema_hash(contract)
         if expected_schema_hash and expected_schema_hash != schema_hash:
             raise IntegrationError(
@@ -2031,6 +2348,17 @@ class IntegrationGateway:
                 code="tool_contract_changed",
                 detail={"expected": expected_schema_hash, "actual": schema_hash},
             )
+        existing = next((item for item in self.state.list_bindings(connection_id)
+                         if item["capability"] == capability and item["operation"] == operation), None)
+        if existing and existing["native_tool"] == native_tool and argument_mapping is None:
+            argument_mapping = existing["snapshot"].get("argument_mapping")
+        if operation == "send" and argument_mapping:
+            fields = {"to", "cc", "bcc", "subject", "body"}
+            if set(argument_mapping) - fields - {"reply_to_message_id"}:
+                raise IntegrationError("Send mapping must preserve the approved draft.", code="integration_tool_incompatible")
+            for field in fields.union(argument_mapping):
+                if not re.fullmatch(r"\{\{\s*draft\." + field + r"\s*\}\}", str(argument_mapping.get(field, ""))):
+                    raise IntegrationError("Send mapping must preserve the approved draft.", code="integration_tool_incompatible")
         is_send = capability == MAIL_CAPABILITY and operation == "send"
         binding = self.state.save_binding(
             {
@@ -2047,7 +2375,7 @@ class IntegrationGateway:
                 "side_effect": is_send,
                 "approval_policy": "always" if is_send else "none",
                 # Sending remains off until the user explicitly enables this exact binding.
-                "enabled": bool(enabled) if not is_send else bool(enabled),
+                "enabled": bool(enabled),
                 "snapshot": {
                     "contract": contract,
                     "backend_id": connection["backend_id"],
@@ -2066,9 +2394,18 @@ class IntegrationGateway:
         *,
         approval_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        revision = self.require_mail()
         binding, connection, adapter = await self._prepare_invocation(
             binding_id, arguments, approval_context=approval_context
         )
+        if adapter is self.mail and not (approval_context or {}).get("workflow_run_id"):
+            raise IntegrationError("A published workflow is required.", code="mail_workflow_required")
+        # Only decide_mail_action owns the atomic approval/claim transition.
+        if binding["side_effect"]:
+            raise IntegrationError("Confirm the exact pending message.", code="integration_approval_required")
+        self.require_mail(revision)
+        if not _ready(self.state.get_connection(connection["connection_id"])):
+            raise IntegrationError("The integration connection is not ready.", code="connection_required")
         result = await adapter.invoke_exact(
             connection, binding, arguments, approval_context
         )
@@ -2082,16 +2419,22 @@ class IntegrationGateway:
         *,
         approval_context: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], RuntimeIntegrationAdapter]:
+        revision = self.require_mail()
         binding = self.state.get_binding(binding_id)
         connection = self.state.get_connection(binding["connection_id"])
-        if not connection["enabled"] or connection["status"] != "ready":
+        if not _ready(connection):
             raise IntegrationError("The integration connection is not ready.", code="connection_required")
         if not binding["enabled"]:
             raise IntegrationError("The integration tool binding is disabled.", code="permission_required")
+        if binding["capability"] == MAIL_CAPABILITY and (
+            not self._supports_binding(connection) or not self._compatible_binding(connection, binding)
+        ):
+            raise IntegrationError("Review this mail binding before use.", code="integration_binding_review_required")
         if binding["side_effect"] and not (approval_context or {}).get("verified"):
             raise IntegrationError("This integration action requires approval.", code="integration_approval_required")
-        adapter = self._adapter(connection["backend_id"])
+        adapter = self.mail if connection["backend_id"] == self.mail.backend_id else self._adapter(connection["backend_id"])
         current = await adapter.get_tool_contract(binding["native_server"], binding["native_tool"])
+        self.require_mail(revision)
         current_hash = _tool_schema_hash(current)
         if current_hash != binding["schema_hash"]:
             raise IntegrationError(
@@ -2099,6 +2442,14 @@ class IntegrationGateway:
                 code="tool_contract_changed",
                 detail={"expected": binding["schema_hash"], "actual": current_hash},
             )
+        match = match_mail_tool(connection["native_id"], current, custom=_custom_mail(connection))
+        if (adapter is not self.mail and (not match or match[0] != binding["operation"])) or current.get("display_only") or current.get("native_tool") != binding["native_tool"]:
+            raise IntegrationError("Review this mail binding before use.", code="integration_binding_review_required")
+        # Permission may have been revoked while awaiting native tool discovery.
+        latest = self.state.get_binding(binding_id)
+        account = self.state.get_connection(connection["connection_id"])
+        if not _ready(account) or not latest["enabled"] or _binding_identity(latest) != _binding_identity(binding):
+            raise IntegrationError("The connection or binding changed.", code="integration_binding_review_required")
         errors = sorted(Draft202012Validator(binding["input_schema"]).iter_errors(arguments), key=lambda item: list(item.path))
         if errors:
             raise IntegrationError(
@@ -2117,6 +2468,7 @@ class IntegrationGateway:
         binding_id: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        self.require_mail()
         normalized = _validate_mail_draft(draft)
         digest = _digest(normalized)
         key = idempotency_key or _stable_id("mail", run_id, digest, binding_id or "draft")
@@ -2125,8 +2477,13 @@ class IntegrationGateway:
             if existing["draft_digest"] != digest:
                 raise IntegrationError("The idempotency key was reused with another draft.", code="integration_idempotency_conflict")
             return existing
+        binding = self.state.get_binding(binding_id) if binding_id else None
+        if binding and (binding["capability"] != MAIL_CAPABILITY or binding["operation"] != "send"
+                        or (connection_id and connection_id != binding["connection_id"])):
+            raise IntegrationError("A matching send binding is required.", code="integration_send_binding_required")
         action = self.state.save_action(
             {
+                "result": {"binding_digest": _binding_identity(binding)} if binding else None,
                 "action_id": f"integration_action_{uuid.uuid4().hex[:16]}",
                 "run_id": run_id,
                 "action_type": "mail.send" if binding_id else "mail.draft",
@@ -2150,9 +2507,9 @@ class IntegrationGateway:
         actor: str,
     ) -> dict[str, Any]:
         action = self.state.get_action(action_id)
-        if action["draft_digest"] != expected_draft_digest:
+        if action["draft_digest"] != expected_draft_digest or _draft_digest(action) != action["draft_digest"]:
             raise IntegrationError("The mail draft changed after review.", code="integration_draft_tampered")
-        if action["status"] in {"sent", "rejected"}:
+        if action["status"] in {"sent", "rejected", "accepted", "partial", "failed"}:
             return action
         if decision == "reject":
             saved = self.state.reject_mail_send(
@@ -2160,11 +2517,15 @@ class IntegrationGateway:
             )
             self.state.audit("mail_send_rejected", action_id, {"actor": actor})
             return saved
+        revision = self.require_mail()
         if decision != "approve":
             raise IntegrationError("Mail decision must be approve or reject.", code="integration_decision_invalid")
         if action["action_type"] != "mail.send" or not action.get("binding_id"):
             raise IntegrationError("This draft has no send action.", code="integration_send_binding_required")
         binding = self.state.get_binding(str(action["binding_id"]))
+        target = (action.get("result") or {}).get("binding_digest")
+        if binding["operation"] != "send" or (target and _binding_identity(binding) != target):
+            raise IntegrationError("The send binding has changed.", code="integration_binding_review_required")
         canonical_arguments = _mail_send_arguments(action["draft"])
         mapping = (binding.get("snapshot") or {}).get("argument_mapping") or {}
         arguments = (
@@ -2172,9 +2533,14 @@ class IntegrationGateway:
             if mapping
             else canonical_arguments
         )
+        # A native mapping must not redirect recipients or replace the approved text.
+        if arguments != canonical_arguments:
+            raise IntegrationError("The mail arguments differ from the approved draft.", code="integration_draft_tampered")
         approval_context = {
             "verified": True,
             "draft_digest": action["draft_digest"],
+            "action_id": action_id,
+            "workflow_run_id": action["run_id"],
             "idempotency_key": action["idempotency_key"],
         }
         prepared_binding, connection, adapter = await self._prepare_invocation(
@@ -2182,10 +2548,24 @@ class IntegrationGateway:
             arguments,
             approval_context=approval_context,
         )
-        action = self.state.claim_mail_send(action_id, expected_draft_digest)
-        if action["status"] in {"sent", "rejected"}:
-            return action
+        if _binding_identity(prepared_binding) != _binding_identity(binding):
+            raise IntegrationError("The send binding has changed.", code="integration_binding_review_required")
+        self.require_mail(revision)
         try:
+            action = self.state.claim_mail_send(action_id, expected_draft_digest, actor, revision=revision)
+        except sqlite3.Error:
+            raise IntegrationError("Mail delivery log unavailable.", code="mail_delivery_log_unavailable") from None
+        if action["status"] in {"sent", "rejected", "accepted", "partial", "failed"}:
+            return action
+        submitted = False
+        try:
+            self.require_mail(revision)
+            latest = self.state.get_binding(action["binding_id"])
+            if not latest["enabled"] or _binding_identity(latest) != _binding_identity(prepared_binding):
+                raise IntegrationError("Review send permissions.", code="permission_required")
+            if not _ready(self.state.get_connection(connection["connection_id"])):
+                raise IntegrationError("The integration connection is not ready.", code="connection_required")
+            submitted = True
             result = await adapter.invoke_exact(
                 connection,
                 prepared_binding,
@@ -2203,7 +2583,7 @@ class IntegrationGateway:
             )
         except Exception as exc:
             action.update(
-                status="send_outcome_unknown",
+                status="failed" if not submitted or (adapter is self.mail and isinstance(exc, IntegrationError)) else "send_outcome_unknown",
                 result={
                     "error_code": str(getattr(exc, "code", "integration_send_failed")),
                     "error_type": type(exc).__name__,
@@ -2211,7 +2591,7 @@ class IntegrationGateway:
             )
             self.state.save_action(action)
             self.state.audit(
-                "mail_send_outcome_unknown",
+                "mail_send_failed" if action["status"] == "failed" else "mail_send_outcome_unknown",
                 action_id,
                 {
                     "actor": actor,
@@ -2221,13 +2601,17 @@ class IntegrationGateway:
                     ),
                 },
             )
+            if adapter is self.mail and not isinstance(exc, IntegrationError):
+                raise IntegrationError("Delivery status unknown. Check the provider before taking action.",
+                                       code="integration_send_outcome_unknown") from None
             raise
-        action.update(status="sent", result=result, approved_by=actor, approved_at=_timestamp())
+        action.update(status=result["delivery"] if adapter is self.mail else "sent", result=result)
         saved = self.state.save_action(action)
         self.state.audit("mail_send_completed", action_id, {"actor": actor, "draft_digest": action["draft_digest"], "native_message_id": _native_message_id(result)})
         return saved
 
     async def close(self) -> None:
+        await self.mail.close()
         for adapter in self.adapters.values():
             await adapter.close()
 
@@ -2560,27 +2944,116 @@ def _normalize_native_tools(raw_tools: Any) -> list[dict[str, Any]]:
             "input_schema": deepcopy(raw.get("inputSchema") or raw.get("input_schema") or {"type": "object"}),
             "output_schema": deepcopy(raw.get("outputSchema") or raw.get("output_schema") or {}),
         }
+        annotations = raw.get("annotations") or {}
+        if isinstance(annotations, dict):
+            if isinstance(annotations.get("readOnlyHint"), bool):
+                contract["read_only"] = annotations["readOnlyHint"]
+            if annotations.get("destructiveHint") is True:
+                contract["destructive"] = True
         contract["schema_hash"] = _tool_schema_hash(contract)
         tools.append(contract)
     return tools
 
 
 def _infer_capabilities(native_id: str, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    haystack = " ".join(
-        [native_id, *[str(tool.get("native_tool") or "") + " " + str(tool.get("description") or "") for tool in tools]]
-    ).lower()
-    if not any(word in haystack for word in ("mail", "email", "outlook", "gmail", "message")):
-        return []
-    operations: list[str] = []
-    for operation, words in {
-        "search": ("search", "list", "query", "find"),
-        "read": ("read", "get", "fetch"),
-        "send": ("send", "reply", "forward"),
-    }.items():
-        if any(any(word in str(tool.get("native_tool") or "").lower() for word in words) for tool in tools):
-            operations.append(operation)
-    operations.append("draft")
-    return [{"capability": MAIL_CAPABILITY, "operations": sorted(set(operations))}]
+    return mail_capabilities(native_id, mail_candidates(native_id, tools))
+
+
+def _hosted_mail(item: dict) -> bool:
+    return item.get("source_kind") == "mcp_server" and str(item.get("native_id", "")).startswith("codex_apps:")
+
+
+def _mail_services(apps: list[dict], servers: list[dict]) -> list[dict]:
+    """Group verified hosted tools by connector and account, keeping real MCP servers intact."""
+    installed = {app["native_id"]: app for app in apps}
+    connected = set()
+    services = []
+    for server in servers:
+        if server["native_id"] != "codex_apps":
+            services.append(server)
+            continue
+        if (not server.get("enabled") or server.get("health_status") in {"failed", "unavailable"}
+                or server.get("auth_status") != "logged_in"):
+            continue
+        snapshot = server["metadata"]["native_snapshot"]
+        raw_tools = snapshot.get("tools") or {}
+        if isinstance(raw_tools, list):
+            raw_tools = {tool.get("name"): tool for tool in raw_tools if isinstance(tool, dict)}
+        if not isinstance(raw_tools, dict):
+            continue
+        groups = {}
+        for tool in server["tools"]:
+            raw = raw_tools.get(tool["native_tool"]) or {}
+            if not isinstance(raw, dict) or not (raw.get("inputSchema") or raw.get("input_schema")):
+                continue
+            meta = raw.get("_meta") or {}
+            if not isinstance(meta, dict):
+                continue
+            app_id, link = meta.get("connector_id"), meta.get("link_id")
+            app = installed.get(app_id) if isinstance(app_id, str) else None
+            if not app or not app["enabled"] or not app["callable"] or not isinstance(link, str) or not link:
+                continue
+            provider = mail_provider(app["name"])
+            if not provider or mail_provider(str(meta.get("connector_name") or "")) != provider:
+                continue
+            # Never expose the link ID or change an existing binding to a different account.
+            native_id = f"codex_apps:{provider}:" + _stable_id("mail", app_id, link)
+            if not match_mail_tool(native_id, tool):
+                continue
+            group = groups.setdefault(native_id, {
+                "source_kind": "mcp_server", "native_id": native_id, "name": app["name"],
+                "installed": True, "enabled": True, "auth_status": server["auth_status"],
+                "health_status": server["health_status"], "tools": [],
+            })
+            group["tools"].append(tool)
+            connected.add(app_id)
+        for group in groups.values():
+            group["capabilities"] = _infer_capabilities(group["native_id"], group["tools"])
+            services.append(group)
+    return [app for app in apps if app["native_id"] not in connected] + services
+
+
+def _custom_mail(connection: dict) -> bool:
+    return (connection.get("metadata") or {}).get("setup_mode") == HTTP_MCP_SETUP_MODE
+
+
+def _ready(connection: dict) -> bool:
+    return (connection["enabled"] and connection["status"] == "ready"
+            and connection["auth_status"] not in {"not_logged_in", "required", "expired", "reauthentication_required"}
+            and connection["health_status"] not in {"failed", "unavailable", "unhealthy"})
+
+
+def _mail_projection(item: dict) -> dict | None:
+    if item["source_kind"] == "local_plugin":
+        return None
+    connection = item.get("connection") or {}
+    custom = _custom_mail(connection)
+    candidates = mail_candidates(item["native_id"], item["tools"], custom=custom)
+    # Saved summaries contain previously verified operation names, never the full input schema.
+    candidates.extend(t for t in item["tools"] if isinstance(t, dict) and "input_schema" not in t
+                      and t.get("mail_operation") in {"search", "read", "send"} and t not in candidates)
+    capabilities = mail_capabilities(item["native_id"], candidates)
+    if not capabilities and item["source_kind"] == "app" and known_mail_service(str(item.get("name") or "")):
+        capabilities = [{"capability": MAIL_CAPABILITY, "operations": []}]
+    if not capabilities and not custom:
+        return None
+    # Never return raw native metadata, sibling tools or previous directory snapshots.
+    result = {key: value for key, value in item.items()
+              if key not in {"metadata", "connection", "bindings", "tools", "install_url", "icon_url", "description"}}
+    result["capabilities"] = capabilities or [{"capability": MAIL_CAPABILITY, "operations": []}]
+    if item["source_kind"] == "app":
+        result["installable"] = bool(item.get("install_url"))
+    result["tools"] = [
+        {key: tool[key] for key in ("native_tool", "title", "schema_hash", "mail_operation", "manual_selection", "display_only")
+         if key in tool} for tool in candidates
+    ]
+    result["connection"] = ({"connection_id": connection["connection_id"]} if connection else None)
+    return result
+
+
+def _binding_identity(binding: dict) -> str:
+    return _digest([binding["connection_id"], binding["native_server"], binding["native_tool"],
+                    binding["schema_hash"], (binding.get("snapshot") or {}).get("argument_mapping") or {}])
 
 
 def _normalize_auth_status(raw: dict[str, Any]) -> str:
@@ -2650,7 +3123,9 @@ def _validate_mail_draft(draft: dict[str, Any]) -> dict[str, Any]:
         "body_text": str(draft.get("body_text") or draft.get("bodyText") or ""),
         "reply_to_message_id": str(draft.get("reply_to_message_id") or draft.get("replyToMessageId") or "") or None,
     }
-    if not result["subject"] or len(result["subject"]) > 998:
+    if not result["subject"] or len(result["subject"]) > 998 or any(
+        re.search(r"[\x00-\x1f\x7f]", v or "") for v in (result["subject"], result["reply_to_message_id"])
+    ):
         raise IntegrationError("Mail subject is required and must be at most 998 characters.", code="mail_draft_invalid")
     if not result["body_text"] or len(result["body_text"]) > 1_000_000:
         raise IntegrationError("Mail body is required and is too large.", code="mail_draft_invalid")
@@ -2663,7 +3138,7 @@ def _email_list(value: Any, *, required: bool = False) -> list[str]:
     emails: list[str] = []
     for item in value:
         email = str(item or "").strip().lower()
-        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        if not re.fullmatch(r'[^\s@<>:;,"\x00-\x1f]+@[\w.-]+\.[\w-]+', email):
             raise IntegrationError("Mail draft contains an invalid recipient.", code="mail_draft_invalid")
         if email not in emails:
             emails.append(email)
@@ -2807,6 +3282,8 @@ def _safe_catalog_snapshot(value: dict[str, Any]) -> dict[str, Any]:
                 "title",
                 "description",
                 "schema_hash",
+                "read_only",
+                "destructive",
                 "display_only",
             )
             if key in tool
@@ -2814,6 +3291,11 @@ def _safe_catalog_snapshot(value: dict[str, Any]) -> dict[str, Any]:
         for tool in value.get("tools") or []
         if isinstance(tool, dict)
     ]
+    # Do not persist native defaults, examples or credentials alongside discovery metadata.
+    for tool, original in zip(snapshot["tools"], (t for t in value.get("tools") or [] if isinstance(t, dict))):
+        match = match_mail_tool(str(value.get("native_id") or ""), original)
+        if match:
+            tool["mail_operation"] = match[0]
     return snapshot
 
 

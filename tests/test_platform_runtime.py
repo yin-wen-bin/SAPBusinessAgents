@@ -1824,17 +1824,50 @@ def test_plugin_api_exposes_lifecycle_and_capability_inventory(tmp_path: Path) -
         assert catalog.status_code == 200
 
 
-def test_disabling_codex_does_not_block_fixed_agent_but_blocks_free_query(
-    tmp_path: Path,
+def test_core_plugins_reject_lifecycle_requests(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    app = create_app(settings, planner=FakePlanner(), embedded_provider=FakeEmbeddedProvider())
+    ids = {"business-agent-catalog", "codex-runtime", "embedded-sap-odata", "sapskillhub"}
+    headers = {"X-SAPBA-Action": "plugin-lifecycle"}
+    with TestClient(app) as client:
+        plugins = client.get("/api/plugins").json()
+        assert {p["plugin_id"] for p in plugins if not p["can_disable"]} == ids
+        state = settings.plugin_state_path
+        before = state.read_bytes() if state.exists() else None
+        for plugin_id in ids:
+            url = "/api/plugins/" + plugin_id
+            results = [
+                client.put(url + "/enabled", json={"enabled": False}),
+                client.delete(url + "/installation", headers=headers),
+                *(client.put(url + "/installation", headers=headers,
+                             json={"action": action, "version": "1.0.0"})
+                  for action in ("install", "upgrade", "rollback")),
+            ]
+            for response in results:
+                assert response.status_code == 409, response.text
+                assert response.json()["detail"]["code"] == "plugin_protected"
+            item = client.get(url).json()
+            assert item["enabled"] and not item["managed"]
+            assert item["version"] == app.version
+        assert (state.read_bytes() if state.exists() else None) == before
+        free = client.post("/api/runs", json={"mode": "free_query", "query": "查询采购订单 4500000001"})
+        assert _wait(client, free.json()["run_id"])["status"] == "completed"
+
+
+def test_unavailable_runtime_does_not_block_fixed_agent_but_blocks_free_query(
+    tmp_path: Path, monkeypatch,
 ) -> None:
+    from sap_business_agents_platform.plugins import CodexRuntimePluginProvider
+
+    async def failed_health(self):
+        raise RuntimeError("Runtime unavailable")
+
+    monkeypatch.setattr(CodexRuntimePluginProvider, "health", failed_health)
     planner = FakePlanner()
     app = create_app(_settings(tmp_path), planner=planner, embedded_provider=FakeEmbeddedProvider())
     with TestClient(app) as client:
-        disabled = client.put(
-            "/api/plugins/codex-runtime/enabled", json={"enabled": False}
-        )
-        assert disabled.status_code == 200
-        assert disabled.json()["status"] == "disabled"
+        runtime = client.get("/api/plugins/codex-runtime").json()
+        assert runtime["enabled"] and runtime["status"] == "failed"
 
         fixed = client.post(
             "/api/runs",

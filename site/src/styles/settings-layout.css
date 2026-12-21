@@ -152,7 +152,12 @@
   .settings-shell { display:block; }
   .settings-navigation { display:flex; gap:10px; padding:12px 20px; border-right:0; border-bottom:1px solid var(--color-border); }
   .settings-navigation h2 { display:none; }
-  .settings-navigation a { margin:0; border-left:0; border-bottom:3px solid transparent; }
+  .settings-navigation a { margin:0; border-left:0; border-bottom:3px solid transparent; min-width:0; overflow-wrap:anywhere; }
+  .settings-navigation a svg { flex-shrink:0; }
+  @media (max-width:550px) {
+    .settings-navigation { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:4px; padding:8px 10px; }
+    .settings-navigation a { flex-direction:column; text-align:center; padding:8px 2px; gap:5px; font-size:13px; }
+  }
   .settings-navigation a[aria-current] { border-bottom-color:var(--color-primary); }
   .settings-shell .runtime-main { padding:24px 20px; }
 }

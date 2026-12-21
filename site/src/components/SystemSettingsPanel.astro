@@ -147,7 +147,7 @@ const copy = locale === "zh" ? {
   const initialParams = navigationEnabled ? new URL(window.location.href).searchParams : null;
   let viewedProvider = initialParams?.get("provider") || null;
   let collapsed = navigationEnabled && history.state?.settingsCollapsed === true;
-  let viewedSection = initialParams?.get("section") === "history" ? "history" : "runtime";
+  let viewedSection = ["history", "mail"].includes(initialParams?.get("section")) ? initialParams.get("section") : "runtime";
   const notifySettings = () => { if (navigationEnabled) document.dispatchEvent(new CustomEvent("sapba:settings-state", {detail: {items: [...runtimeViews.values()].filter(view => listedProviders.has(view.sdk.provider_id)).map(view => view.sdk), defaultProviderId: latestDefault}})); };
   const activity = (section, message) => {
     if (!navigationEnabled) return;

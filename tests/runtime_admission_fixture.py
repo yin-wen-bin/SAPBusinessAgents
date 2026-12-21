@@ -8,7 +8,6 @@ from types import SimpleNamespace
 from sap_business_agents_platform.app import create_app
 from sap_business_agents_platform.config import Settings
 from sap_business_agents_platform.runtime import RuntimeRouter
-from sap_business_agents_platform.runtime_contract import RuntimeResult, RuntimeSession
 from sap_business_agents_platform import runtime_harness
 from sap_business_agents_platform.runtime_input_control import InputPause
 from tests.test_sdk_manager import FakeSDKManager, HealthyEmbeddedProvider
@@ -19,7 +18,7 @@ from tests.test_shared_query_money_chain import row, plan, metric
 QUERY='查询供应商17300003截止2022/12/31的未清发票校验'
 
 
-def fixture_app(data_root, provider='codex'):
+def fixture_app(data_root, provider='codex', *, delivery_status='inconclusive'):
     root=Path(__file__).resolve().parents[1]
     settings=Settings(repository_root=root,data_root=Path(data_root),draft_root=Path(data_root)/'drafts',
         skillhub_root=Path(data_root)/'skills',max_free_query_seconds=1800)
@@ -68,21 +67,27 @@ def fixture_app(data_root, provider='codex'):
             frozen_plan['filters']=[{'field':'CompanyCode','operator':'eq','value':'1710'},
                 {'field':'Supplier','operator':'eq','value':'17300003'},
                 {'field':'PostingDate','operator':'le','value':'2022-12-31'}]
-            ref=broker._save_evidence(run_id,'sap_live',{'rows':records,'source_complete':True})
+            read={key:frozen_plan[key] for key in ('service_name','odata_version','entity_set')}
+            ref=broker._save_evidence(run_id,'sap_live',{'rows':records,'source_complete':True,
+                'step_results':{'offline':{'requests':[dict(read,http_method='GET',http_status=200)]}}})
             call='offline-source-'+run_id
             store.begin_harness_tool_call(call_id=call,run_id=run_id,tool_name='sap_query_execute',
                 request_hash=ref,safe_input={'plan':frozen_plan})
             store.complete_harness_tool_call(call,status='completed',output={'ok':True,'evidence_ref':ref,
-                'source_type':'sap_live','source_complete':True,'row_count':1},evidence_ref=ref)
+                'source_type':'sap_live','claim_scope':'customer_business_fact',
+                'source_complete':True,'row_count':1},evidence_ref=ref)
             calc=await runtime_harness.tool_call(controller,context,'sap_money_aggregate',{'evidence_ref':ref})
             assert calc['ok'],calc
             accepted=await runtime_harness.tool_call(controller,context,'sap_final_report_validate',{'report':
                 report(schema_version='2.0',blocks=[{'type':'metrics','metrics':[metric(calc)]},table(ref,records)])})
             assert accepted['ok'],accepted
-            payload={'status':'inconclusive','intent':'offline fixture','summary':{'zh':'合成证据离线核对完成','en':'Synthetic evidence checked offline'},
-                'source_complete':True,'business_complete':False,'missing_evidence':['offline_fixture_not_business_PASS'],
-                'evidence_refs':[ref],'executed_plans':[],'presentation':accepted['validated_report']}
-            return RuntimeResult(payload,RuntimeSession(provider,context['thread_id']),cleanup_complete=True)
+            submitted=await runtime_harness.tool_call(controller,context,'sap_final_report_validate',{
+                'report':accepted['validated_report'],
+                'delivery':{'status':delivery_status, 'missing_evidence':
+                    ['offline_fixture_not_business_PASS'] if delivery_status=='inconclusive' else []}})
+            assert submitted.get('control')=='report_submitted',submitted
+            from sap_business_agents_platform.runtime_report_delivery import ReportSubmitted
+            raise ReportSubmitted()
     driver=NativeDriver()
     controller=SimpleNamespace(store=store,broker=broker,settings=settings,manager=manager.workbuddy)
     async def run(run_id,query,thread_id=None,model=None,reasoning_effort=None):

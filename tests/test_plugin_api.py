@@ -19,7 +19,7 @@ def test_core_and_empty_catalog(tmp_path):
     assert client.get("/api/plugins/sapskillhub/configuration").status_code == 409
 
 
-def test_disable_runtime_while_busy_is_rejected(tmp_path, monkeypatch):
+def test_core_protected_also_while_busy(tmp_path, monkeypatch):
     from sap_business_agents_platform import startup_control
     app = create_app(_settings(tmp_path), planner=FakePlanner(), embedded_provider=FakeEmbeddedProvider())
     client = TestClient(app)
@@ -27,5 +27,5 @@ def test_disable_runtime_while_busy_is_rejected(tmp_path, monkeypatch):
     before = client.get("/api/plugins").json()
     for name in ("codex-runtime", "business-agent-catalog", "sapskillhub"):
         result = client.put(f"/api/plugins/{name}/enabled", json={"enabled": False})
-        assert result.status_code == 409 and result.json()["detail"]["code"] == "plugin_busy"
+        assert result.status_code == 409 and result.json()["detail"]["code"] == "plugin_protected"
     assert client.get("/api/plugins").json() == before

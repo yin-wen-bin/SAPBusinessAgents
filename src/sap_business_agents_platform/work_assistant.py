@@ -24,7 +24,7 @@ from .plugin_api import require_plugin_request
 from .startup_control import admission, file_lock
 from .authoring_harness import content_digest
 from .runtime_contract import RuntimeContractError
-from .work_assistant_tools import TOOLS, Toolbox, dumped, target_version
+from .work_assistant_tools import TOOLS, Toolbox, RevisionChanged, dumped, target_version
 from .work_assistant_tools import BrowserSessions
 from .work_assistant_task import WorkTask, object_identity
 from .work_assistant_runtime import DefaultMoved, NotDispatched, NativeTools, binding_key, observe_dispatch, consume_usage
@@ -241,6 +241,8 @@ INVESTIGATION = {"investigate", "capability_use", "history_read", "previous_sour
 
 def investigation(issue):
     code = str(issue.get("error", ""))
+    if issue.get("tool") == "proposal_read" and code == "work_proposal_unavailable":
+        return True
     return (issue.get("tool") in INVESTIGATION and issue.get("basis", "tool") == "tool"
             and not any(k in code for k in ("cleanup", "mismatch", "integrity", "deadline", "budget_exhausted",
                                            "revision_changed", "manifest_changed", "ownership", "permission_revoked")))
@@ -361,7 +363,7 @@ class Records:
                 payload.update(target=prior["target"],resumeTurnId=req.resumeTurnId)
                 if prior.get("localResume"):
                     payload["localResume"] = True
-            if req.target is None and not req.resumeTurnId:
+            if req.target is None and not (req.resumeTurnId or req.replyToTurnId or req.applyTurnId):
                 prior = db.execute("SELECT payload_json FROM work_assistant_turns WHERE session_id=? ORDER BY sequence DESC LIMIT 1",
                                    (req.sessionId,)).fetchone()
                 if prior:
@@ -535,6 +537,7 @@ def attempt_kind(name, args):
 
 
 PREPARATION_HELP = {
+    "work_assistant_candidate_mismatch": "Resubmit the complete proposal against the saved revision. Omit the base property entirely, including empty strings. Keep all checks and field decisions.",
     "work_assistant_proposal_invalid": "Use edits and checks arrays. Put raw values under recommendations, e.g. {\"/manifest/slug\":\"example-query\"}.",
     "work_assistant_check_invalid": "Use field_equals (kind,path,expected) or Agent rule_output_equals (also inputs).",
     "runtime_agent_feedback_invalid": "Use editable JSON paths only. For a reviewed value use keep, not an empty patch.",
@@ -588,6 +591,13 @@ def _record_tool(usage, name, start, reply):
         else:
             outcome = "verified"
         metrics[outcome] = metrics.get(outcome,0)+1
+
+
+def _account_scope(snapshot):
+    # Model selection can change independently. Never persist credentials or account names.
+    return content_digest({key: snapshot.get(key) for key in (
+        "authentication_binding_revision", "service_site", "service_site_revision", "service_site_digest"
+    )})
 
 
 class Assistant:
@@ -692,6 +702,23 @@ class Assistant:
             self.complete(turn, editOutcome="unchanged", answer=text)
         turn["verification"].update(phase="finished",safeBoundary=False)
 
+    def check_origin(self, original):
+        """Recheck the original reference and account, never the currently selected model."""
+        context = original.get("context") or {}
+        target = original["target"]
+        if context.get("kind") in ("agent", "workflow") and any(
+                context.get(k) != target.get(k) for k in ("kind", "id")):
+            target_version(self.state, context, role="reference")
+        if original.get("accountScope"):
+            provider = original["provider"]
+            auth = getattr(self.state, "runtime_authentication", None)
+            if auth is None:
+                raise ValueError("work_edit_account_changed")
+            current = auth.bind(provider, {})
+            if _account_scope(current) != original["accountScope"]:
+                raise ValueError("work_edit_account_changed")
+            auth.assert_binding(provider, current)
+
     async def confirm_identity(self, turn, req):
         row = self.records.get(turn["sessionId"], req.applyTurnId)
         parent = json.loads(row["payload_json"])
@@ -742,6 +769,8 @@ class Assistant:
 
     def commit(self, turn, source, candidate):
         """Persist intent before CAS. A lost response is resolved from the atomic domain receipt only."""
+        original = turn if source == turn["turnId"] else json.loads(self.records.get(turn["sessionId"], source)["payload_json"])
+        self.check_origin(original)
         turn.update(sourceTurnId=source, progress="saving_revision", saveDigest=candidate["digest"])
         self.records.update(turn, candidate=candidate if source == turn["turnId"] or turn.get("receiptTurnId") else None)
         try:
@@ -793,7 +822,12 @@ class Assistant:
                     self.complete(turn,answer="请在要保存的候选旁选择「保存修订」。 / Select Save revision on the intended candidate.")
                 return
             turn["target"] = target_version(self.state, turn["target"])
-            context = target_version(self.state, turn["context"])
+            context = target_version(self.state, turn["context"], role="reference")
+            if req.replyToTurnId or req.resumeTurnId:
+                prior = json.loads(self.records.get(sid, req.replyToTurnId or req.resumeTurnId)["payload_json"])
+                self.check_origin(prior)
+                if prior.get("accountScope") and turn.get("localResume"):
+                    turn["accountScope"] = prior["accountScope"]
             box = self.toolbox(self.state, turn["target"], context, as_of=turn["createdAt"])
             box.browser_scope = (self.browsers, self.browsers.key(sid, turn["target"], context), tid)
             task = WorkTask(self.state, sid, turn["target"])
@@ -944,8 +978,11 @@ class Assistant:
                     "keep?:[paths inspected and found suitable], recommendations?:{separate path:suggestion}}. "
                     "For an Agent use /manifest/..., /rules or /files/...; workflow uses root fields. "
                     "Separate controls: /manifest/slug (technical ID) and /manifest/module (catalog): give raw "
-                    "suggested values in recommendations, not edits or field_equals. Edits may be [] for review with keep. "
-                    "Pass base:previous digest for incremental changes. To correct temporary tests supply reason "
+                    "suggested values in recommendations. For a full-page review, list /manifest/slug and "
+                    "/manifest/module in keep if you recommend retaining their saved values. Never omit their "
+                    "decisions. Edits may be [] for review with keep. "
+                    "Omit base on first or full proposals. Only pass a previous candidate digest as base for an "
+                    "incremental change. To correct temporary tests supply reason "
                     "and the entire revised checks list; keep user, decision and independent requirements.")
             tools["handoff"] = ("Prepare a link, not a live action: {kind:sap_query,question?} or {kind:agent_trial,inputs?} "
                                 "or {kind:system_settings|plugin_settings|engineering_review}.")
@@ -1008,9 +1045,17 @@ class Assistant:
                         turn.update(attachmentId=refs[0],attachmentIds=refs)
                     obs["screenshot"] = "Attached for current dispatch only." if all(refs) else (
                         "Not available. Use page hints if sufficient; otherwise ask for a description. Never claim to see the image.")
-                selecting = False
                 count = turn.get("stepCount", 0) + 1
                 provider = binding["provider_id"]
+                auth = getattr(self.state, "runtime_authentication", None)
+                if "authentication_binding_revision" in binding and auth is not None:
+                    # The SDK snapshot can contain additional routing metadata. Compare
+                    # two account-service snapshots, while still verifying the admitted one.
+                    current = auth.bind(provider, {})
+                    auth.assert_binding(provider, binding)
+                    turn["accountScope"] = _account_scope(current)
+                # A rejected account proof is still a pre-dispatch admission failure.
+                selecting = False
                 turn.update(framework=provider + "_native", provider=provider, model=binding.get("model"),
                             progress="working", stepCount=count)
                 turn.setdefault("providerHistory", []).append({"provider":provider, "model":binding.get("model"),
@@ -1102,6 +1147,24 @@ class Assistant:
                             turn.update(pendingCandidate=preview(candidate), coverage=report, progress="working")
                             result = {"review":_wire_review(report,candidate), "actual":preview(candidate),
                                       "suggestionsOnly":journal.routing, "checkSources":journal.sources}
+                            if any(i.startswith("summary_scope_missing:") for i in report["issues"]):
+                                result["nextStep"] = goals.staging_guide(goal)
+                                result["hint"] = ("The English summary omits a restriction stated in both titles "
+                                                  "and the Chinese summary. Preserve that scope, not just punctuation. "
+                                                  "Resubmit the complete proposal with all checks and keep decisions.")
+                            elif any(i.startswith("separate_suggestion_missing:") for i in report["issues"]):
+                                result["nextStep"] = goals.staging_guide(goal)
+                                missing = [i.split(":",1)[1] for i in report["issues"]
+                                           if i.startswith("separate_suggestion_missing:")]
+                                result["hint"] = ("Verification incomplete. Resubmit all edits, checks and keep paths "
+                                                  "without base. Review each missing separate field. " +
+                                                  ("If suitable, append these exact strings to the keep array: "
+                                                   + json.dumps(missing) + ". Otherwise, " if goal.get("all") else "") +
+                                                  "provide raw suggestions in recommendations.")
+                            elif verified and candidate["changed"] and native.edit_feedback:
+                                result["nextStep"] = ("Coverage complete for this candidate. Review the actual diff. "
+                                    "If it satisfies the request, finish now. Avoid redundant prepare calls. "
+                                    "An invalid replacement prevents saving. " + goals.VERIFIED_HANDOFF)
                         elif name == "handoff":
                             kind = args.get("kind")
                             allowed = {"sap_query":{"question":str},"agent_trial":{"inputs":dict},
@@ -1176,6 +1239,11 @@ class Assistant:
                                 fields={f["path"]:f.get("action","edit") for f in goal.get("fields",[])
                                         if f["path"] in goal.get("scope",[])},
                                 checkSources=(turn.get("verification") or {}).get("sources",[]))
+                        if (name=="prepare" and invalid and goal.get("all")
+                                and (invalid.get("field") or [None])[0]=="recommendations"):
+                            result["hint"] += (" For a full-page edit, if the current values are appropriate, "
+                                "omit recommendations entirely and explicitly include /manifest/module and "
+                                "/manifest/slug in keep. Resubmit the full proposal with all checks, omitting base.")
                         issue = {**result,"unresolved":True,"actionKey":key}
                         if code == "work_assistant_candidate_check_failed":
                             issue["assertions"] = assertion_keys((proposal or args).get("checks"),result.get("validation"))
@@ -1269,6 +1337,39 @@ class Assistant:
                             entry["message"] = locator
                 native = NativeTools(tools, invoke)
                 native.on_invalid = invoke
+                if ("prepare" in tools and goal.get("edit") and not goal.get("missingPage")
+                        and not goal.get("unsavedReferenceOnly") and not (req.pageContext and req.pageContext.hasLocalChanges)
+                        and goals.can_save(origin)
+                        and not re.search(r"独立复核|独立审阅|independent review|second opinion",origin,re.I)):
+                    def edit_feedback(outcome):
+                        if (outcome not in ("answer", "complete") or handoff or unresolved_tools
+                                or native.closed or native.stop.is_set() or turn.get("supplements")
+                                or usage.get("editCorrections") or turn.get("repeatBlocker")
+                                or (deadline is not None and time.monotonic() >= deadline)):
+                            return None
+                        issue = turn.get("lastIssue") or {}
+                        if issue.get("tool") == "prepare" and issue.get("unresolved") and not verified:
+                            if issue.get("error") == "work_tool_invalid_arguments":
+                                hint = issue.get("hint") or "Use the declared parameter schema."
+                            elif issue.get("error") == "work_goal_incomplete" and any(
+                                    i.startswith(("summary_scope_missing:", "separate_suggestion_missing:"))
+                                    for i in (turn.get("coverage") or {}).get("issues", [])):
+                                hint = goals.staging_guide(goal)["instruction"]
+                            else:
+                                return None
+                            usage["editCorrections"] = 1
+                            return ("The last prepare failed. Prior changes cannot be saved. A read or "
+                                    "candidate_check cannot fix this. Call mcp__sapba__prepare again with "
+                                    "the complete corrected proposal, preserving all original checks. " + hint +
+                                    " If unable to resolve, use clarify or blocked. ")
+                        if pending or usage.get("toolStats", {}).get("prepare"):
+                            return None
+                        usage["editCorrections"] = 1
+                        return ("No draft candidate received. Use mcp__sapba__prepare to stage and verify "
+                                "edits, keep and recommendations. This is an allowed in-memory check. "
+                                "If unable to proceed, use clarify or blocked. ")
+                    native.edit_feedback = edit_feedback
+                    obs["draftEdit"] = goals.staging_guide(goal)
                 native.features = features
                 native.deadline = deadline
                 scope = session_scope(task,context,binding_key(binding),native.specs,features)
@@ -1291,6 +1392,8 @@ class Assistant:
                 self.live_tools[tid] = (native,turn)
                 dispatch_started = time.monotonic()
                 try:
+                    target_version(self.state, turn["target"])
+                    target_version(self.state, context, role="reference")
                     with observe_dispatch(starting):
                         response = await self.runtime.execute_task(self.state, turn["target"], binding,
                             transcript, obs, native, deadline=deadline, cancelled=lambda: asyncio.current_task().cancelling()>0)
@@ -1407,12 +1510,19 @@ class Assistant:
                     return
                 if pending or (goal.get("edit") and not handoff) or goal.get("missingPage"):
                     # Verified previews are still useful, but an answer is never a write instruction.
-                    preview_answer = outcome == "answer" and not goals.can_save(origin)
+                    preview_answer = outcome == "answer" and (not goals.can_save(origin)
+                        or (pending is not None and not pending["changed"]))
                     if not pending or not verified or (outcome != "complete" and not preview_answer):
-                        self.complete(turn, editOutcome="unresolved",
-                            answer="所需修改尚未全部核实，未保存。 / Requested changes not fully verified. Nothing saved.")
+                        if goal.get("missingPage"):
+                            issue, reason = "work_page_scope_missing", "请打开要修改的页面再试。 / Open the page to edit and try again."
+                        elif not pending:
+                            issue, reason = "work_edit_candidate_missing", "模型未提交可核验的修改，未保存。 / No draft candidate was submitted. Nothing saved."
+                        else:
+                            issue, reason = "work_edit_not_confirmed", "候选修改尚未确认，未保存。 / Candidate not confirmed. Nothing saved."
+                        self.complete(turn, editOutcome="unresolved", editIssue=issue, answer=reason)
                         return
                     target_version(self.state, turn["target"])
+                    self.check_origin(turn)
                     if (req.pageContext and req.pageContext.hasLocalChanges) or goal.get("unsavedReferenceOnly"):
                         self.complete(turn,editOutcome="unresolved",error="work_unsaved_local_changes",
                                       answer="页面有未保存输入，候选已保留。 / Unsaved local input; candidate retained.")
@@ -1433,7 +1543,7 @@ class Assistant:
                     if pending["changed"]:
                         prepared = pending
                         if (outcome=="complete" and turn["savePolicy"]=="auto" and goals.can_save(origin) and not turn.get("canSaveIncomplete")
-                                and not goals.PREVIEW.search(req.message) and not handoff
+                                and not goals.PREVIEW.search(goals.edit_instruction(req.message)) and not handoff
                                 and not (req.resumeTurnId and not turn.get("verification"))):
                             turn["autoApply"] = True
                     return
@@ -1488,6 +1598,8 @@ class Assistant:
                 turn["contextDiagnostic"] = public_context_diagnostic(code, diagnostic)
             else:
                 code = safe_error(exc)
+            if isinstance(exc, RevisionChanged):
+                turn["revisionConflict"] = exc.conflict
             if isinstance(exc,TimeoutError) and turn.get("progress")=="validating":
                 code = "work_assistant_task_budget_exhausted"
             if turn.get("verification") and not selecting and turn.get("editOutcome")=="verification_incomplete":
@@ -1533,6 +1645,8 @@ class Assistant:
                         raise TimeoutError
                     self.commit(turn, tid, prepared)
                 except Exception as error:
+                    if isinstance(error, RevisionChanged):
+                        turn["revisionConflict"] = error.conflict
                     turn["pendingCandidate"] = turn.pop("candidate")
                     turn.update(status="interrupted",progress="interrupted",error=safe_error(error),
                                 editOutcome="unresolved",answer="未能确认保存，请先核对原修订。 / Save not confirmed. Check the revision.")

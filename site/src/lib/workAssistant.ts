@@ -67,6 +67,20 @@ export function describeWorkPage(includeLocal=false,annotation="",selected="") {
 export const sameWorkObject = (a?: WorkTarget | null, b?: WorkTarget | null) =>
   !!a && !!b && a.kind === b.kind && a.id === b.id;
 
+export const sameWorkRevision = (a?: WorkTarget, b?: WorkTarget) =>
+  sameWorkObject(a,b) && a?.revision === b?.revision;
+
+export function draftSync(target: WorkTarget | undefined, page: WorkTarget | undefined,
+                          dirty: boolean, pinned: boolean) {
+  if (!page || (page.kind !== "agent" && page.kind !== "workflow")) return "other";
+  if (!page.revision || page.revision < 1 || !Number.isSafeInteger(page.revision)) return "loading";
+  if (!target || !sameWorkObject(target,page)) return "other";
+  if (sameWorkRevision(target,page)) return "current";
+  if ((target.revision ?? 0) > page.revision) return "behind";
+  if (dirty) return "dirty";
+  return pinned ? "review" : "advance";
+}
+
 export type WorkAction = {kind?:string;label:string;url:string;question?:string;inputs?:Record<string,unknown>};
 type Handoff = {turnId:string;sessionId:string;kind:string;target?:WorkTarget;question?:string;input?:Record<string,unknown>};
 const handoffKey = "sapba:work-assistant:handoff";

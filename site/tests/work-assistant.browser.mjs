@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {build} from "vite";
 import ts from "typescript";
 import path from "node:path";
+import {mkdir} from "node:fs/promises";
 import {createRequire} from "node:module";
 const require=createRequire(import.meta.url);
 const {chromium}=require(process.env.SAPBA_PLAYWRIGHT_MODULE || "playwright");
@@ -23,18 +24,18 @@ try{
   const ctx=await browser.newContext({viewport:{width,height:720},serviceWorkers:"block",locale:loc});
   const page=await ctx.newPage(),rows=[],posts=[],other=[],errors=[];
   page.on("pageerror",e=>errors.push(String(e)));
-  let lost=false;
+  let lost=false, savedRevision=3;
   await ctx.route("**/*",async route=>{
     const req=route.request(),url=new URL(req.url()),p=url.pathname;
     assert.equal(url.origin,"http://127.0.0.1:48761");
     if(p==="/assets.js")return route.fulfill({contentType:"text/javascript",body:js});
     if(p==="/assets.css")return route.fulfill({contentType:"text/css",body:css});
-    if(/^\/(zh|en)\/(?:settings|agent-management)\/$/.test(p))return route.fulfill({contentType:"text/html",body:`<html><meta name=viewport content="width=device-width, initial-scale=1"><link rel=stylesheet href=/assets.css><button data-open-work-assistant>Open</button>${p.includes('agent-management')?'<main data-work-kind="agent" data-work-id="agent_A" data-work-revision="3" data-work-step="purpose" data-work-dirty="true"><label data-draft-ref="/manifest/owner">Owner<input value="unsaved business domain"></label><input type=password value="secret-test"></main>':''}<div id=fixture></div><script type=module src=/assets.js></script></html>`});
+    if(/^\/(zh|en)\/(?:settings|agent-management)\/$/.test(p))return route.fulfill({contentType:"text/html",body:`<html><meta name=viewport content="width=device-width, initial-scale=1"><link rel=stylesheet href=/assets.css><button data-open-work-assistant>Open</button>${p.includes('agent-management')?'<main data-work-kind="agent" data-work-id="agent_A" data-work-revision="'+savedRevision+'" data-work-step="purpose" data-work-dirty="true"><label data-draft-ref="/manifest/owner">Owner<input value="unsaved business domain"></label><input type=password value="secret-test"></main>':''}<div id=fixture></div><script type=module src=/assets.js></script></html>`});
     if(p==="/api/work-assistant/turns" && req.method()==="POST"){
       const body=req.postDataJSON();posts.push(body);
       assert.ok(!("intent" in body));assert.equal(typeof body.requestId,"string");
       const r={turnId:"turn"+posts.length,requestId:body.requestId,status:"completed",message:body.message,target:body.target,answer:"Bound answer",references:[{label:"Platform record",ref:"ev_A"}]};
-      if(body.applyTurnId){r.savedIncomplete=body.saveIncomplete;r.applied=true;r.readback="matched";r.sourceTurnId=body.applyTurnId;r.resultRevision=4;}
+      if(body.applyTurnId){r.savedIncomplete=body.saveIncomplete;r.applied=true;r.readback="matched";r.sourceTurnId=body.applyTurnId;savedRevision=body.target.revision+1;r.resultRevision=savedRevision;}
       else if(posts.length===1)r.candidate={digest:"a".repeat(64),summary:"isolated candidate",changes:[{path:"/title",before:"A",after:"B"}],validation:{status:"validated_offline",live_run:false}};
       if(body.message==="automatic" || body.message==="draft changed")
         Object.assign(r,{framework:"codex_native",savePolicy:"auto",autoApply:true,editOutcome:"candidate_ready",
@@ -171,11 +172,11 @@ try{
   await review.getByText(/Example assistant claim/).waitFor({timeout:3000});
   assert.ok((await review.innerText()).includes("auto-id"));
   assert.ok(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
-  await page.locator("main").evaluate(el=>{el.dataset.workRevision="5";el.dataset.workDirty="false"});
+  await page.locator("main").evaluate(el=>{el.dataset.workRevision="6";el.dataset.workDirty="false"});
   const confirmation=review.getByRole("button",{name:loc==="zh"?/重新核对并保存/:/recheck and save/});
   const saved=page.waitForResponse(r=>r.request().method()==="POST" && r.request().postDataJSON()?.applyTurnId==="turn11",{timeout:5000});
   await confirmation.focus();await page.keyboard.press("Enter");await saved;
-  assert.equal(posts[11].target.revision,5);assert.equal(posts[11].expectedCandidateDigest,"c".repeat(64));
+  assert.equal(posts[11].target.revision,6);assert.equal(posts[11].expectedCandidateDigest,"c".repeat(64));
   assert.equal(posts[11].pageContext.step,"purpose");assert.deepEqual(errors,[]);
   rows.push({turnId:"no-edit",requestId:"no-edit",message:"unchanged fixture",target:posts[11].target,
     framework:"native",status:"completed",editOutcome:"unchanged",answer:"Advice only",assistantResponse:"Advice only",
@@ -196,7 +197,7 @@ try{
   assert.match(await noEdit.innerText(),/Token: (未返回|Not reported)/);
   assert.ok(await noEdit.evaluate(e=>e.scrollWidth<=e.clientWidth+1));
   assert.equal(posts.length,12);assert.deepEqual(errors,[]);
-  rows.push({turnId:"partial",requestId:"partial",message:"partial fixture",target:posts[11].target,
+  rows.push({turnId:"partial",requestId:"partial",message:"partial fixture",target:{...posts[11].target,revision:savedRevision},
     status:"completed",canSaveIncomplete:true,editOutcome:"unresolved",remainingIssues:["unmapped_input:plant"],
     pendingCandidate:{digest:"f".repeat(64),changes:[{path:"/title",before:"A",after:"B"}]}});
   await page.reload();
@@ -208,6 +209,70 @@ try{
   assert.equal(posts.length,13);assert.equal(posts[12].applyTurnId,"partial");
   assert.equal(posts[12].saveIncomplete,true);assert.equal(posts[12].expectedCandidateDigest,"f".repeat(64));
   assert.deepEqual(errors,[]);
+  const main=page.locator("main");
+  const targetRevision=revision=>page.waitForFunction(value=>JSON.parse(sessionStorage.getItem("sapba:work-assistant:v1")).target.revision===value,revision,{timeout:5000});
+  await targetRevision(savedRevision);
+  const changeRevision=async (revision,dirty=false)=>main.evaluate((el,[rev,dirty])=>{
+    el.dataset.workDirty=String(dirty);el.dataset.workRevision=String(rev);
+  },[revision,dirty]);
+  await changeRevision(++savedRevision,true);
+  await dialog.getByText(/请先核对并保存|Review and save local/).first().waitFor({timeout:5000});
+  await changeRevision(savedRevision);await targetRevision(savedRevision);
+  await page.keyboard.press("Escape");await changeRevision(++savedRevision);
+  await page.getByRole("button",{name:"Open",exact:true}).click();await targetRevision(savedRevision);
+  await input.fill("new revision");await send.click();await dialog.getByText("new revision",{exact:true}).waitFor();
+  assert.equal(posts.length,14);assert.equal(posts[13].target.revision,savedRevision);
+  assert.deepEqual(posts[13].target,posts[13].context);
+  await input.fill("retained instruction");await changeRevision(++savedRevision);
+  const useCurrent=dialog.getByRole("button",{name:/核对后处理当前修订|Use current revision/});
+  await useCurrent.waitFor({timeout:5000});await send.click();assert.equal(posts.length,14);
+  assert.equal(await input.inputValue(),"retained instruction");
+  await useCurrent.focus();await page.keyboard.press("Enter");await targetRevision(savedRevision);
+  await input.fill("");await changeRevision(savedRevision-1);
+  await dialog.getByText(/页面仍是旧修订|Refresh the page to load/).first().waitFor({timeout:5000});
+  await targetRevision(savedRevision);await changeRevision(savedRevision);
+  const target={kind:"agent",id:"agent_A",revision:savedRevision};
+  rows.push({turnId:"conflict",requestId:"conflict",message:"revision conflict",target,status:"failed",
+    error:"work_target_revision_changed",revisionConflict:{role:"target",requested:savedRevision,actual:savedRevision+1}},
+    {turnId:"format",requestId:"format",message:"format",target,status:"completed",editOutcome:"unresolved",
+      lastIssue:{tool:"prepare",error:"work_tool_invalid_arguments",unresolved:true,field:["recommendations"]}},
+    {turnId:"plan",requestId:"plan",message:"给当前页面所有字段设置合适的值",target,status:"completed",editOutcome:"unresolved",
+      editIssue:"work_edit_candidate_missing",assistantResponse:"Review the English summary.",
+      answer:loc==="zh"?"模型未提交可核验的修改，未保存。":"No draft candidate was submitted. Nothing saved."});
+  await page.reload();
+  await dialog.getByText("recommendations",{exact:true}).waitFor({timeout:5000});
+  await dialog.getByText(/模型未提交|No draft candidate/).waitFor({timeout:5000});
+  await dialog.getByText(/修订已变化，请刷新|Revision changed. Refresh/).first().waitFor({timeout:5000});
+  const again=dialog.getByRole("button",{name:/重新处理|Review original request/}).last();
+  assert.ok(await again.isDisabled(),"unsaved local input must be protected");
+  await changeRevision(savedRevision);
+  await again.scrollIntoViewIfNeeded();
+  if(process.env.WA_SCREENSHOTS){
+    await mkdir(process.env.WA_SCREENSHOTS,{recursive:true});
+    await page.screenshot({path:path.join(process.env.WA_SCREENSHOTS,loc+"-"+width+".png")});
+  }
+  await again.click();assert.equal(await input.inputValue(),"给当前页面所有字段设置合适的值");
+  assert.equal(posts.length,14);assert.deepEqual(errors,[]);
+  // A delayed receipt must not silently move an unsent instruction to a newer revision.
+  rows.push({turnId:"late",requestId:"late",target,status:"completed",applied:true,
+    readback:"matched",resultRevision:savedRevision+1,message:"delayed receipt"});
+  await page.keyboard.press("Escape");await changeRevision(++savedRevision);
+  await page.getByRole("button",{name:"Open",exact:true}).click();
+  await dialog.getByText("delayed receipt",{exact:true}).waitFor();
+  await targetRevision(savedRevision-1);await useCurrent.waitFor();
+  assert.equal(await input.inputValue(),"给当前页面所有字段设置合适的值");
+  await input.fill("");await targetRevision(savedRevision);
+  // Identical IDs in different workspaces stay separate until explicitly switched.
+  await main.evaluate(el=>{el.dataset.workKind="workflow";el.dataset.workStep="design";el.dataset.workRevision="3";});
+  await dialog.getByRole("button",{name:loc==="zh"?"改为处理当前页":"Work on this page instead"}).click();
+  await targetRevision(3);await changeRevision(4,true);
+  await dialog.getByText(/请先核对并保存页面|Review and save local edits/).first().waitFor({timeout:5000});
+  await targetRevision(3);await changeRevision(4);await targetRevision(4);
+  await input.fill("new workflow edit");await send.click();await dialog.getByText("new workflow edit",{exact:true}).waitFor();
+  assert.deepEqual(posts.at(-1).target,{kind:"workflow",id:"agent_A",revision:4});
+  assert.deepEqual(posts.at(-1).target,posts.at(-1).context);
+  assert.equal(posts.length,15);assert.deepEqual(errors,[]);
+  assert.ok(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
   await ctx.close();console.log(loc,width,"pass",posts.length,"explicit submissions");
  }
 }finally{await browser.close();}

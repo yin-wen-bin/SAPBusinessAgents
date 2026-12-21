@@ -1,6 +1,7 @@
 ---
 import SiteLayout from "../../layouts/SiteLayout.astro";
-import { Settings, Bot, History } from "@lucide/astro";
+import MailApplicationSettings from "../../components/MailApplicationSettings.astro";
+import { Settings, Bot, History, Mail } from "@lucide/astro";
 import SystemSettingsPanel from "../../components/SystemSettingsPanel.astro";
 import QueryHistorySettings from "../../components/QueryHistorySettings.astro";
 import "../../styles/settings-layout.css";
@@ -25,10 +26,12 @@ const base = import.meta.env.BASE_URL;
     <nav class="settings-navigation" aria-label={locale === "zh" ? "系统配置导航" : "Settings navigation"}>
       <h2><Settings size={18} />{locale === "zh" ? "系统配置" : "Settings"}</h2>
       <a href="?section=runtime" data-settings-section="runtime"><Bot size={20} />AI Runtime</a>
+      <a href="?section=mail" data-settings-section="mail"><Mail size={20} />{locale === "zh" ? "邮箱授权应用" : "Mail authorization apps"}</a>
       <a href="?section=history" data-settings-section="history"><History size={20} />{locale === "zh" ? "查询历史" : "Query history"}</a>
     </nav>
     <main id="main-content" class="main-content runtime-main">
       <div data-settings-pane="runtime"><SystemSettingsPanel locale={locale} /></div>
+      <div data-settings-pane="mail" hidden><MailApplicationSettings locale={locale} /></div>
       <div data-settings-pane="history" hidden><QueryHistorySettings locale={locale} /></div>
     </main>
   </div>

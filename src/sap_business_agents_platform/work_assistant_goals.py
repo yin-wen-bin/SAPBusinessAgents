@@ -91,7 +91,7 @@ def field_policy(group, message):
 TECHNICAL = {"status", "source_complete", "successful_source_count", "error", "errors", "source_count"}
 ALL = re.compile(r"(?:全部|所有|每一?个|各个|逐一|逐个|各项).{0,8}(?:字段|栏位|内容|项目|表单)|(?:字段|栏位).{0,6}(?:都|全部)|\b(?:all|every|each)\b.{0,30}\bfields?\b", re.I)
 EDIT = re.compile(r"修改|(?:^|请|帮我)修订|改为|改成|修复|调整|更新|完善|填[写充好]|设置|设为|优化|写入|补齐|翻译|重写|更改|改一下|\b(?:change|update|set|fix|edit|replace|fill|rename|rewrite|improve)\b", re.I)
-READ = re.compile(r"不(?:要|做|用|允许|必)?.{0,4}(?:改|设置|保存|调整)|仅(?:分析|检查|查看)|(?:^|请)(?:分析|解释|比较|查看|诊断|检查原因)|怎么|如何|为什么|\b(?:why|how|do not|don't|read.only)\b", re.I)
+READ = re.compile(r"不(?!变[，,。；;])(?:要|做|用|允许|必)?.{0,4}(?:改|设置|保存|调整)|仅(?:分析|检查|查看)|(?:^|请)(?:分析|解释|比较|查看|诊断|检查原因)|怎么|如何|为什么|\b(?:why|how|do not|don't|read.only)\b", re.I)
 
 
 def _field(path, labels, value):
@@ -145,9 +145,11 @@ def describe(state, target, page, runs, message, *, catalogue=None):
         group["run"] = next((x for x in runs if x["run_id"]==target["id"]),None)
     if kind not in ("agent","workflow"):
         return group
-    all_fields = bool(ALL.search(message))
+    instruction = edit_instruction(message)
+    all_fields = bool(ALL.search(instruction))
     request = re.sub(r"(?:暂时?|先)?(?:不|别|勿|无需|不要)(?:自动)?(?:保存|落盘|提交|应用|写入)|(?:do not|don't) save", "", message, flags=re.I)
     # Wording is a scope hint only. A staged edit + native handover decides delivery.
+    request = edit_instruction(request)
     group["edit"] = bool(EDIT.search(request) and not READ.search(request))
     group["all"] = all_fields
     if not step and kind == "agent" and (all_fields or any(p in message for p in PURPOSE)):
@@ -209,23 +211,28 @@ def describe(state, target, page, runs, message, *, catalogue=None):
                                                      and any(f["path"]==k for f in fields)})
     if all_fields and not fields:
         group["missingPage"] = True
-    explicit = [f for f in fields if any(v.casefold() in message.casefold() for v in (f["path"],f["zh"],f["en"]))]
+    explicit = [f for f in fields if any(v.casefold() in instruction.casefold() for v in (f["path"],f["zh"],f["en"]))]
     if kind == "agent" and step=="purpose":
         for match, path in ((r"名称|标题|\btitles?\b", "/manifest/title/"),(r"说明|描述|summar(?:y|ies)", "/manifest/summary/"),
                             (r"业务域|\bowner\b","/manifest/owner"), (r"SAP\s*(?:业务)?组件|sapModules","/manifest/sapModules"),
                             (r"技术\s*ID|technical id","/manifest/slug")):
             if explicit and path.endswith("/"):
                 continue
-            if re.search(match, message, re.I) and not any(f["path"].startswith(path) for f in explicit):
+            if re.search(match, instruction, re.I) and not any(f["path"].startswith(path) for f in explicit):
                 explicit.extend(f for f in fields if f["path"].startswith(path))
     selected = [f for f in fields if f["path"]==hint.get("selected")]
+    if kind == "workflow" and selected and selected[0]["path"] in instruction:
+        # A pointer such as /nodes/0/title/zh must not also match the root
+        # /title and /nodes fields simply because their names are substrings.
+        remainder = instruction.replace(selected[0]["path"], "")
+        explicit = selected + [f for f in explicit if f not in selected and f["path"] in remainder]
     if not all_fields and page and page.selected and not selected and not explicit:
         group["missingPage"] = True
     if selected and explicit and all(under(selected[0]["path"], f["path"]) for f in explicit):
         explicit = selected
     group["scope"] = [f["path"] for f in (fields if all_fields else explicit or selected)]
     if len(group["scope"])==1 and group["edit"]:
-        exact = re.search(r'(?:改为|改成|设置为|设为|为|\bto\s+)["“「]([^"”」]+)["”」][。.!！ ]*$',message,re.I)
+        exact = EXACT_VALUE.search(message)
         if not exact and kind == "agent" and step == "purpose" and group["scope"][0] != "/manifest/sapModules":
             exact = re.search(r'(?:改为|改成|设置为|设为|业务域为|名称为|说明为|\bto\s+)\s*([^，。；,;\s"“”「」]{1,60})[。!！ ]*$',message,re.I)
             if exact and re.search(r"合适|合理|更好|适当|恰当|适合|并|以及",exact[1]):
@@ -367,6 +374,36 @@ def under(path, root):
     return path == root or path.startswith(root + "/")
 
 
+def summary_scope(goal):
+    """Only flag a concrete restriction independently supported by the saved title pair and description."""
+    path = "/manifest/summary/en"
+    if (not goal.get("all") or not goal.get("edit") or goal.get("step") != "purpose"
+            or path not in goal.get("scope", []) or path in goal.get("preserve", [])
+            or path in goal.get("fixedValues", {})):
+        return None
+    fields = {f["path"]: f["saved"] for f in goal["fields"] if isinstance(f.get("saved"), str)}
+    title = fields.get("/manifest/title/en", "")
+    match = re.search(r"\b(?:specified|selected|given|particular|individual|single)\s+([a-z]+(?:[ -][a-z]+){0,2})\s*$", title, re.I)
+    if not match:
+        return None
+    zh = fields.get("/manifest/title/zh", "")
+    description = fields.get("/manifest/summary/zh", "")
+    if not any(marker in zh and marker in description for marker in ("指定", "选定", "所选", "单个")):
+        return None
+    return match.group()
+
+
+def _summary_covers(value, restriction):
+    # Allow changes in word order and common paraphrases. An uncertain result
+    # requires review, never a replacement inferred from the field text.
+    if not isinstance(value, str):
+        return False
+    qualifiers = r"\b(?:specifi\w*|select\w*|given|particular|individual|single|chosen|requested|provided|one|input|entered|supplied|designated|target)\b"
+    nouns = re.findall(r"[a-z]+", restriction.casefold())[1:]
+    return bool(re.search(qualifiers, value, re.I) and all(
+        re.search(r"\b" + re.escape(noun) + r"s?\b", value, re.I) for noun in nouns))
+
+
 def evaluate(goal, candidate, message, *, keep=(), recommendations=None, actual=None, previous=None):
     """Derive all dispositions from a verified diff. Never trust a model-reported change."""
     scope = goal.get("scope", [])
@@ -406,6 +443,7 @@ def evaluate(goal, candidate, message, *, keep=(), recommendations=None, actual=
     rows = []
     recommendations = dict(recommendations or {})
     keep = set(keep)
+    restriction = summary_scope(goal)
     for row in (previous or {}).get("items",[]):
         if row["path"] not in scope: continue
         if row["status"]=="retained":
@@ -433,6 +471,8 @@ def evaluate(goal, candidate, message, *, keep=(), recommendations=None, actual=
                 row["status"] = "retained"
         else:
             row["status"] = "changed" if changed else "retained" if path in keep else "untouched"
+            if path == "/manifest/summary/en" and restriction and not _summary_covers(value, restriction):
+                issues.append("summary_scope_missing:" + path)
             if changed and path in PURPOSE and isinstance(value,(str,list)):
                 row.update(before=safe_context(field["saved"]), after=safe_context(value))
             if not changed and path not in keep and goal.get("edit"):
@@ -466,10 +506,62 @@ def evaluate(goal, candidate, message, *, keep=(), recommendations=None, actual=
 # An opt-in client policy cannot turn a question, a negative instruction or
 # untrusted page data into permission to write.
 PREVIEW = re.compile(
-    r"(?:先|暂|请|仍)?(?:不|别|勿|无需|禁止|避免).{0,10}(?:保存|落盘|提交|应用|生效|写入)|"
-    r"仅供|建议|方案|解释|说明一下|分析一下|是否|能否|可否|可不可以|为什么|原因|上次.*改|改了什么|怎么|请问|只看|吗|[?？]\s*$|"
+    r"(?:先|暂|请|仍)?(?:不(?!变[，,。；;])|别|勿|无需|禁止|避免).{0,10}(?:保存|落盘|提交|应用|生效|写入)|"
+    r"预览|仅供|建议|方案|解释|说明一下|分析一下|是否|能否|可否|可不可以|为什么|原因|上次.*改|改了什么|怎么|请问|只看|吗|[?？]\s*$|"
     r"\b(?:preview|plan|suggest(?:ion)?s?|recommend(?:ation)?s?|without saving|no save|explain|advice|diagnos(?:e|is)|what|can we|could we|should)\b", re.I)
 
 
+EXACT_VALUE = re.compile(r'(?:改为|改成|设置为|设为|为|\bto\s+)["“「]([^"“”「」\n]+)["”」][。.!！ ]*$', re.I)
+
+
+def edit_instruction(message):
+    """A trailing quoted replacement is field data. Keep all surrounding instructions."""
+    match = EXACT_VALUE.search(message)
+    if match and EDIT.search(message[:match.start(1)]):
+        left, right = message[match.start(1)-1], message[match.end(1)]
+        if (left, right) in {('"','"'), ('“','”'), ('「','」')}:
+            return message[:match.start(1)] + message[match.end(1):]
+    return message
+
+
+def staging_guide(goal):
+    """Describe this page's candidate contract. Values are suggestions only, never a grant."""
+    scope = set(goal.get("scope", []))
+    editable = [f["path"] for f in goal.get("fields", []) if f["path"] in scope - SEPARATE.keys()]
+    suggestions = {f["path"]:f["saved"] for f in goal.get("fields", []) if f["path"] in scope & SEPARATE.keys()
+                   and f["path"] not in goal.get("preserve", []) and isinstance(f.get("saved"),str)}
+    guide = {"tool":"prepare", "reviewPaths":editable,
+             "instruction":"Use the saved fields above. Stage a full proposal directly with prepare. Omit base. "
+             "Use edits for changed paths, keep for unchanged paths. Check NEW values in prepare.checks, "
+             "not offline_check (which reads the OLD revision). " + VERIFIED_HANDOFF}
+    if suggestions:
+        guide.update(recommendations=suggestions, instruction=guide["instruction"] +
+            " 逐项核对独立控件。全页编辑中建议沿用的独立控件必须把路径列入 keep，"
+            "建议更改的独立控件在 recommendations 提交原始建议值。首次请省略 base。"
+            " In the SAME call, include each reviewed separate path once. For full-page edits include "
+            "unchanged recommendations in keep and submit new suggestions as raw values in recommendations. "
+            "Omit unused optional fields entirely. Once verified, finish without restaging the same changes.")
+        if goal.get("all"):
+            guide["reviewPaths"] += list(suggestions)
+    if goal.get("step")=="purpose" and goal.get("all"):
+        guide["instruction"] += (" Check that the English and Chinese summaries describe the same scope "
+                                 "and restrictions. Correct omissions. No catalog research is needed for wording.")
+        if restriction := summary_scope(goal):
+            guide["summaryScope"] = {"path": "/manifest/summary/en", "savedTitleRestriction": restriction}
+            guide["instruction"] += (" Preserve the scope identified in summaryScope in the English summary. "
+                                     "A punctuation-only change cannot repair a missing restriction.")
+    return guide
+
+
+VERIFIED_HANDOFF = (
+    "你的任务是核验候选。仅在明确要求编辑、全部要求均已核实且允许保存时，以 outcome=complete "
+    "提交候选供平台保存一次。平台负责后续保存及读回，无需其他工具。不要声称已经保存。"
+    "For verified, authorized edits finish with complete. The platform handles persistence and readback "
+    "after your response. There is intentionally no save tool. For unresolved work use clarify or blocked."
+)
+
+
 def can_save(message):
-    return not PREVIEW.search(message) and not re.search(r"^(?:请)?(?:仅|只)(?:分析|检查|查看|评估)|\b(?:read.only|analysis only|inspect only)\b", message, re.I)
+    instruction = edit_instruction(message)
+    return not PREVIEW.search(instruction) and not READ.search(instruction) and not re.search(
+        r"^(?:请)?(?:仅|只)(?:分析|检查|查看|评估)|\b(?:read.only|analysis only|inspect only)\b", instruction, re.I)
