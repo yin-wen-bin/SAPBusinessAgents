@@ -138,12 +138,23 @@ try{
   const runForm=at("#workflow-run-form");
   await runForm.locator("input[type=date]").fill("2026-08-17");
   assert.equal(await runForm.locator("textarea").count(),0);
-  const queued=page.waitForResponse(r=>r.request().method()==="POST"&&new URL(r.url()).pathname==="/api/runs");
+  // Capture the single response before the app navigates out of this document.
+  const requests=[];
+  await page.route(api + "/api/runs",async route=>{
+    if(route.request().method()!=="POST")return route.fallback();
+    const response=await route.fetch({maxRetries:0,maxRedirects:0});
+    const raw=await response.text();
+    requests.push({status:response.status(),raw,input:route.request().postDataJSON().input});
+    await route.fulfill({response});
+  });
   await runForm.locator("button").last().click();
-  const response=await queued;
-  assert.deepEqual(response.request().postDataJSON().input,{as_of:"2026-08-17"});
-  assert(response.ok(),await response.text());
-  const id=(await response.json()).run_id;
+  await page.waitForURL(url=>url.pathname.endsWith("/run/"));
+  assert.equal(requests.length,1);
+  const response=requests[0];
+  assert.deepEqual(response.input,{as_of:"2026-08-17"});
+  assert.equal(response.status,202,response.raw);
+  const id=JSON.parse(response.raw).run_id;
+  assert(page.url().includes(id));
   let run;
   for(let n=0;n<90;n++){
     run=await (await page.request.get(api+"/api/runs/"+id)).json();

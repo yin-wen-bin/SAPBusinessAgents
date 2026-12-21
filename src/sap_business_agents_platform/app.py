@@ -849,7 +849,7 @@ def create_app(
             )
             await require_agent_catalog()
             reference_counts = _integration_workflow_reference_counts(
-                workflows.list()
+                workflows.list(capability=capability if capability == "mail.v1" else None)
             )
             for item in items:
                 connection_id = (item.get("connection") or {}).get("connection_id")
@@ -877,7 +877,7 @@ def create_app(
             items = await integrations.list_catalog(force_refresh=True, capability=capability, provider_id=runtime_provider_id)
             await require_agent_catalog()
             reference_counts = _integration_workflow_reference_counts(
-                workflows.list()
+                workflows.list(capability=capability if capability == "mail.v1" else None)
             )
             for item in items:
                 connection_id = (item.get("connection") or {}).get("connection_id")
@@ -904,7 +904,7 @@ def create_app(
                 for item in items:
                     item.update(ready=False, callable=False)
             if include_bindings:
-                counts = _integration_workflow_reference_counts(workflows.list())
+                counts = _integration_workflow_reference_counts(workflows.list(capability="mail.v1"))
                 for item in items:
                     item["workflow_reference_count"] = counts.get(item["connection_id"], 0)
         elif capability:

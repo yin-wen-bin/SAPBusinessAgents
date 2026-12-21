@@ -356,7 +356,7 @@ def test_migrate_to_new_draft_leaves_original_published_snapshot(tmp_path,gatewa
         "integrationBackendId":"codex-app-server","nativeServer":"gmail","capability":"mail.v1","operation":"search",
         "arguments":{"query":"purchase"}}]}
     before=deepcopy(published)
-    monkeypatch.setattr(repo,"list",lambda:[published])
+    monkeypatch.setattr(repo,"list",lambda *, capability=None: [published])
     monkeypatch.setattr(repo,"get",lambda k:published)
     monkeypatch.setattr(repo,"versions",lambda k:[])
     with TestClient(app) as client:

@@ -131,7 +131,7 @@ def register(app, gateway, check_request, store, coordinator, workflows, drafts,
 
     def refs(cid):
         return [{"id": w["id"], "version": w["version"], "hash": workflow_digest(w)}
-                for w in workflows.list() if any(i.get("connectionId") == cid for i in
+                for w in workflows.list(capability="mail.v1") if any(i.get("connectionId") == cid for i in
                     [*w.get("integrationInputs", []), *w.get("outputActions", [])])]
 
     @router.get(accounts + "/{cid}/references")

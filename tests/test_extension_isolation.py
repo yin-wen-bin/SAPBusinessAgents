@@ -172,7 +172,7 @@ def test_iso_001_002_015_controls_and_impact(tmp_path, gateway, mock, monkeypatc
     app = app_fixture(tmp_path, gateway)
     first = pending_action(gateway)
     flow = workflow_for(gateway, first["connection_id"])
-    monkeypatch.setattr(app.state.workflows, "list", lambda: [flow])
+    monkeypatch.setattr(app.state.workflows, "list", lambda *, capability=None: [flow])
     with TestClient(app) as client:
         store = app.state.store
         monkeypatch.setattr(store, "list_workflow_drafts",
@@ -504,3 +504,49 @@ def test_compatibility_connection_requires_local_confirmation_regardless_of_quer
         assert not gateway.state.get_connection(cid)["enabled"]
         assert client.put(url+"?capability=mail.v1", headers=headers, json={"enabled":True}).status_code == 200
         assert gateway.state.get_connection(cid)["enabled"] and not adapter.invocations
+
+
+@pytest.mark.parametrize("field", ["integrationInputs", "outputActions"])
+def test_mail_reference_scan_qualifies_only_matches_and_rechecks_inputs(tmp_path, monkeypatch, field):
+    from sap_business_agents_platform import workflows, publication_evidence
+
+    root = tmp_path / "workflows"
+    other = root / "scope/alpha/workflow.json"
+    target = root / "scope/beta/workflow.json"
+    publication = target.with_name("publication.json")
+    for path in (target, other):
+        path.parent.mkdir(parents=True)
+    other.write_text('{"id":"alpha"}')
+    flow = {"id": "beta", field: [{"capability": "mail.v1"}]}
+    target.write_text(json.dumps(flow))
+    drafts = [object()]
+    repo = workflows.WorkflowRepository(root, object(), SimpleNamespace(list_workflow_drafts=lambda: drafts), official=True)
+    checks = []
+
+    def validate(definition, agents, *, source, require_pins):
+        assert agents is repo.agents and require_pins and source == str(target)
+        checks.append(definition)
+
+    def status(base, relative, definition, evidence):
+        assert base / relative == target and definition == flow and evidence is drafts
+        return "published"
+
+    monkeypatch.setattr(workflows, "validate_workflow", validate)
+    monkeypatch.setattr(publication_evidence, "workflow_status", status)
+    assert repo.list(capability="mail.v1") == [flow]
+    assert checks == [flow]
+    monkeypatch.setattr(publication_evidence, "workflow_status", lambda *args: "draft")
+    assert repo.list(capability="mail.v1") == []
+    publication.write_text('{"state":"inactive"}')
+    assert repo.list(capability="mail.v1") == []
+    assert checks == [flow, flow]
+    publication.write_text('{"state":"active"}')
+    for path in (publication, other):
+        monkeypatch.setattr(publication_evidence, "workflow_status", lambda *args: path.write_text('{}'))
+        with pytest.raises(workflows.WorkflowError) as exc:
+            repo.list(capability="mail.v1")
+        assert exc.value.code == "workflow_catalog_source_changed"
+        publication.write_text('{"state":"active"}')
+    other.write_text(json.dumps({field: [None]}))
+    with pytest.raises(workflows.WorkflowError):
+        repo.list(capability="mail.v1")

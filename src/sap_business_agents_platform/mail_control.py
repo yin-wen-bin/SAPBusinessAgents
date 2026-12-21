@@ -132,7 +132,7 @@ class MailController:
                     affected.append(dict(kind=kind, id=key, digest=_digest(definition)))
                     break
 
-        for workflow in workflows.list():
+        for workflow in workflows.list(capability="mail.v1"):
             include("published", workflow["id"], workflow)
         for draft in store.list_workflow_drafts():
             if draft.status != "published":

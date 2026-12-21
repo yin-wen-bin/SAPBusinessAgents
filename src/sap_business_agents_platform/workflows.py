@@ -45,7 +45,12 @@ class WorkflowRepository:
         self.store = store
         self.official = official
 
-    def list(self) -> list[dict[str, Any]]:
+    def list(self, *, capability: str | None = None) -> list[dict[str, Any]]:
+        if capability is not None:
+            reader = _WorkflowCatalogRead(self)
+            result = reader.for_capability(capability)
+            reader.finish()
+            return result
         if self.official:
             from .publication_evidence import workflow_status
             drafts = self.store.list_workflow_drafts()
@@ -336,7 +341,7 @@ class _WorkflowCatalogRead(WorkflowRepository):
         super().__init__(repository.root, repository.agents, repository.store, official=repository.official)
         self._paths = sorted(self.root.glob("*/*/workflow.json"))
         self._loaded: dict[tuple[Path, bool], dict[str, Any]] = {}
-        self._inputs: dict[Path, bytes] = {}
+        self._inputs: dict[Path, bytes | None] = {}
 
     @staticmethod
     def _changed() -> WorkflowError:
@@ -357,11 +362,54 @@ class _WorkflowCatalogRead(WorkflowRepository):
             self._loaded[key] = value
         return copy.deepcopy(self._loaded[key])
 
+    def for_capability(self, capability: str) -> list[dict[str, Any]]:
+        """Check only matching workflows against the Agent catalog, once per request."""
+        from .publication_evidence import workflow_status
+
+        drafts = None
+        result = []
+        for path in self._paths:
+            try:
+                self._inputs[path] = path.read_bytes()
+                workflow = json.loads(self._inputs[path].decode("utf-8"))
+            except (OSError, ValueError) as exc:
+                raise WorkflowError(f"Cannot read workflow {path}") from exc
+            if not isinstance(workflow, dict):
+                raise WorkflowError(f"Invalid workflow {path}")
+            matched = False
+            for field in ("integrationInputs", "outputActions"):
+                entries = workflow.get(field, [])
+                if not isinstance(entries, list) or any(
+                    not isinstance(item, dict) or not isinstance(item.get("capability"), str)
+                    for item in entries
+                ):
+                    raise WorkflowError(f"Invalid {path}.{field}")
+                matched |= any(item["capability"] == capability for item in entries)
+            if not matched:
+                continue
+            publication = path.with_name("publication.json")
+            try:
+                self._inputs[publication] = publication.read_bytes() if publication.is_file() else None
+            except OSError as exc:
+                raise self._changed() from exc
+            if self._lifecycle(path.parent, workflow)["state"] != "active":
+                continue
+            validate_workflow(workflow, self.agents, source=str(path), require_pins=True)
+            if self.official:
+                if drafts is None:
+                    drafts = self.store.list_workflow_drafts()
+                relative = path.relative_to(self.root.parent)
+                if workflow_status(self.root.parent, relative, workflow, drafts) != "published":
+                    continue
+            result.append(workflow)
+        return result
+
     def finish(self) -> None:
         if sorted(self.root.glob("*/*/workflow.json")) != self._paths:
             raise self._changed()
         try:
-            if any(path.read_bytes() != content for path, content in self._inputs.items()):
+            if any((path.read_bytes() if path.is_file() else None) != content
+                   for path, content in self._inputs.items()):
                 raise self._changed()
         except OSError as exc:
             raise self._changed() from exc
