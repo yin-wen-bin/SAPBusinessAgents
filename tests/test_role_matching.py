@@ -11,7 +11,6 @@ from types import SimpleNamespace
 import pytest
 from docx import Document
 from openpyxl import Workbook
-from pptx import Presentation
 from pypdf import PdfWriter
 from fastapi.testclient import TestClient
 
@@ -28,6 +27,10 @@ from sap_business_agents_platform.role_matching import (
 from sap_business_agents_platform.role_matching_documents import load_chunks, preflight_scan, scan_and_extract
 
 
+# Real Office Open XML fixture generated with python-pptx 1.0.2, including tables and a blank slide.
+ROLE_SLIDES = Path(__file__).parent / "fixtures" / "role-text.pptx"
+
+
 def _write_documents(root: Path) -> None:
     (root / "process.md").write_text("采购专员在SAP中创建采购订单。", encoding="utf-8")
     document = Document()
@@ -39,11 +42,7 @@ def _write_documents(root: Path) -> None:
     workbook.active.append(["岗位", "操作"])
     workbook.active.append(["销售", "查询销售订单交货状态"])
     workbook.save(root / "process.xlsx")
-    presentation = Presentation()
-    slide = presentation.slides.add_slide(presentation.slide_layouts[5])
-    box = slide.shapes.add_textbox(0, 0, 100, 100)
-    box.text = "仓库主管核对收货"
-    presentation.save(root / "process.pptx")
+    (root / "process.pptx").write_bytes(ROLE_SLIDES.read_bytes())
     writer = PdfWriter()
     writer.add_blank_page(width=100, height=100)
     with (root / "scanned.pdf").open("wb") as stream:
@@ -88,6 +87,64 @@ def test_incremental_document_scan_reuses_unchanged_parser_cache(tmp_path: Path)
         reuse_by_hash={first["documents"][0]["sha256"]: first["documents"][0]},
     )
     assert reused["documents"][0]["reused"] is True
+
+
+def test_presentation_preserves_text_tables_and_slide_order(tmp_path):
+    from sap_business_agents_platform.role_matching_documents import _extract
+
+    result = _extract(ROLE_SLIDES)
+    assert result["status"] == "parsed"
+    assert [(chunk["locator"], chunk["text"]) for chunk in result["chunks"]] == [
+        ({"kind": "pptx_slide", "slide": 1}, "仓库主管核对收货"),
+        ({"kind": "pptx_slide", "slide": 2}, "岗位\t职责\n采购\t确认交货\nReview\n例外\v补充\nCheck & verify"),
+    ]
+    # Order is defined by the presentation, not by part names. Keep a blank first slide.
+    from lxml import etree
+
+    def reverse(content):
+        tree = etree.fromstring(content)
+        order = tree.find("{*}sldIdLst")
+        order[:] = list(reversed(order[:]))
+        return etree.tostring(tree)
+
+    edited = _edit_slides(tmp_path, "ppt/presentation.xml", reverse)
+    chunks = _extract(edited)["chunks"]
+    assert [c["locator"]["slide"] for c in chunks] == [2, 3]
+    assert [c["text"] for c in chunks] == [c["text"] for c in result["chunks"][::-1]]
+
+
+def _edit_slides(tmp_path, part, change):
+    from zipfile import ZipFile
+
+    path = tmp_path / "edited.pptx"
+    with ZipFile(ROLE_SLIDES) as source, ZipFile(path, "w") as target:
+        assert part in source.namelist()
+        for name in source.namelist():
+            data = source.read(name)
+            target.writestr(name, change(data) if name == part else data)
+    return path
+
+
+@pytest.mark.parametrize("fault", ["external", "missing", "doctype", "oversize"])
+def test_invalid_presentation_is_an_evidence_gap(tmp_path, fault):
+    from sap_business_agents_platform.role_matching_documents import _extract
+
+    part = "ppt/slides/slide1.xml"
+    if fault in {"external", "missing"}:
+        part = "ppt/_rels/presentation.xml.rels"
+
+    def change(content):
+        if fault == "doctype":
+            return b"<!DOCTYPE x><x/>"
+        if fault == "oversize":
+            return content.ljust(16 * 1024 * 1024 + 1)
+        old = b'Target="slides/slide1.xml"'
+        assert old in content
+        new = b'TargetMode="External" ' + old if fault == "external" else b'Target="slides/missing.xml"'
+        return content.replace(old, new)
+
+    result = _extract(_edit_slides(tmp_path, part, change))
+    assert result == {"status": "unparseable", "issue": "document_parse_failed", "chunks": []}
 
 
 class _FakeRuntime:

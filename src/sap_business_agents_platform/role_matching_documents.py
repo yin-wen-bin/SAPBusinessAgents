@@ -114,11 +114,12 @@ def scan_and_extract(
             continue
         document_id = f"doc_{digest[:20]}"
         cache_path = cache_root / f"{document_id}.json"
+        parser_version = "role-pptx.v2" if path.suffix.lower() == ".pptx" else PARSER_VERSION
         reusable = (reuse_by_hash or {}).get(digest)
         reusable_cache = Path(str((reusable or {}).get("cache_path") or ""))
         if (
             reusable
-            and reusable.get("parser_version") == PARSER_VERSION
+            and reusable.get("parser_version") == parser_version
             and reusable_cache.is_file()
         ):
             record = {
@@ -143,7 +144,7 @@ def scan_and_extract(
             "size_bytes": before.st_size,
             "modified_ns": before.st_mtime_ns,
             "paths": [str(path)],
-            "parser_version": PARSER_VERSION,
+            "parser_version": parser_version,
             "status": extracted["status"],
             "issue": extracted.get("issue"),
             "chunk_count": len(extracted.get("chunks") or []),
@@ -154,7 +155,7 @@ def scan_and_extract(
             json.dumps(
                 {
                     "document_id": document_id,
-                    "parser_version": PARSER_VERSION,
+                    "parser_version": parser_version,
                     "chunks": extracted.get("chunks") or [],
                 },
                 ensure_ascii=False,
@@ -453,24 +454,95 @@ def _extract_xlsx(path: Path) -> dict[str, Any]:
 
 
 def _extract_pptx(path: Path) -> dict[str, Any]:
-    from pptx import Presentation
+    # Only read presentation text. Do not load media, embedded packages or external links.
+    from posixpath import basename, dirname, join, normpath
+    from urllib.parse import unquote, urlsplit
+    from zipfile import ZipFile
 
-    presentation = Presentation(str(path))
+    from lxml import etree
+
     chunks = []
-    for slide_number, slide in enumerate(presentation.slides, start=1):
-        values: list[str] = []
-        for shape in slide.shapes:
-            if getattr(shape, "has_text_frame", False):
-                text = str(getattr(shape, "text", "") or "").strip()
-                if text:
-                    values.append(text)
-            if getattr(shape, "has_table", False):
-                for row in shape.table.rows:
-                    values.append("\t".join(cell.text.strip() for cell in row.cells))
-        text = "\n".join(values).strip()
-        if text:
-            chunks.append(_chunk(text, {"kind": "pptx_slide", "slide": slide_number}))
+    with ZipFile(path) as archive:
+        remaining = 64 * 1024 * 1024
+        members = set(archive.namelist())
+        if len(members) != len(archive.filelist):
+            raise ValueError("duplicate_presentation_part")
+
+        def xml(part: str):
+            nonlocal remaining
+            size = archive.getinfo(part).file_size
+            if size > min(remaining, 16 * 1024 * 1024):
+                raise ValueError("presentation_text_limit")
+            remaining -= size
+            parser = etree.XMLParser(resolve_entities=False, load_dtd=False, no_network=True, remove_comments=True, remove_pis=True)
+            element = etree.fromstring(archive.read(part), parser)
+            if element.getroottree().docinfo.doctype:
+                raise ValueError("unexpected_presentation_doctype")
+            return element
+
+        def relationships(source: str, kind: str) -> dict[str, str]:
+            directory = dirname(source)
+            rels = xml(join(directory, "_rels", basename(source) + ".rels"))
+            targets = {}
+            for rel in rels.findall("{*}Relationship"):
+                if not rel.get("Type", "").endswith("/" + kind):
+                    continue
+                target = urlsplit(unquote(rel.get("Target", "")))
+                if (rel.get("TargetMode", "Internal") != "Internal" or target.scheme or target.netloc
+                        or target.query or target.fragment or "\\" in target.path):
+                    raise ValueError("invalid_presentation_link")
+                part = normpath(join(directory, target.path)).lstrip("/")
+                key = rel.get("Id")
+                if not key or key in targets or part.startswith("../") or part not in members:
+                    raise ValueError("invalid_presentation_part")
+                targets[key] = part
+            return targets
+
+        main, = relationships("", "officeDocument").values()
+        presentation = xml(main)
+        if etree.QName(presentation).localname != "presentation":
+            raise ValueError("invalid_presentation")
+        slides = presentation.findall("{*}sldIdLst/{*}sldId")
+        if not slides:
+            return _parsed_or_empty([])
+        targets = relationships(main, "slide")
+        for number, entry in enumerate(slides, 1):
+            # The namespaced r:id gives the display order, independent of filenames.
+            rel_id, = (value for key, value in entry.items() if key.endswith("}id"))
+            slide = xml(targets[rel_id])
+            shapes = slide.find("{*}cSld/{*}spTree")
+            if shapes is None:
+                raise ValueError("invalid_presentation_slide")
+            values = []
+            for shape in shapes:
+                body = shape.find("{*}txBody")
+                if body is not None:
+                    text = _slide_text(body)
+                    if text:
+                        values.append(text)
+                for row in shape.findall("{*}graphic/{*}graphicData/{*}tbl/{*}tr"):
+                    values.append("\t".join(_slide_text(cell.find("{*}txBody")) for cell in row.findall("{*}tc")))
+            text = "\n".join(values).strip()
+            if text:
+                chunks.append(_chunk(text, {"kind": "pptx_slide", "slide": number}))
     return _parsed_or_empty(chunks)
+
+
+def _slide_text(body) -> str:
+    if body is None:
+        return ""
+    paragraphs = []
+    for paragraph in body.findall("{*}p"):
+        parts = []
+        for run in paragraph:
+            if not isinstance(run.tag, str):
+                continue
+            if run.tag.endswith("}br"):
+                parts.append("\v")
+            elif run.tag.endswith(("}r", "}fld")):
+                parts.append(run.findtext("{*}t", ""))
+        paragraphs.append("".join(parts))
+    return "\n".join(paragraphs).strip()
 
 
 def _extract_text(path: Path) -> dict[str, Any]:
