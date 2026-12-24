@@ -16,10 +16,11 @@ test("model catalog exposes SDK-backed effort choices and distinct default/saved
 test("checking and independently saving send explicit chosen effort", () => {
   assert.match(source, /model_id: model\.model_id, reasoning_effort: effortSelect\.value/);
   assert.match(source, /\/models\/\$\{encodeURIComponent\(model\.model_id\)\}\/reasoning-effort/);
-  assert.match(source, /body: JSON\.stringify\(\{ reasoning_effort: effortSelect\.value \}\)/);
+  assert.match(source, /await saveModelSetting\(sdk, payload, model, effortSelect\.value\)/);
+  assert.match(source, /body:JSON\.stringify\(effort \? \{reasoning_effort:effort\} : \{model_id:model\.model_id\}\)/);
   assert.match(source, /effortSelect\.disabled = model\.retired \|\| payload\.catalog_status !== "ready"/);
   assert.match(source, /正在运行的轮次不变/);
-  assert.match(source, /if \(modelBusy\) return; setModelBusy\(true\)/);
+  assert.match(source, /if \(modelBusy \|\| modelBlocker\(view, model, payload\) \|\| !checkedEfforts\.has\(effortSelect\.value\)\) return;\s+setModelBusy\(true\)/);
   assert.match(source, /row\.setAttribute\("aria-busy", String\(busy\)\)/);
 });
 
@@ -32,7 +33,8 @@ test("WorkBuddy uses SDK catalog candidates and cannot probe before authenticati
   assert.doesNotMatch(branch, /modelPicker\(sdk, payload, true\)|__custom__|input\.value\.trim\(\)/);
   assert.match(branch, /const modelId = model\.model_id/);
   assert.match(branch, /if \(model && model\.selectable && !model\.selected\)/);
-  for (const text of ["CLI 声明，尚未验证", "CLI-declared, not checked"]) assert.ok(branch.includes(text));
+  for (const text of ["已发现模型，待兼容性检查", "Model found. Compatibility check required"]) assert.ok(branch.includes(text));
+  assert.doesNotMatch(branch, /CLI 声明，尚未验证|CLI-declared, not checked/);
   assert.doesNotMatch(branch, /reasoning_effort: effortSelect/);
   assert.match(branch, /login-workbuddy-runtime\.ps1/);
   assert.match(branch, /if \(sdk\.installed\)/);

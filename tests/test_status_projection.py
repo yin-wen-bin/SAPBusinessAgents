@@ -183,3 +183,60 @@ def test_opted_in_late_result_still_rejects_guard_change_and_close():
         until(lambda: not cache._slots['workbuddy']['running'])
         assert not cache.get('workbuddy')['can_enable']
         cache.close()
+
+
+def test_runtime_write_during_projection_rechecks_new_binding_without_failure_cooldown():
+    # A WorkBuddy control read can observe the write after a full check has
+    # started. Its invalidation must not block the new epoch for a full TTL.
+    for provider in ('workbuddy', 'codex'):
+        release, entered = threading.Event(), threading.Event()
+        loads = []
+
+        def load():
+            loads.append(len(loads) + 1)
+            entered.set()
+            release.wait(2)
+            return {'can_enable': True, 'revision': len(loads)}
+
+        cache = StatusProjection({provider: load}, {provider: lambda: 1},
+                                 {provider: dict}, clock=lambda: 0., retry_superseded=True)
+        try:
+            cache.get(provider)
+            assert entered.wait(1)
+            cache.invalidate([provider])
+            release.set()
+            until(lambda: not cache._slots[provider]['running'])
+            stale = cache.get(provider)
+            assert stale['status_refresh']['status'] == 'refreshing'
+            assert not stale['can_enable'] and 'revision' not in stale
+            until(lambda: not cache._slots[provider]['running'])
+            fresh = cache.get(provider)
+            assert fresh['status_refresh']['status'] == 'ready' and fresh['revision'] == 2
+            assert loads == [1, 2]
+        finally:
+            cache.close()
+
+
+def test_runtime_projection_keeps_cooldown_for_actual_errors_and_unannounced_guard_changes():
+    for fail in (True, False):
+        loads = []
+
+        def load():
+            loads.append(1)
+            if fail:
+                raise ValueError('unavailable')
+            return {'can_enable': True}
+
+        cache = StatusProjection({'wb': load}, {'wb': lambda: 1}, {'wb': dict},
+                                 guards={'wb': lambda: len(loads)}, clock=lambda: 0., retry_superseded=True)
+        try:
+            cache.get('wb')
+            until(lambda: not cache._slots['wb']['running'])
+            for _ in range(5):
+                blocked = cache.get('wb')
+                expected = 'status_projection_failed' if fail else 'status_binding_changed'
+                assert blocked['status_refresh']['error_code'] == expected
+                assert not blocked['can_enable'] and not blocked['status_refresh']['running']
+            assert loads == [1]
+        finally:
+            cache.close()

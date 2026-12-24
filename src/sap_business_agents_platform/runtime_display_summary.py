@@ -35,7 +35,7 @@ class WorkBuddyDisplaySummary:
         self.instance_id = uuid.uuid4().hex
         self.cache = StatusProjection({'workbuddy': self._read},
             {'workbuddy': lambda: manager.default_provider_id}, {'workbuddy': lambda: {}},
-            ttl=5, refresh_every=2, accept_late={'workbuddy'}, clock=clock)
+            ttl=5, refresh_every=2, accept_late={'workbuddy'}, clock=clock, retry_superseded=True)
 
     def _account(self):
         service = getattr(self.manager, 'authentication_service', None)

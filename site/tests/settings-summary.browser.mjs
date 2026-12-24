@@ -12,6 +12,7 @@ try {
  for(const locale of ['zh','en']) for(const width of [1440,1024,690,550,390]) {
   const context=await browser.newContext({viewport:{width,height:1000}}),page=await context.newPage();
   const errors=[];page.on('pageerror',e=>errors.push(e.message));
+  await page.clock.install({time:new Date('2026-10-20T01:00:00Z')});
   await page.addInitScript(()=>{
    const auth={status:'authenticated',authenticated:true,identity:'demo***',revision:1,method:'browser',source:'official_cli',checked_at:'2026-10-20T00:00:00Z',capabilities:{check:true,login:true,logout:true,switch_account:true},blockers:[],operation:null};
    window.fixture={phase:'pending',reads:[],writes:[],unknown:false};
@@ -20,7 +21,8 @@ try {
     if(method!=='GET'){f.writes.push({url,method});throw new Error('Unexpected write');}
     f.reads.push(u.pathname+u.search);let data;
     const display={snapshot_id:f.phase==='ready'?2:1,instance_id:'synthetic-boot',binding:'same-config',stale:false,running:false};
-    const refresh={status:f.phase==='ready'?'ready':'unknown',stale:f.phase!=='ready',running:false,checked_at:'2026-10-20T01:00:00Z'};
+    const refresh={status:f.phase==='ready'?'ready':f.phase==='pending'?'refreshing':'unknown',
+      stale:f.phase!=='ready',running:f.phase==='pending',checked_at:'2026-10-20T01:00:00Z'};
     const model=(id,selected)=>({model_id:id,display_name:id,selected,actual_model:id,check_status:'compatible',last_confirmed:f.phase!=='ready',selectable:f.phase==='ready',display_pending:f.phase!=='ready',check:{compatible:true,check_digest:'proof'}});
     if(u.pathname.endsWith('/free-query-history'))data={retention_days:30};
     else if(u.pathname.endsWith('/authentication'))data={authentication:auth};
@@ -44,11 +46,19 @@ try {
   const card=page.locator('[data-provider-panel="workbuddy"]'),picker=card.locator('.sdk-model-section .sdk-model-picker select');
   await picker.waitFor();const firstContentMs=Date.now()-start;
   assert.deepEqual(await picker.locator('option').evaluateAll(options=>options.map(o=>o.value)),['sdk-a','sdk-b']);
-  assert.match(await card.innerText(),locale==='zh'?/完整状态核对中/:/full status/i);
+  const initial=await card.innerText();
+  assert.match(initial,locale==='zh'?/完整状态核对中/:/full status/i,JSON.stringify(await page.evaluate(()=>window.fixture)));
   assert.equal(await card.getByRole('button',{name:locale==='zh'?'检查兼容性':'Check compatibility',exact:true}).isDisabled(),true);
   assert.equal(await card.locator('[data-auth-action="check"]').isDisabled(),true);
   assert.match(await card.innerText(),locale==='zh'?/上次兼容通过/:/Last confirmed compatible/);
   await picker.selectOption('sdk-b');await picker.focus();
+  // No job remains. A stale record must not keep saying "refreshing".
+  await page.evaluate(()=>{window.fixture.phase='idle';});
+  await page.clock.runFor(1100);
+  assert.match(await card.innerText(),locale==='zh'?/本次读取已停止/:/Status read stopped/);
+  assert.doesNotMatch(await card.innerText(),locale==='zh'?/完整状态核对中|正在刷新/:/full status check pending|refreshing/i);
+  assert.match(await card.innerText(),locale==='zh'?/上次兼容通过/:/Last confirmed compatible/);
+  assert.equal(await card.locator('[data-auth-action="check"]').isDisabled(),true);
   await page.evaluate(()=>{window.keptPicker=document.querySelector('[data-provider-panel="workbuddy"] .sdk-model-section .sdk-model-picker select');window.fixture.phase='ready';});
   // An idle, stale summary is refreshed explicitly, preserving picker focus.
   await page.locator('[data-environment=workbuddy] [data-reread]').evaluate(button=>button.click());

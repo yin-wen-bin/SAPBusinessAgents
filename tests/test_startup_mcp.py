@@ -120,7 +120,9 @@ def test_cancel_can_drain_calls_but_cannot_race_exclusive_switch(tmp_path):
         with p.operation(cancel=True): pass
         with pytest.raises(c.StartupBlocked, match='maintenance_pending'):
             with p.operation(): pytest.fail('new work accepted')
-        (directory(tmp_path) / 'maintenance.json').unlink()
+    # The participant joins its acknowledgement reader on exit. Windows cannot
+    # unlink the synthetic marker while that thread still has it open.
+    (directory(tmp_path) / 'maintenance.json').unlink()
     with participant(tmp_path) as p, c.mcp_maintenance(tmp_path):
         with pytest.raises(c.StartupBlocked, match='coordination_busy'):
             with p.operation(cancel=True): pytest.fail('cancel raced exclusive switch')

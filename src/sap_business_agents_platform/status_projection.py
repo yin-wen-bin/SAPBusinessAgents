@@ -12,7 +12,7 @@ from typing import Callable
 class StatusProjection:
     def __init__(self, loaders: dict[str, Callable], fingerprints: dict[str, Callable],
                  templates: dict[str, Callable], *, ttl=60.0, refresh_limit=10.0, clock=time.monotonic, guards=None,
-                 accept_late=(), refresh_every=None, idle_after=30.0):
+                 accept_late=(), refresh_every=None, idle_after=30.0, retry_superseded=False):
         self.loaders, self.fingerprints, self.templates = loaders, fingerprints, templates
         self.ttl, self.refresh_limit, self.clock = ttl, refresh_limit, clock
         self._lock = threading.RLock()
@@ -20,6 +20,7 @@ class StatusProjection:
         self._closed = False
         self.guards = guards or {}
         self.accept_late = frozenset(accept_late)
+        self.retry_superseded = retry_superseded
         self._epochs = {key: 0 for key in loaders}
         self.refresh_every, self.idle_after = refresh_every, idle_after
         self._requested = {}
@@ -76,6 +77,13 @@ class StatusProjection:
                 return
             slot["elapsed_ms"] = round((self.clock() - start) * 1000, 2)
             if self._closed:
+                return
+            # A settings write or a newer control snapshot has already
+            # invalidated this in-flight display read. Discard it entirely.
+            # The next GET may enqueue one read of the new epoch, without
+            # imposing the stale task's failure cooldown on the new binding.
+            if self.retry_superseded and binding[0] != self._epochs[key]:
+                slot.update(error=None, retry_at=0)
                 return
             if not valid:
                 slot["error"] = error or "status_binding_changed"
@@ -187,7 +195,7 @@ class SDKDisplayProjection:
         self.controls = StatusProjection({'workbuddy': self._read_control},
             {'workbuddy': lambda: manager.default_provider_id},
             {'workbuddy': lambda: {'enabled': None, 'revision': None}},
-            ttl=5, clock=clock, accept_late={'workbuddy'}, refresh_every=2.0)
+            ttl=5, clock=clock, accept_late={'workbuddy'}, refresh_every=2.0, retry_superseded=True)
         from .runtime_display_summary import WorkBuddyDisplaySummary
         self.summary = WorkBuddyDisplaySummary(manager, qualification,
             lambda: qualification.templates['workbuddy'](), clock=clock) if 'workbuddy' in qualification.templates else None
@@ -355,5 +363,5 @@ def sdk_display_projection(manager):
         # budget. Keep pending/timeout responses bounded, but accept an eventual
         # complete result only when both configuration and disk guard still
         # match. This never changes admission, the 60s TTL or Codex's policy.
-        accept_late={'workbuddy'})
+        accept_late={'workbuddy'}, retry_superseded=True)
     return SDKDisplayProjection(manager, qualification)

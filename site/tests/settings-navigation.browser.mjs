@@ -97,7 +97,8 @@ for (const locale of ['zh','en']) for (const width of [1440,1024,690,550,390]) {
  await card.locator('.sdk-model-section .sdk-model-picker select').waitFor();
  await page.locator('[data-runtime-tab="workbuddy"][aria-expanded="true"]').waitFor();
  assert.equal(await page.locator('[data-provider-panel]:visible').count(),1);
- assert.equal(await page.locator('.settings-navigation a').count(),2);
+ assert.deepEqual(await page.locator('.settings-navigation a').evaluateAll(links=>links.map(link=>link.dataset.settingsSection)),
+   ['runtime','mail','history']);
  assert.equal(await page.locator('[data-default-summary]').count(),0);
  assert.match(await page.locator('[data-environment="workbuddy"] .environment-default').innerText(),/系统默认|System default/);
  assert.equal(await page.evaluate(()=>window.fixture.reads.filter(url=>url.endsWith('/models')).length),1);

@@ -40,7 +40,7 @@ try{
   });
   await context.route('**/*',async route=>{
    const u=new URL(route.request().url());if(u.origin!==origin){denied.push(u.origin);return route.abort();}
-   const file=path.resolve(dist,u.pathname.replace(/^\//,'')+(u.pathname.endsWith('/')?'index.html':''));
+   const file=path.resolve(dist,u.pathname.replace(/^\/(?:SAPBusinessAgents\/)?/,'')+(u.pathname.endsWith('/')?'index.html':''));
    if(!file.startsWith(dist+path.sep))return route.abort();
    try{return route.fulfill({body:await readFile(file),contentType:file.endsWith('.html')?'text/html':file.endsWith('.css')?'text/css':'text/javascript'});}
    catch{return route.fulfill({status:404,body:''});}
