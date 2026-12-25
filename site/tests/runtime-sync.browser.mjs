@@ -36,15 +36,18 @@ function fixture() {
   }
   function catalog(id) {
     const wb = id==='workbuddy', current = state[id];
-    const values = wb?['hy4std','kimi-k3.1-pro','glm-5.4','minimax-m4']:['model-a','model-b'];
+    const values = wb?['hy4std','kimi-k3.1-pro','glm-5.4','minimax-m4','mimo-v2.6-pro','glm-5.3','minimax-m4-highspeed']:['model-a','model-b'];
     const items = values.map(model=>{
       const good=!wb || model==='hy4std' || model===current.checked;
+      const timeout=current.timeout?.model_id===model ? current.timeout : null;
       return {model_id:model,display_name:model,selected:model===current.saved,selectable:good,
         source:good?'user_verified':'locked_cli_help',check_status:good?'compatible':'not_checked',
         compatibility_applicability:{status:good?'reusable':'check_required'},
         check:good?{compatible:true}:null,actual_model:wb?null:model,identity_known:!wb,
         business_evaluation:{status:'not_evaluated'},supported_reasoning_efforts:wb?[]:['high','low'],
-        reasoning_effort:current.effort,saved_reasoning_effort:current.effort};
+        reasoning_effort:current.effort,saved_reasoning_effort:current.effort,
+        ...(timeout?{selectable:false,check_status:timeout.status,check:timeout,
+          compatibility_applicability:{status:'check_required',reason:timeout.status}}:{})};
     });
     return {provider_id:id,items,default_model_id:current.saved,catalog_status:wb?'incomplete':'ready',
       model_catalog_complete:!wb,catalog_digest:'catalog',display_status:projection(id,false).display_status};
@@ -55,6 +58,7 @@ function fixture() {
     const id=route.split('/')[1],method=opt.method||'GET';
     const ok=value=>({ok:true,status:200,json:async()=>structuredClone(value)});
     if(method==='GET'){
+      if(route.startsWith("/api/work-assistant/sessions/")) return ok({turns:[]});
       if(!route) {
         const provider=uri.searchParams.get('provider_id');
         state.summary.push(provider);
@@ -63,6 +67,20 @@ function fixture() {
         if(pending) state.pending--;
         const result={default_provider_id:state.current,items:(provider?[provider]:['codex','workbuddy'])
           .map(p=>projection(p,pending && p===provider))};
+        if (provider && state.accountBusy) {
+          --state.accountBusy;
+          Object.assign(result.items[0],{
+            authenticated:null,model_check_supported:false,
+            authentication:{status:'not_checked',authenticated:null,identity:null,display_only:true,capabilities:{}},
+            status_refresh:{status:'ready',running:false,stale:true,account_read_pending:true}
+          });
+        }
+        if(provider==='workbuddy' && state.syncAccount) {
+          Object.assign(result.items[0],{authenticated:null,model_check_supported:false,
+            authentication:{...auth,authenticated:null,status:'not_checked',identity:null,service_site_digest:'CN',
+              last_successful_check:'2026-12-25T01:54:48Z',authentication_context_status:'check_required',
+              failure_code:'runtime_authentication_check_required',authentication_sync:{status:'checking'}}});
+        }
         if(state.hold) {
           state.hold=false;
           return new Promise(resolve=>{state.release=()=>resolve(ok(result));});
@@ -74,7 +92,13 @@ function fixture() {
         if(state.fail==='catalog') return {ok:false,status:503,json:async()=>({detail:'fixture'})};
         return ok(catalog(id));
       }
-      if(route.endsWith('/authentication')) return ok({authentication:auth});
+      if(route.endsWith('/authentication')) {
+        if(state.syncAccount) {
+          state.syncAccount=false;
+          return ok({provider_id:id,authentication:{...auth,service_site_digest:'CN',authentication_context_status:'current'}});
+        }
+        return ok({authentication:auth});
+      }
       if(route.endsWith('/free-query-history')) return ok({retention_days:30});
     } else {
       const data=opt.body?JSON.parse(opt.body):{};
@@ -89,7 +113,21 @@ function fixture() {
       const current=state[id];
       if(route.endsWith('/models/check')){
         if(!data.model_id || (id==='workbuddy' && !data.requestId)) throw Error('Missing model or request identity');
+        if(id==='codex' && state.fail==='timeout'){
+          state.pending=0;
+          current.timeout={...data,compatible:false,status:'runtime_model_probe_timeout',
+            probe_diagnostics:{phase:'model_response',timeout_source:'platform',timeout_seconds:120}};
+          return ok({check:current.timeout});
+        }
+        if(data.model_id==='minimax-m4-highspeed') {
+          state.pending=0;state.syncAccount=true;
+          return ok({check:{model_id:data.model_id,compatible:false,status:'workbuddy_terminal_correction_stalled'}});
+        }
         current.checked=data.model_id;
+        if(state.longCheck) {
+          state.pending=4;
+          await new Promise(resolve=>state.finishCheck=resolve);
+        }
         if(id==='codex') current.rev++;
         return ok({check:{compatible:true}});
       }
@@ -172,7 +210,7 @@ async function run(locale,width) {
     await picker(wb).selectOption('glm-5.4');
     await picker(wb).focus();
     await picker(wb).press('ArrowUp');
-    assert.equal(await picker(wb).inputValue(),'kimi-k3.1-pro');
+    assert.equal(await picker(wb).inputValue(),'kimi-k3.1-pro', 'keyboard picker');
     assert.equal(await saved(wb),'hy4std');
     const guard=wb.locator('#model-eligibility-workbuddy');
     assert.equal(await check(wb).getAttribute('aria-describedby'),'model-eligibility-workbuddy');
@@ -187,8 +225,50 @@ async function run(locale,width) {
     assert.match(await wb.locator('.sdk-model-row').innerText(),zh?/不能用于正式验收/:/not eligible for formal acceptance/);
     assert.deepEqual((await writes()).map(w=>w.route),['/workbuddy/authentication/check']);
     await capture('workbuddy');
+    await picker(wb).selectOption('mimo-v2.6-pro');
+    const launcher=page.locator('[data-open-work-assistant]');
+    const pane=page.locator('#work-assistant'), message=pane.locator('textarea');
+    await launcher.click();
+    await message.fill('check my selection');
+    if(width===1440){
+      await pane.getByRole('separator').focus();await page.keyboard.press('ArrowLeft');
+      await page.waitForFunction(()=>document.querySelector('#work-assistant').offsetWidth===416);
+      await picker(wb).focus();
+      assert.ok(await picker(wb).evaluate(el=>el===document.activeElement && el.getBoundingClientRect().right<document.querySelector('#work-assistant').getBoundingClientRect().left));
+      await page.setViewportSize({width:940,height:850});
+      await page.waitForFunction(()=>document.querySelector('#work-assistant').offsetWidth<=420);
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+      await page.setViewportSize({width,height:900});
+    }else{
+      assert.equal(await picker(wb).isVisible(),false);
+    }
+    await pane.locator('header > button').click();
+    await pane.waitFor({state:'hidden'});
+    assert.equal(await launcher.evaluate(el=>el===document.activeElement),true);
+    await launcher.click();assert.equal(await message.inputValue(),'check my selection');
+    await message.press('Escape');await pane.waitFor({state:'hidden'});
+    assert.equal(await picker(wb).inputValue(),'mimo-v2.6-pro');
+    await set({longCheck:true});
     await check(wb).click();
-    await ready(wb);
+    const result=wb.locator('[data-feedback=compatibility]');
+    await result.waitFor();
+    assert.equal(await result.getAttribute('data-tone'),'progress');
+    assert.equal(await page.locator('[data-sdk-alert]').isVisible(),false);
+    await page.evaluate(()=>window.runtimeFixture.finishCheck());
+    await page.clock.runFor(11000);
+    assert.equal(await result.getAttribute('data-tone'),'success');
+    assert.match(await result.innerText(),/mimo-v2.6-pro/);
+    assert.match(await guard.innerText(),/hy4std/);
+    assert.doesNotMatch(await wb.locator('.sdk-model-row').innerText(),/待兼容性检查|Compatibility check required/);
+    assert.match(await guard.innerText(),zh?/核对账号/:/Checking account/);
+    assert.equal(await guard.getAttribute('data-working'),'true');
+    assert.equal(await saved(wb),'hy4std');
+    assert.equal(await check(wb).isDisabled(),true);
+    await capture('checked-pending');
+    await page.clock.runFor(2400);
+    assert.match(await guard.innerText(),zh?/可以保存，尚未切换/:/Ready to save/);
+    await set({longCheck:false});
+    assert.equal((await writes()).length,2);
     assert.equal(await save(wb).isEnabled(),true);
     assert.equal(await saved(wb),'hy4std');
     await wb.locator('.settings-cancel').click();
@@ -196,14 +276,19 @@ async function run(locale,width) {
     await wb.locator('.sdk-model-heading button').click();
     await ready(wb);
     assert.match(await wb.locator('.sdk-model-heading button').innerText(),zh?/刷新列表/:/Refresh list/);
-    await picker(wb).selectOption('kimi-k3.1-pro');
+    await picker(wb).selectOption('mimo-v2.6-pro');
     await cx.locator('[data-runtime-tab]').click();
     await picker(cx).waitFor();
     await picker(cx).selectOption('model-b');
     await effort.selectOption('low');
     assert.equal(await saveEffort.isDisabled(),true);
     assert.equal(await save(cx).isDisabled(),true);
-    await check(cx).click(); await ready(cx);
+    await set({accountBusy:1});
+    await check(cx).click();
+    assert.match(await cx.locator('.sdk-authentication-section .sdk-facts').first().innerText(),
+      zh?/正在读取账号状态/:/Reading account status/);
+    await ready(cx);
+    assert.match(await cx.locator('.sdk-authentication-section .sdk-facts').first().innerText(),/fixture/);
     assert.equal(await effort.inputValue(),'low');
     assert.equal(await saveEffort.isEnabled(),true);
     await capture('codex');
@@ -236,7 +321,7 @@ async function run(locale,width) {
     assert.equal(await page.locator('.environment-default:not([hidden])').count(),1);
     assert.equal(await cx.locator('.environment-default').isVisible(),true);
     await wb.locator('[data-runtime-tab]').click();
-    assert.equal(await picker(wb).inputValue(),'kimi-k3.1-pro');
+    assert.equal(await picker(wb).inputValue(),'mimo-v2.6-pro');
     assert.equal(await saved(wb),'hy4std');
     await set({fail:'summary'});
     await wb.locator('[data-reread]').click();await retry(wb).waitFor();
@@ -247,19 +332,81 @@ async function run(locale,width) {
     assert.equal(await check(cx).isEnabled(),true);
     await wb.locator('[data-runtime-tab]').click();
     assert.equal(await check(wb).isEnabled(),true);
-    assert.equal(await picker(wb).inputValue(),'kimi-k3.1-pro');
+    assert.equal(await picker(wb).inputValue(),'mimo-v2.6-pro');
     const log=await writes();
     assert.deepEqual(log.map(w=>w.method+' '+w.route),[
       'POST /workbuddy/authentication/check','POST /workbuddy/models/check','POST /workbuddy/models/refresh',
       'POST /codex/models/check','PUT /codex/models/model-b/reasoning-effort','PUT /codex/default-model',
       'POST /codex/authentication/check','PUT /default']);
-    assert.equal(log[1].model,'kimi-k3.1-pro');
+    assert.equal(log[1].model,'mimo-v2.6-pro');
     assert.equal(log[3].model,'model-b'); assert.equal(log[3].effort,'low');
     assert.equal(log[4].effort,'low'); assert.equal(log[5].model,'model-b');
+    // The model receipt is final even if the account snapshot misses its lock.
+    await picker(wb).selectOption('glm-5.3');
+    const before=await reads();
+    await set({accountBusy:1});
+    await check(wb).focus(); await check(wb).press('Enter');
+    const account=wb.locator('.sdk-authentication-section .sdk-facts').first();
+    assert.match(await account.innerText(),zh?/正在读取账号状态/:/Reading account status/);
+    assert.doesNotMatch(await account.innerText(),/fixture|身份未知|Identity unknown/);
+    assert.equal(await result.getAttribute('data-tone'),'success');
+    assert.match(await result.innerText(),/glm-5\.3/);
+    assert.equal(await saved(wb),'hy4std');
+    assert.equal(await check(wb).isDisabled(),true);
+    await picker(wb).focus();
+    await page.clock.runFor(1200);
+    assert.match(await account.innerText(),/fixture/);
+    assert.equal(await picker(wb).evaluate(el=>el===document.activeElement),true);
+    assert.equal(await save(wb).isEnabled(),true);
+    assert.equal(await picker(wb).inputValue(),'glm-5.3');
+    assert.equal(await saved(wb),'hy4std');
+    await page.clock.runFor(600000);
+    assert.equal(await reads(),before+2);
+    assert.equal((await writes()).length,log.length+1);
+    await capture('account-restored');
+    // A completed model check and the subsequent shared-cache verification
+    // are independent, even when the account identity is temporarily redacted.
+    await picker(wb).selectOption('minimax-m4-highspeed');
+    await check(wb).press('Enter');
+    await wb.locator('.sdk-authentication-section [data-working=true]').waitFor();
+    assert.equal(await wb.locator('.settings-binding-warning').count(),0);
+    assert.equal(await check(wb).isDisabled(),true);
+    assert.equal(await result.getAttribute('data-tone'),'error');
+    await page.clock.runFor(600000);
+    assert.equal(await wb.locator('.sdk-authentication-section [data-working=true]').count(),0);
+    assert.match(await account.innerText(),/fixture/);
+    assert.match(await result.innerText(),zh?/未收到符合要求的最终结果/:/no valid final result/);
+    assert.equal(await picker(wb).inputValue(),'minimax-m4-highspeed');
+    assert.equal(await saved(wb),'hy4std');
+    assert.equal(await check(wb).isEnabled(),true);
+    assert.equal(await save(wb).count(),0);
+    assert.equal((await writes()).length,log.length+2);
+    await capture('cache-verified');
+    await cx.locator('[data-runtime-tab]').click();
+    await picker(cx).selectOption('model-a');
+    assert.equal(await save(cx).isEnabled(),true);
+    await set({fail:'timeout'});
+    await check(cx).press('Enter');
+    await page.clock.runFor(600000);
+    const timeout=cx.locator('[data-feedback=compatibility]');
+    assert.equal(await timeout.getAttribute('data-tone'),'pending');
+    assert.match(await timeout.innerText(),zh?/等待模型响应.*120 秒.*兼容性尚未确认/:/Waiting for the model response.*120 s.*Compatibility is unconfirmed/);
+    assert.equal(await saved(cx),'model-b');
+    assert.equal(await check(cx).isEnabled(),true);
+    assert.equal(await save(cx).count(),0);
+    assert.equal(await saveEffort.count(),0);
+    assert.equal((await writes()).length,log.length+3);
+    await capture('codex-timeout');
+    await effort.selectOption('high');
+    assert.equal(await saveEffort.isDisabled(),true);
+    assert.equal(await timeout.isVisible(),false);
+    await effort.selectOption('low');
+    assert.match(await cx.locator('.sdk-model-row .sdk-status').innerText(),zh?/兼容性尚未确认/:/Compatibility is unconfirmed/);
+    assert.equal((await writes()).length,log.length+3);
     const data=await page.evaluate(()=>window.runtimeFixture);
     assert.equal(data.summary.filter(id=>!id).length,1);
     assert.deepEqual(data.unexpected,[]);assert.deepEqual(errors,[]);
-    results.push({locale,width,summary:data.summary,catalogs:data.catalogs,simulatedWrites:log,externalRequests:0});
+    results.push({locale,width,summary:data.summary,catalogs:data.catalogs,simulatedWrites:data.writes,externalRequests:0});
   } catch(error) {
     console.error(key,errors,await page.evaluate(()=>window.runtimeFixture));
     await page.screenshot({path:path.join(out,key+'-failure.png'),fullPage:true});
@@ -268,7 +415,7 @@ async function run(locale,width) {
 }
 
 try {
-  for (const locale of ['zh','en']) for (const width of [678,1440,768,390]) await run(locale,width);
+  for (const locale of ['zh','en']) for (const width of [678,1440,724,694,642,390]) await run(locale,width);
   await writeFile(path.join(out,'report.json'),JSON.stringify({passed:true,results},null,2));
   console.log(JSON.stringify({passed:true,cases:results.length}));
 } finally {await browser.close();}

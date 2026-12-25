@@ -40,7 +40,9 @@ try {
           service_site_digest: 'a'.repeat(64), service_site_switch_allowed: false,
           control_status: {status: unknown ? 'unknown' : 'ready', revision: unknown ? null : 299, running: unknown},
           status_refresh: {status: pending ? 'refreshing' : 'ready', stale: pending, running: pending,
-            wait_exceeded: pending, checked_at: '2026-10-16T00:00:00Z'}};
+            // Start with a fresh snapshot. An expired timestamp legitimately
+            // triggers a new catalog read when the user selects a model.
+            wait_exceeded: pending, checked_at: new Date().toISOString()}};
         return {ok: true, json: async () => ({items: [codex, workbuddy], default_provider_id: 'codex'})};
       };
     });
@@ -64,6 +66,7 @@ try {
     const row = page.locator('[data-environment="workbuddy"]');
     const input = card.locator('.sdk-model-section .sdk-model-picker select');
     await input.selectOption('unsaved-model');
+    assert.equal(await page.evaluate(() => window.synthetic.catalogs), 2);
     await input.focus();
     await page.evaluate(() => {window.preservedInput = document.activeElement; window.synthetic.phase = 'pending';});
     await row.locator('[data-reread]').evaluate(button => button.click());

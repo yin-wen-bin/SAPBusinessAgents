@@ -13,6 +13,7 @@ try {
   const context=await browser.newContext({viewport:{width,height:1000}}),page=await context.newPage();
   const errors=[];page.on('pageerror',e=>errors.push(e.message));
   await page.clock.install({time:new Date('2026-10-20T01:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-10-20T01:00:30Z'));
   await page.addInitScript(()=>{
    const auth={status:'authenticated',authenticated:true,identity:'demo***',revision:1,method:'browser',source:'official_cli',checked_at:'2026-10-20T00:00:00Z',capabilities:{check:true,login:true,logout:true,switch_account:true},blockers:[],operation:null};
    window.fixture={phase:'pending',reads:[],writes:[],unknown:false};

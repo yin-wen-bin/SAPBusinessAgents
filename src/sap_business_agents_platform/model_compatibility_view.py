@@ -11,6 +11,8 @@ def projection(*, check, current, authenticated, ready=True, recovery_pending=Fa
         status, reason = "recovery_pending", "authentication_binding_review_required"
     elif current and check.get("compatible") is True:
         status, reason = "reusable", "applicable_check"
+    elif current and check.get("status") == "runtime_model_probe_timeout":
+        status, reason = "check_required", "runtime_model_probe_timeout"
     elif current and check:
         status, reason = "failed", "compatibility_check_failed"
     else:

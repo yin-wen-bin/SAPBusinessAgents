@@ -548,7 +548,7 @@ def create_app(
 
     app = FastAPI(
         title="SAPBusinessAgents Local Prototype",
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifespan,
     )
     app.include_router(plugin_installation_router(plugin_manager, settings))

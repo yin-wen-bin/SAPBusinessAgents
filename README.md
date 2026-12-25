@@ -6,7 +6,11 @@
 
 ### 产品用途与适用用户
 
-本说明面向当前 `main` 源码。查询、Agent 管理和工作流在 Windows 本地服务中运行；[在线中文目录](https://yin-wen-bin.github.io/SAPBusinessAgents/zh/)仅供浏览，不连接你的 SAP，也不保存运行记录。使用已发布的 `v0.1.0` 预览版时，请以[该版本的安装说明与限制](docs/releases/v0.1.0.md)为准。[MIT 许可证](LICENSE) · [第三方资料署名](data/catalog-seed/NOTICE.md)。
+本说明面向当前 `main` 源码。查询、Agent 管理和工作流在 Windows 本地服务中运行；[在线中文目录](https://yin-wen-bin.github.io/SAPBusinessAgents/zh/)仅供浏览，不连接你的 SAP，也不保存运行记录。[MIT 许可证](LICENSE) · [第三方资料署名](data/catalog-seed/NOTICE.md)。
+
+[**v0.2.0 Preview 更新日志**](docs/releases/v0.2.0.md) · [升级与回退](docs/startup-and-activation.md) · [v0.1.0 历史说明](docs/releases/v0.1.0.md)
+
+新版支持在工作助手侧栏跟进任务、核对实际保存结果，在模型选择旁查看兼容性和账号状态，以及在工作流中连接邮箱、提取采购订单号并逐封确认发送。
 
 SAP Business Agents 帮助财务、采购、销售、生产及业务支持人员，查询 SAP 业务状态、核对证据并形成可追踪的处理建议。固定 Agent 按已审核规则执行；自然语言功能负责理解和编排，平台管理的 SAP 调用仍接受只读与证据检查。SDK 原生命令的权限边界见下方安全说明。
 
@@ -29,13 +33,14 @@ SAP 访问限于 OData GET 或已批准的语义只读 ADT 查询。查询、催
 
 ### 首次安装与启动
 
-准备 Git、Python（最低 **3.11**，推荐 **3.13**）和 Node.js **22.19.0 或以上**。以下命令仅用于全新安装，克隆远端 `main` 并保留 Git 仓库。Agent 发布需要干净的本地 `main`；仅解压源码 ZIP 不具备这个条件。已有部署请走[显式更新流程](docs/startup-and-activation.md)，不要在活跃的 Python 环境中原地升级依赖。
+准备 Git、Python（最低 **3.11**，推荐 **3.13**）和 Node.js **22.19.0 或以上**。以下命令仅用于全新安装，检出 `v0.2.0` 标签并从该版本创建本地 `main`。Agent 发布需要干净的本地 `main`；仅解压源码 ZIP 不具备这个条件。已有部署请走[显式更新流程](docs/startup-and-activation.md)，不要在活跃的 Python 环境中原地升级依赖。
 
 在 PowerShell 中：
 
 ```powershell
-git clone --branch main https://github.com/yin-wen-bin/SAPBusinessAgents.git
+git clone --branch v0.2.0 https://github.com/yin-wen-bin/SAPBusinessAgents.git
 cd SAPBusinessAgents
+git switch -c main
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip setuptools
 .\.venv\Scripts\python.exe -m pip install -c constraints-bootstrap.txt -e ".[dev]"
@@ -230,7 +235,11 @@ FI 清账不自动证明银行到账；MRP模拟不等于正式ATP；处理建�
 
 ### Purpose and audience
 
-This README describes the current `main` source. Queries, Agent management and workflows run in the local Windows service. The [online English catalog](https://yin-wen-bin.github.io/SAPBusinessAgents/en/) is for browsing only: it does not connect to your SAP system or store your runs. For the published `v0.1.0` preview, follow [that release's installation notes and limitations](docs/releases/v0.1.0.md). [MIT license](LICENSE) · [Third-party attribution](data/catalog-seed/NOTICE.md).
+This README describes the current `main` source. Queries, Agent management and workflows run in the local Windows service. The [online English catalog](https://yin-wen-bin.github.io/SAPBusinessAgents/en/) is for browsing only: it does not connect to your SAP system or store your runs. [MIT license](LICENSE) · [Third-party attribution](data/catalog-seed/NOTICE.md).
+
+[**v0.2.0 Preview release notes**](docs/releases/v0.2.0.md) · [Upgrade and rollback](docs/startup-and-activation.md) · [v0.1.0 archive](docs/releases/v0.1.0.md)
+
+Follow progress and verify saved changes in the assistant sidebar, check compatibility and account status next to the model selector, and use workflow mail connections to extract purchase orders and approve each outgoing message.
 
 SAP Business Agents helps finance, procurement, sales, production and support teams inspect SAP status, reconcile evidence and produce traceable follow-up advice. Fixed Agents run reviewed deterministic rules; natural-language features interpret and compose requests, while platform-managed SAP calls remain subject to read-only and evidence checks. The SDK's native command permissions are described in the security note below.
 
@@ -253,13 +262,14 @@ Selected tasks: [AR collection](agents/FI/ar-collection/README.md), [bank reconc
 
 ### First installation and startup
 
-Install Git, Python (**3.11** minimum, **3.13** recommended) and Node.js **22.19.0 or newer**. These commands are for a fresh installation: they clone remote `main` and retain the Git repository. Agent publication requires a clean local `main`; extracting a source ZIP alone does not provide one. For an existing installation, follow the [explicit update procedure](docs/startup-and-activation.md) rather than upgrading dependencies in the active Python environment.
+Install Git, Python (**3.11** minimum, **3.13** recommended) and Node.js **22.19.0 or newer**. These commands are for a fresh installation: they check out the `v0.2.0` tag and create a local `main` at that version. Agent publication requires a clean local `main`; extracting a source ZIP alone does not provide one. For an existing installation, follow the [explicit update procedure](docs/startup-and-activation.md) rather than upgrading dependencies in the active Python environment.
 
 In PowerShell:
 
 ```powershell
-git clone --branch main https://github.com/yin-wen-bin/SAPBusinessAgents.git
+git clone --branch v0.2.0 https://github.com/yin-wen-bin/SAPBusinessAgents.git
 cd SAPBusinessAgents
+git switch -c main
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip setuptools
 .\.venv\Scripts\python.exe -m pip install -c constraints-bootstrap.txt -e ".[dev]"

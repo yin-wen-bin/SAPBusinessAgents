@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type PointerEvent } from "rea
 import { assistantWidth } from "../lib/assistantPresentation";
 import "../styles/assistant-compact.css";
 
-export function useAssistantWidth(kind: "draft" | "workflow", defaultWidth: number) {
+export function useAssistantWidth(kind: "draft" | "workflow" | "work", defaultWidth: number) {
   const [node, setNode] = useState<HTMLElement | null>(null);
   const [preferred, setPreferred] = useState(defaultWidth);
   const [bounds, setBounds] = useState({ available: defaultWidth, viewport: 0 });
@@ -13,9 +13,10 @@ export function useAssistantWidth(kind: "draft" | "workflow", defaultWidth: numb
     if (!node) return;
     const host = node.closest<HTMLElement>(kind === "draft" ? ".agent-draft-workspace" : ".workflow-builder-shell");
     const measure = () => {
-      const viewport = window.innerWidth;
+      const viewport = document.documentElement.clientWidth || window.innerWidth;
       const grid = node.parentElement;
-      const available = kind === "draft" && viewport > 820
+      // Reserve room for the business page; clamping never changes the saved preference.
+      const available = kind === "work" ? (viewport < 840 ? 0 : viewport - 520) : kind === "draft" && viewport > 820
         ? (grid?.clientWidth || viewport) - 220 - 48 - 320
         : viewport - (kind === "draft" ? 24 : 32);
       setBounds({ viewport, available: Math.max(0, available) });
@@ -37,7 +38,7 @@ export function useAssistantWidth(kind: "draft" | "workflow", defaultWidth: numb
     const next = Math.max(320, Math.min(size.max, Math.round(width)));
     setPreferred(next); try { localStorage.setItem(key, String(next)); } catch { /* optional preference */ }
   }, [key, size.max]);
-  return { ref: setNode, size, reset: () => change(defaultWidth),
+  return { ref: setNode, singlePane: kind === "work" && bounds.available < 320, size, reset: () => change(defaultWidth),
     down: (event: PointerEvent<HTMLDivElement>) => {
       if (!size.resizable || event.button !== 0) return;
       event.preventDefault(); event.stopPropagation(); event.currentTarget.setPointerCapture(event.pointerId);

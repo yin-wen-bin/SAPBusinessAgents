@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import stat
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -136,7 +137,9 @@ def test_import_rejects_external_attachment(tmp_path: Path) -> None:
         (outside_dir / "attachment.txt").write_text("not imported", encoding="utf-8")
         junction = Path(source.path) / "external-dir"
         _winapi.CreateJunction(str(outside_dir), str(junction))
-        assert junction.is_junction() and junction.resolve() == outside_dir.resolve()
+        # Path.is_junction is not available on our minimum Python (3.11).
+        assert junction.lstat().st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+        assert junction.resolve() == outside_dir.resolve()
     with pytest.raises(AgentLifecycleError, match="external file link"):
         service.import_source_draft(source.draft_id)
 

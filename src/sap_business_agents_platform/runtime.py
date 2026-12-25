@@ -9,21 +9,26 @@ from importlib import metadata
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
+from time import monotonic
 from typing import Any, Iterator
 
 from .sdk_manager import SDKDefinition, SDKManager
 
 
 class RuntimeUnavailableError(RuntimeError):
-    def __init__(self, message: str, *, code: str = "runtime_unavailable") -> None:
+    def __init__(self, message: str, *, code: str = "runtime_unavailable",
+                 probe_diagnostics: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.code = code
+        self.probe_diagnostics = probe_diagnostics
 
 
 class CodexRuntimeProbe:
-    def __init__(self, *, timeout_seconds: float = 10.0, model_timeout_seconds: float = 20.0) -> None:
+    def __init__(self, *, timeout_seconds: float = 10.0, model_timeout_seconds: float = 20.0,
+                 compatibility_timeout_seconds: float = 120.0) -> None:
         self.timeout_seconds = timeout_seconds
         self.model_timeout_seconds = model_timeout_seconds
+        self.compatibility_timeout_seconds = compatibility_timeout_seconds
 
     def client_version(self, definition: SDKDefinition) -> str | None:
         del definition
@@ -54,56 +59,102 @@ class CodexRuntimeProbe:
     ) -> dict[str, Any]:
         del definition
         try:
-            from openai_codex import ApprovalMode, AsyncCodex, Sandbox
+            from openai_codex import ApprovalMode, Sandbox
         except ImportError as exc:
             raise RuntimeUnavailableError(
                 "The Codex Python SDK is not installed.", code="sdk_not_installed"
             ) from exc
 
-        async def execute() -> None:
-            from .codex_planner import _agent_authoring_codex
-            async with _agent_authoring_codex(workspace) as codex:
-                thread = await codex.thread_start(
-                    cwd=str(workspace),
-                    ephemeral=True,
-                    model=model_id,
-                    sandbox=Sandbox.read_only,
-                    approval_mode=ApprovalMode.deny_all,
-                    developer_instructions=(
-                        "This is a compatibility probe. Do not use tools, inspect files, "
-                        "or access any external system. Return only the requested JSON."
-                    ),
+        from .codex_planner import _agent_authoring_codex
+
+        # One deadline for the whole probe. The SDK's run() includes remote
+        # connection setup; it does not expose separate network/inference times.
+        started = phase_start = monotonic()
+        phase = "sdk_connect"
+        timings: dict[str, int] = {}
+        budget = asyncio.timeout(self.compatibility_timeout_seconds)
+        failed_phase = None
+
+        def expired() -> bool:
+            # Also catch slow synchronous setup or a client suppressing cancellation.
+            return budget.expired() or monotonic() - started >= self.compatibility_timeout_seconds
+
+        def advance(next_phase: str) -> None:
+            nonlocal phase, phase_start
+            if next_phase != "cleanup" and expired():
+                raise TimeoutError
+            now = monotonic()
+            timings[phase] = round((now - phase_start) * 1000)
+            phase, phase_start = next_phase, now
+
+        def diagnostics() -> dict[str, Any]:
+            now = monotonic()
+            return {
+                "phase": failed_phase or phase,
+                "timeout_seconds": self.compatibility_timeout_seconds,
+                "elapsed_ms": round((now - started) * 1000),
+                "timings_ms": {**timings, phase: round((now - phase_start) * 1000)},
+            }
+
+        async def verify(codex: Any) -> None:
+            advance("session_start")
+            thread = await codex.thread_start(
+                cwd=str(workspace),
+                ephemeral=True,
+                model=model_id,
+                sandbox=Sandbox.read_only,
+                approval_mode=ApprovalMode.deny_all,
+                developer_instructions=(
+                    "This is a compatibility probe. Do not use tools, inspect files, "
+                    "or access any external system. Return only the requested JSON."
+                ),
+            )
+            advance("model_response")
+            result = await thread.run(
+                'Return exactly {"status":"ok"}.',
+                effort=reasoning_effort,
+                output_schema={
+                    "type": "object",
+                    "properties": {"status": {"type": "string", "const": "ok"}},
+                    "required": ["status"],
+                    "additionalProperties": False,
+                },
+            )
+            advance("validation")
+            payload = json.loads(result.final_response or "{}")
+            if payload != {"status": "ok"}:
+                raise RuntimeUnavailableError(
+                    "The model probe returned an invalid response.",
+                    code="runtime_model_probe_invalid_response",
                 )
-                result = await thread.run(
-                    'Return exactly {"status":"ok"}.',
-                    effort=reasoning_effort,
-                    output_schema={
-                        "type": "object",
-                        "properties": {"status": {"type": "string", "const": "ok"}},
-                        "required": ["status"],
-                        "additionalProperties": False,
-                    },
-                )
-                payload = json.loads(result.final_response or "{}")
-                if payload != {"status": "ok"}:
-                    raise RuntimeUnavailableError(
-                        "The model probe returned an invalid response.",
-                        code="runtime_model_probe_invalid_response",
-                    )
 
         try:
-            await asyncio.wait_for(execute(), timeout=self.model_timeout_seconds)
+            async with budget, _agent_authoring_codex(workspace) as codex:
+                try:
+                    await verify(codex)
+                except (Exception, asyncio.CancelledError):
+                    failed_phase = phase
+                    raise
+                finally:
+                    advance("cleanup")
+            if expired():
+                raise TimeoutError
         except TimeoutError as exc:
+            detail = diagnostics()
+            detail["timeout_source"] = "platform" if expired() else "sdk"
             raise RuntimeUnavailableError(
-                "The model compatibility check timed out.",
-                code="runtime_model_probe_timeout",
+                "The compatibility check timed out. Compatibility is unconfirmed.",
+                code="runtime_model_probe_timeout", probe_diagnostics=detail,
             ) from exc
+        except RuntimeUnavailableError as exc:
+            exc.probe_diagnostics = diagnostics()
+            raise
         except Exception as exc:
-            if isinstance(exc, RuntimeUnavailableError):
-                raise
             message = str(exc) or type(exc).__name__
             lowered = message.lower()
-            if "requires a newer version" in lowered or "upgrade" in lowered:
+            if isinstance(exc, json.JSONDecodeError):
+                code = "runtime_model_probe_invalid_response"
+            elif "requires a newer version" in lowered or "upgrade" in lowered:
                 code = "runtime_model_incompatible"
             elif any(value in lowered for value in ("not available", "not found", "permission", "access")):
                 code = "runtime_model_access_unavailable"
@@ -111,8 +162,9 @@ class CodexRuntimeProbe:
                 code = "runtime_model_authentication_failed"
             else:
                 code = "runtime_model_probe_failed"
-            raise RuntimeUnavailableError(message, code=code) from exc
-        return {"compatible": True, "status": "compatible", "error": None}
+            raise RuntimeUnavailableError(message, code=code, probe_diagnostics=diagnostics()) from exc
+        return {"compatible": True, "status": "compatible", "error": None,
+                "probe_diagnostics": {**diagnostics(), "phase": "completed"}}
 
     async def check_authentication(self, definition: SDKDefinition) -> dict[str, Any]:
         del definition

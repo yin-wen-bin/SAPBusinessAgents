@@ -33,7 +33,7 @@ const copy = locale === "zh" ? {
     workbuddy_sdk_integration_required: "SDK 接入认证尚未通过", workbuddy_admission_migration_required: "三层策略尚未受控迁移", workbuddy_sdk_operation_not_certified: "此操作或权限模式尚未取得 SDK 接入认证", runtime_model_protocol_changed: "模型协议已变化，需要兼容检查",
     runtime_control_unknown: "启停状态尚未核对", runtime_status_pending: "资格状态正在核对", status_refresh_timeout: "状态核对超过展示等待时间，后台可能仍在继续", status_binding_changed: "配置已变化，正在核对新状态", status_projection_failed: "状态读取失败",
     runtime_reasoning_effort_invalid: "当前模型未提供所选推理强度，请刷新目录并重新选择", runtime_reasoning_effort_unsupported: "当前 Runtime 适配器尚不能明确传递推理强度",
-    runtime_model_probe_timeout: "兼容性检查超时，尚不能确认是否兼容，请重试", runtime_model_authentication_failed: "登录验证失败，请重新登录后检查", runtime_model_access_unavailable: "当前账号无法使用该模型", runtime_model_incompatible: "模型与当前 SDK 或 CLI 不兼容", runtime_model_probe_failed: "模型检查执行失败，请重试", runtime_model_probe_invalid_response: "模型未返回预期的验证响应",
+    runtime_model_probe_timeout: "检查超时，兼容性尚未确认。未自动重试，可手动重新检查。", runtime_model_authentication_failed: "登录验证失败，请重新登录后检查", runtime_model_access_unavailable: "当前账号无法使用该模型", runtime_model_incompatible: "模型与当前 SDK 或 CLI 不兼容", runtime_model_probe_failed: "模型检查执行失败，请重试", runtime_model_probe_invalid_response: "模型未返回预期的验证响应",
     native_windows_runtime_unavailable: "官方 Runtime 暂不支持原生 Windows", sdk_not_installed: "SDK 尚未安装", platform_not_supported: "当前操作系统不受支持",
     provider_not_implemented: "Runtime Provider 尚未实现", authentication_not_configured: "认证方式尚未配置", authentication_not_checked: "尚未检查本机登录状态",
     authentication_unavailable: "本机登录不可用", free_query_live_acceptance_required: "自由查询真机验收尚未通过", runtime_disabled: "Runtime 已由用户停用",
@@ -73,7 +73,7 @@ const copy = locale === "zh" ? {
     workbuddy_sdk_integration_required: "SDK integration certification required", workbuddy_admission_migration_required: "Controlled three-layer migration required", workbuddy_sdk_operation_not_certified: "SDK operation or permission mode is not certified", runtime_model_protocol_changed: "Model protocol changed; compatibility check required",
     runtime_control_unknown: "Enablement state is not confirmed", runtime_status_pending: "Qualification status is being checked", status_refresh_timeout: "Status checking exceeded the display wait; background work may still be running", status_binding_changed: "Configuration changed; checking the new state", status_projection_failed: "Status could not be read",
     runtime_reasoning_effort_invalid: "The current model does not offer this reasoning effort. Refresh the catalog and choose again.", runtime_reasoning_effort_unsupported: "This Runtime adapter cannot explicitly send reasoning effort.",
-    runtime_model_probe_timeout: "Compatibility check timed out; compatibility remains unconfirmed. Retry the check.", runtime_model_authentication_failed: "Authentication failed. Sign in again before checking.", runtime_model_access_unavailable: "This account cannot access the model.", runtime_model_incompatible: "The model is incompatible with the current SDK or CLI.", runtime_model_probe_failed: "The model check failed. Retry the check.", runtime_model_probe_invalid_response: "The model did not return the expected verification response.",
+    runtime_model_probe_timeout: "Check timed out. Compatibility is unconfirmed. No automatic retry. You can check again manually.", runtime_model_authentication_failed: "Authentication failed. Sign in again before checking.", runtime_model_access_unavailable: "This account cannot access the model.", runtime_model_incompatible: "The model is incompatible with the current SDK or CLI.", runtime_model_probe_failed: "The model check failed. Retry the check.", runtime_model_probe_invalid_response: "The model did not return the expected verification response.",
     native_windows_runtime_unavailable: "The official Runtime does not support native Windows", sdk_not_installed: "The SDK is not installed", platform_not_supported: "The current operating system is unsupported",
     provider_not_implemented: "The Runtime Provider is not implemented", authentication_not_configured: "Authentication is not configured", authentication_not_checked: "The local login has not been checked",
     authentication_unavailable: "The local login is unavailable", free_query_live_acceptance_required: "Live free-query acceptance has not passed", runtime_disabled: "The Runtime was disabled by the user",
@@ -164,6 +164,64 @@ const copy = locale === "zh" ? {
   const checkedTime = (value) => value ? new Date(value).toLocaleString(locale === "zh" ? "zh-CN" : "en-US") : copy.notChecked;
   const blockerText = (value) => copy.blockerLabels?.[value] || authenticationErrors[value] || value;
   const showMessage = (message, tone = "") => { alert.hidden = false; alert.dataset.tone = tone; alert.textContent = message; };
+  // The receipt belongs to the action, not to the transient button. Reattach it
+  // when a status read rebuilds that part of the form.
+  const placeFeedback = (view, kind, host) => {
+    if (!navigationEnabled || !view || !host) return;
+    view.feedback ??= {};
+    const note = view.feedback[kind] ??= element("div", "settings-feedback");
+    note.dataset.feedback = kind;
+    note.setAttribute("role","status");
+    note.setAttribute("aria-atomic","true");
+    note.hidden = !note.textContent;
+    if (note.parentElement !== host) host.append(note);
+    return note;
+  };
+  const feedback = (view, kind, message, tone = "progress") => {
+    const note = view?.feedback?.[kind];
+    if (!note) {
+      if (!navigationEnabled && tone !== "progress") showMessage(message,tone);
+      return;
+    }
+    note.dataset.tone = tone;
+    note.hidden = !message;
+    if (note.textContent !== message) note.textContent = message;
+    if (view.modelSection && ["save","catalog","compatibility","effort"].includes(kind)) {
+      const failed = ["save","catalog","compatibility","effort"].some(k => view.feedback[k]?.dataset.tone === "error" && !view.feedback[k].hidden);
+      view.modelSection.dataset.operationError = failed ? uiText("需处理","Needs attention") : "";
+    }
+  };
+  const checkScope = (sdk, id, effort) => JSON.stringify([sdk.provider_id, id, effort || null,
+    sdk.service_site_digest, sdk.environment_digest, sdk.current_version, sdk.cli_version,
+    sdk.authentication?.identity, sdk.authentication?.revision, sdk.authentication?.authentication_revision]);
+  const validCheck = (result, provider, model, effort, requestId) => {
+    const {check, request: receipt} = result;
+    return typeof check?.compatible === "boolean" && agrees(result.provider_id,provider)
+      && agrees(check.provider_id,provider) && agrees(check.model_id,model) && agrees(check.requested_model,model)
+      && agrees(check.reasoning_effort,effort) && agrees(receipt?.model_id,model)
+      && agrees(receipt?.request_id,requestId) && agrees(receipt?.job_id,check.source_job_id)
+      && (!receipt?.status || receipt.status === "completed");
+  };
+  const checkFeedback = (view, scope, message, tone) => {
+    if (navigationEnabled && view?.checkScope !== scope) return;
+    if (view && tone === "success") { view.followCheck = scope; view.interruptedCheck = document.hidden; }
+    feedback(view,"compatibility",view?.modelName ? view.modelName+" · "+message : message,tone);
+    view?.modelSection.updateGates?.();
+  };
+  const workbuddyCheckFeedback = (view, scope, check) => {
+    const stalled = check.status === "workbuddy_terminal_correction_stalled" || check.error?.code === "workbuddy_terminal_correction_stalled";
+    const failure = stalled
+      ? uiText("兼容性检查未通过：未收到符合要求的最终结果。未切换模型。","Compatibility check failed: no valid final result was received. The model was not switched.")
+      : copy.modelIncompatible;
+    checkFeedback(view,scope,check.compatible ? copy.modelCompatible : failure,check.compatible ? "success":"error");
+  };
+  const selectScope = (view, scope) => {
+    if (!navigationEnabled || !view || scope === view.checkScope) return;
+    view.checkScope = scope;
+    view.followCheck = null;
+    view.interruptedCheck = false;
+    for (const kind of ["compatibility","save","effort"]) feedback(view,kind,"");
+  };
   const responseFailure = async (response) => { try { const payload = await response.json(); return {
     message: codexSourceFailure(payload?.detail?.code, payload?.detail?.detail) || authenticationErrors[payload?.detail?.code] || copy.blockerLabels?.[payload?.detail?.code] || payload?.detail?.message || payload?.detail?.detail?.message || (typeof payload?.detail === "string" ? payload.detail : response.statusText),
     code: payload?.detail?.code, phase: payload?.detail?.detail?.phase, outcome: payload?.detail?.detail?.outcome}; } catch { return {message: response.statusText}; } };
@@ -197,15 +255,31 @@ const copy = locale === "zh" ? {
     if (sdk.update_available) return { key: "update", text: copy.updateState };
     return { key: "ready", text: copy.enabled };
   };
+  const probeTimeoutText = (check) => {
+    const info = check?.probe_diagnostics;
+    const phase = {
+      sdk_connect: uiText("连接 SDK","Connecting to the SDK"),
+      session_start: uiText("建立会话","Starting the session"),
+      model_response: uiText("等待模型响应","Waiting for the model response"),
+      validation: uiText("校验结果","Validating the result"),
+      cleanup: uiText("清理会话","Closing the session"),
+    }[info?.phase];
+    const limit = info?.timeout_source === "platform" && Number.isFinite(info.timeout_seconds)
+      ? uiText("总时限 " + info.timeout_seconds + " 秒", "Total limit: " + info.timeout_seconds + " s") : "";
+    const detail = [phase, limit].filter(Boolean).join(" · ");
+    return (detail ? detail + " · " : "") + copy.blockerLabels.runtime_model_probe_timeout;
+  };
   const modelState = (model) => {
     if (model.display_pending) return { key: "pending", text: model.last_confirmed && model.check_status === "compatible"
       ? (locale === "zh" ? "上次兼容通过 · 正在刷新" : "Last confirmed compatible · refreshing")
       : (locale === "zh" ? "已有记录，适用性核对中" : "Saved record; applicability pending") };
     if (model.retired) return { key: "failed", text: copy.modelRetired };
     const status = model.compatibility_applicability?.status;
+    if (model.check_status === "runtime_model_probe_timeout" && (!status || status === "failed" || status === "check_required"))
+      return { key: "pending", text: probeTimeoutText(model.check) };
     const labels = {
       reusable: ["兼容结果有效，可直接保存", "Compatible result reusable; ready to save"],
-      authentication_required: ["认证待核对，并非模型不兼容", "Authentication needs review; not a model incompatibility"],
+      authentication_required: ["账号状态待核对，暂不能保存", "Account not confirmed. Saving is unavailable."],
       recovery_pending: ["历史结果待承接，请核对认证绑定；无需先重复检查", "Historical result awaits authentication-binding review; do not repeat the check first"],
       check_required: ["缺少适用结果，需要轻量兼容检查", "No applicable result; a lightweight compatibility check is needed"],
       failed: ["最近兼容检查失败", "The latest compatibility check failed"],
@@ -327,15 +401,20 @@ const copy = locale === "zh" ? {
       const saved = element("span", "settings-saved", uiText("模型已保存", "Model saved"));
       saved.prepend(icon("good")); footer.append(saved);
     }
+    placeFeedback(view,"save",footer);
     view.footer?.remove(); view.footer = footer; view.cancelModel = cancel;
     view.card.append(footer);
+    placeFeedback(view,"runtime",view.row.querySelector(".environment-summary"));
     updateDraft(view);
   };
   const footerButtons = sdk => navigationEnabled ? runtimeViews.get(sdk.provider_id)?.footer?.querySelectorAll("button") || [] : [];
   const statusesOf = item => [item?.display_status, item?.control_status, item?.status_refresh].filter(Boolean);
+  const accountLost = auth => ["signed_out","expired","check_failed"].includes(auth?.status);
+  const accountReadPending = item => item?.status_refresh?.account_read_pending === true
+    && !accountLost(item.authentication);
   // Periodic metadata refresh can run while the last snapshot is still fresh.
   // Keep checking the actual qualification and the catalog binding independently.
-  const readPending = item => statusesOf(item).some(s => {
+  const readPending = item => accountReadPending(item) || statusesOf(item).some(s => {
     const periodic = (s === item.display_status || s === item.control_status)
       && s.status === "ready" && !s.stale && !s.error_code && item.display_status?.stale === false;
     return s.status === "refreshing" || (s.running === true && !periodic);
@@ -345,6 +424,13 @@ const copy = locale === "zh" ? {
   const supported = sdk => sdk.provider_implemented !== false && sdk.platform_supported !== false;
   const checkingText = () => uiText("正在核对账号与运行环境，完成后会自动更新。", "Checking account and runtime status. This panel will update automatically.");
   const stoppedText = () => uiText("状态仍待核对，本次读取已停止。请重试读取。", "Status read stopped. Previous information retained. Retry reading.");
+  const accountStoppedText = view => {
+    if (!accountReadPending(view?.sdk)) return stoppedText();
+    const result = view.feedback?.compatibility;
+    return result && !result.hidden && result.dataset.tone === "success"
+      ? uiText("暂时无法读取账号，兼容性检查结果已保留。","Account temporarily unavailable. The compatibility result has been retained.")
+      : uiText("暂时无法读取账号，请稍后重新读取。","Account temporarily unavailable. Read account status again later.");
+  };
   const expired = (status, ttl) => {
     const checked = Date.parse(status?.checked_at);
     return !Number.isFinite(checked) || Date.now() - checked >= ttl || checked > Date.now()+1000;
@@ -360,6 +446,12 @@ const copy = locale === "zh" ? {
     if (!view || !navigationEnabled) return "";
     const sdk = view.sdk, auth = sdk.authentication;
     if (view.stale) return uiText("账号或配置已变化，请重新核对。","Account or configuration changed. Review it again.");
+    if (["expired","signed_out"].includes(auth?.status))
+      return uiText("请在账号区重新登录。","Sign in again in the account section.");
+    if (view.syncError) return view.syncError;
+    if (view.syncWaiting || authenticationSyncPending(auth)) return auth?.authentication_sync?.status === "deferred"
+      ? uiText("账号核对正在等待其他任务结束。","Account verification is waiting for other tasks.")
+      : uiText("正在核对账号，暂不能保存。","Verifying the account. Saving is unavailable for now.");
     if (view.readFailure) return view.readFailure;
     if (view.reading || readPending(sdk) || readPending(payload)) return checkingText();
     if (view.needsRead || unconfirmed(sdk) || auth?.display_only || unconfirmed(payload) || model.display_pending)
@@ -369,8 +461,6 @@ const copy = locale === "zh" ? {
         || sitePending.has(sdk.provider_id) || authenticationSyncPending(auth) || view.authChecking
         || view.card.dataset.busy === "true" || view.updating)
       return uiText("请等待当前操作完成。","Wait for the current operation to finish.");
-    if (["expired","signed_out"].includes(auth?.status))
-      return uiText("请在账号区重新登录。","Sign in again in the account section.");
     const applicability = model.compatibility_applicability?.status;
     if (sdk.authenticated !== true || (auth && auth.authenticated !== true) || applicability === "authentication_required")
       return auth?.capabilities?.check ? uiText("请在账号区刷新认证。","Refresh authentication in the account section.")
@@ -384,9 +474,17 @@ const copy = locale === "zh" ? {
   };
   const bindModelControls = (view, row, model, payload, controls) => {
     if (!navigationEnabled || !view) return;
+    view.modelName = model.model_id;
+    const actions = row.querySelector(".sdk-model-actions");
+    placeFeedback(view,"compatibility",actions);
+    if (view.sdk.provider_id === "codex") placeFeedback(view,"effort",actions);
     const note = element("p","sdk-update-note");
     note.id = "model-eligibility-" + view.sdk.provider_id;
     note.setAttribute("role","status"); row.append(note);
+    const retry = element("button","secondary-button",uiText("重新读取账号状态","Read account status again"));
+    retry.type = "button";
+    retry.addEventListener("click", () => requestDisplayRead(view.sdk.provider_id));
+    row.append(retry);
     for (const [button] of controls) button.setAttribute("aria-describedby",note.id);
     view.modelSection.updateGates = () => {
       const reason = modelBlocker(view,model,payload);
@@ -396,7 +494,26 @@ const copy = locale === "zh" ? {
         button.disabled = Boolean(extra);
         if (!detail && !button.hidden) detail = extra;
       }
-      note.hidden = !detail; note.textContent = detail || "";
+      const result = view.feedback?.compatibility;
+      // The selected check supersedes the catalog snapshot for display, not eligibility.
+      const badge = row.querySelector(".sdk-status");
+      if (badge) badge.hidden = Boolean(view.stale || accountLost(view.sdk.authentication) || (result && !result.hidden));
+      const snapshot = view.modelSection.querySelector(".settings-catalog-snapshot");
+      if (snapshot) snapshot.hidden = !payload.display_status || Boolean(view.readFailure || (result && !result.hidden));
+      const busy = result?.dataset.tone === "progress" && !result.hidden;
+      const needsAccount = view.syncWaiting || authenticationSyncPending(view.sdk.authentication);
+      const passed = !result?.hidden && result?.dataset.tone === "success";
+      const canSave = controls.some(([b])=>!b.disabled && !b.hidden && b.className === "sdk-update-button");
+      const current = view.sdk.default_model_id;
+      const saved = current && current !== model.model_id && passed ?
+        uiText(" 当前已保存模型为 "," Saved model: ")+current+uiText("。",".") : "";
+      const next = passed && !detail && canSave ? uiText("可以保存，尚未切换。","Ready to save. Not switched yet.") : "";
+      note.hidden = busy || (!detail && !next && !saved);
+      note.textContent = (next || detail || "") + saved;
+      note.dataset.working = String(!busy && !view.syncError && !view.stale && Boolean(view.reading || needsAccount));
+      retry.hidden = Boolean(busy || view.stale || view.reading || (needsAccount && !view.syncError)
+        || !(view.readFailure || view.syncError || view.sdk.authentication?.display_only ||
+            model.compatibility_applicability?.status === "authentication_required"));
     };
     view.modelSection.updateGates();
   };
@@ -437,10 +554,14 @@ const copy = locale === "zh" ? {
     const base = apiBase + "/api/system/sdk-runtimes/" + encodeURIComponent(sdk.provider_id);
     const path = effort ? `/models/${encodeURIComponent(model.model_id)}/reasoning-effort` : "/default-model";
     try {
-      await request(base + path, {
+      const receipt = await request(base + path, {
         method:"PUT", headers:{"Content-Type":"application/json"},
         body:JSON.stringify(effort ? {reasoning_effort:effort} : {model_id:model.model_id})
       });
+      if (!agrees(receipt?.provider_id,sdk.provider_id) || !agrees(receipt?.item?.provider_id,sdk.provider_id) ||
+          (!effort && !agrees(receipt?.item?.default_model_id,model.model_id)) ||
+          (effort && !agrees(receipt?.item?.items?.find(item=>item.model_id===model.model_id)?.saved_reasoning_effort,effort)))
+        throw new Error("save_receipt_mismatch");
     } catch (error) {
       if (error.confirmed || !navigationEnabled) throw error;
       // Lost receipts must not cause another write or claim that this client saved the value.
@@ -470,10 +591,20 @@ const copy = locale === "zh" ? {
     section.applySavedModel = null;
     section.updateGates = null;
     section.replaceChildren();
-    section.dataset.operationError = "";
-    const modelMessage = (message, tone = "") => {
-      section.dataset.operationError = tone === "error" ? (locale === "zh" ? "需处理" : "Needs attention") : "";
-      showMessage(message, tone);
+    const modelMessage = (message, tone = "", kind = "save") => feedback(view,kind,message,tone);
+    const setupRefresh = (heading, refresh) => {
+      placeFeedback(view,"catalog",heading);
+      refresh.addEventListener("click", async () => {
+        refresh.disabled = true;
+        feedback(view,"catalog",copy.refreshingModels);
+        try {
+          const updated = await request(apiBase + "/api/system/sdk-runtimes/" + encodeURIComponent(sdk.provider_id) + "/models/refresh", {method:"POST"});
+          if (!navigationEnabled) renderModels(sdk,section,updated);
+          if (navigationEnabled || sdk.provider_id !== "workbuddy") await refreshSavedForm(sdk);
+          modelMessage(uiText("列表已刷新","List refreshed"),"success","catalog");
+        } catch(error) { modelMessage(String(error.message || error),"error","catalog"); }
+        finally { refresh.disabled = sdk.installed === false; }
+      });
     };
     // A model save has its own receipt. Reflect it in the open picker even if the
     // subsequent status GET fails. Never treat this as a new compatibility result.
@@ -493,11 +624,7 @@ const copy = locale === "zh" ? {
         navigationEnabled ? uiText("推理强度由 SDK 决定。", "Reasoning effort is managed by the SDK.") : locale === "zh" ? "仅显示 SDK 自动发现的模型，兼容性需单独核对；推理强度由 SDK 决定。" : "Only SDK-discovered models are listed. Compatibility is checked separately; reasoning is decided by the SDK."));
       const refresh = element("button", "secondary-button", copy.refreshModels); refresh.type = "button";
       refresh.disabled = !sdk.installed;
-      refresh.addEventListener("click", async () => {
-        refresh.disabled = true; refresh.textContent = copy.refreshingModels;
-        try { const refreshed = await request(`${apiBase}/api/system/sdk-runtimes/workbuddy/models/refresh`, { method: "POST" }); if (navigationEnabled) await refreshSavedForm(sdk); else renderModels(sdk, section, refreshed); }
-        catch (error) { modelMessage(String(error.message || error), "error"); refresh.disabled = !sdk.installed; refresh.textContent = copy.refreshModels; }
-      });
+      setupRefresh(heading, refresh);
       modelHeading(headingText, refresh); heading.append(headingText, refresh); section.append(heading);
       const { field: pickerField, picker } = modelPicker(sdk, payload); section.append(pickerField);
       if (sdk.default_model_id && !(payload.items || []).some(item => item.model_id === sdk.default_model_id)) {
@@ -511,7 +638,7 @@ const copy = locale === "zh" ? {
         tip.className = "sdk-update-note settings-model-tip";
         section.append(tip);
       }
-      const displayNote = element("p", "sdk-update-note"); section.append(displayNote);
+      const displayNote = element("p", "sdk-update-note settings-catalog-snapshot"); section.append(displayNote);
       let authenticationNote;
       const retainedLabel = model => model.last_confirmed && model.check_status === "compatible"
         ? uiText("上次兼容通过，当前适用性待核对", "Last confirmed compatible. Current applicability unconfirmed.")
@@ -526,7 +653,7 @@ const copy = locale === "zh" ? {
         modelHeading(headingText, refresh);
       };
       const updateNote = () => {
-        displayNote.hidden = !payload.display_status;
+        displayNote.hidden = !payload.display_status || Boolean(view?.readFailure || (view?.feedback?.compatibility && !view.feedback.compatibility.hidden));
         displayNote.textContent = payload.display_status?.error_code
           ? (locale === "zh" ? "展示读取失败，保留上次内容；未重新检查模型。" : "Display read failed; previous content retained. No model recheck.")
           : payload.status_refresh?.stale
@@ -574,17 +701,26 @@ const copy = locale === "zh" ? {
         check.addEventListener("click", async () => {
           if (modelBusy || modelBlocker(view, model, payload) || picker.value !== model.model_id) return;
           const modelId = model.model_id;
+          const scope = checkScope(sdk,modelId);
           setModelBusy(true);
           const pendingKey = `sapba.workbuddy.model-check.${modelId}`;
           let pending = modelCheckPending.get(modelId);
           try { pending = pending || JSON.parse(sessionStorage.getItem(pendingKey) || "null"); } catch { /* optional */ }
           const body = pending || {model_id: modelId, requestId: crypto.randomUUID()};
-          const unknown = () => modelMessage(locale === "zh" ? "检查结果尚未确认。只读取原检查状态，不重新派发。" : "Check outcome is unconfirmed. Reading the original status only; no redispatch.", "error");
+          checkFeedback(view,scope,pending ? uiText("正在核对原检查结果…","Reading the original result…") : copy.checkingModel, "progress");
+          const unknown = () => checkFeedback(view,scope,locale === "zh" ? "检查结果尚未确认。只读取原检查状态，不重新派发。" : "Check outcome is unconfirmed. Reading the original status only; no redispatch.", "error");
           if (pending) {
             try {
               const status = await request(`${apiBase}/api/system/sdk-runtimes/workbuddy/models`);
               const original = status.model_check_requests?.find(item => item.request_id === pending.requestId && item.model_id === modelId);
-              if (original && original.status !== "running") {
+              if (original && ["completed","cancelled","binding_changed","failed"].includes(original.status)) {
+                const match = status.items?.find(item=>item.model_id === modelId)?.check;
+                if (original.status === "completed" && original.job_id && original.job_id === match?.source_job_id
+                    && validCheck({check:match,request:original},"workbuddy",modelId,null,pending.requestId)
+                    && matchesCatalog(sdk,status) && (!pending.scope || pending.scope === scope)) {
+                  workbuddyCheckFeedback(view,scope,match);
+                } else if (original.status === "completed") unknown();
+                else checkFeedback(view,scope,uiText("原检查未通过或账号绑定已变化，请核对后再操作。","The original check failed or its binding changed. Review before continuing."),"error");
                 modelCheckPending.delete(modelId);
                 try { sessionStorage.removeItem(pendingKey); } catch { /* optional */ }
                 if (navigationEnabled) await refreshSavedForm(sdk); else renderModels(sdk, section, status);
@@ -593,15 +729,17 @@ const copy = locale === "zh" ? {
             finally { setModelBusy(false); }
             return;
           }
-          modelCheckPending.set(modelId, body);
-          try { sessionStorage.setItem(pendingKey, JSON.stringify(body)); } catch { /* memory fallback */ }
+          const record = {...body,scope};
+          modelCheckPending.set(modelId, record);
+          try { sessionStorage.setItem(pendingKey, JSON.stringify(record)); } catch { /* memory fallback */ }
           try { const result = await workbuddyModelCheck(body);
-            if (!result.check) { unknown(); return; }
+            if (!validCheck(result,"workbuddy",modelId,null,body.requestId)) { unknown(); return; }
             modelCheckPending.delete(modelId);
             try { sessionStorage.removeItem(pendingKey); } catch { /* optional */ }
-            await refreshSavedForm(sdk); modelMessage(result.check.compatible ? copy.modelCompatible : copy.modelIncompatible, result.check.compatible ? "success" : "error");
+            workbuddyCheckFeedback(view,scope,result.check);
+            await refreshSavedForm(sdk);
           } catch (error) {
-            if (error.confirmed) { modelCheckPending.delete(modelId); try { sessionStorage.removeItem(pendingKey); } catch { /* optional */ } modelMessage(String(error.message || error), "error"); }
+            if (error.confirmed) { modelCheckPending.delete(modelId); try { sessionStorage.removeItem(pendingKey); } catch { /* optional */ } checkFeedback(view,scope,String(error.message || error), "error"); }
             else unknown();
           }
           finally { setModelBusy(false); }
@@ -610,6 +748,7 @@ const copy = locale === "zh" ? {
           const select = element("button", "sdk-update-button", modelActionText); select.type = "button";
           select.disabled = checkBlocked(model) || !compatibleView(model);
           select.addEventListener("click", async () => { if (modelBusy || modelBlocker(view, model, payload) || checkBlocked(model) || !compatibleView(model)) return; setModelBusy(true);
+            feedback(view,"save",copy.settingModel);
             try { await saveModelSetting(sdk, payload, model); modelMessage(copy.modelSet, "success"); }
             catch (error) { modelMessage(String(error.message || error), "error"); }
             finally { setModelBusy(false); }
@@ -618,6 +757,7 @@ const copy = locale === "zh" ? {
         const controls = [[check, () => ""]];
         const save = actions.querySelector(".sdk-update-button");
         if (save) controls.push([save, () => compatibleView(model) ? "" : copy.modelCheckRequired]);
+        selectScope(view,checkScope(sdk, model.model_id));
         row.append(actions);
         bindModelControls(view,row,model,payload,controls);
         list.replaceChildren(row); modelFooter(sdk, picker, actions);
@@ -731,11 +871,7 @@ const copy = locale === "zh" ? {
     const statusText = payload.catalog_status === "ready" ? `${payload.items?.length || 0} · ${checkedTime(payload.captured_at)}` : payload.catalog_status === "incomplete" ? copy.catalogIncomplete : payload.catalog_status === "stale" ? copy.catalogStale : payload.catalog_status === "failed" ? copy.catalogFailed : copy.catalogNotLoaded;
     if (!navigationEnabled || payload.catalog_status !== "ready") headingText.append(element("p", "", statusText));
     const refresh = element("button", "secondary-button", copy.refreshModels); refresh.type = "button";
-    refresh.addEventListener("click", async () => {
-      refresh.disabled = true; refresh.textContent = copy.refreshingModels;
-      try { const updated = await request(`${apiBase}/api/system/sdk-runtimes/${encodeURIComponent(sdk.provider_id)}/models/refresh`, { method: "POST" }); if (!navigationEnabled) renderModels(sdk, section, updated); await refreshSavedForm(sdk); }
-      catch (error) { modelMessage(String(error.message || error), "error"); refresh.disabled = false; refresh.textContent = copy.refreshModels; }
-    });
+    setupRefresh(heading, refresh);
     modelHeading(headingText, refresh); heading.append(headingText, refresh); section.append(heading);
     const { field: pickerField, picker } = modelPicker(sdk, payload); section.append(pickerField);
     const list = element("div", "sdk-model-list");
@@ -804,11 +940,11 @@ const copy = locale === "zh" ? {
         effortSelect.addEventListener("change", () => { save.disabled = !effortSelect.value || !checkedEfforts.has(effortSelect.value) || checkBlocked(model); });
         save.addEventListener("click", async () => {
           if (modelBusy || modelBlocker(view, model, payload) || !checkedEfforts.has(effortSelect.value)) return;
-          setModelBusy(true); save.disabled = true; save.textContent = copy.checkingModel;
+          setModelBusy(true); feedback(view,"effort",copy.settingModel);
           try {
             await saveModelSetting(sdk, payload, model, effortSelect.value);
-            modelMessage(copy.reasoningSavedDone, "success");
-          } catch (error) { modelMessage(String(error.message || error), "error"); }
+            modelMessage(copy.reasoningSavedDone, "success","effort");
+          } catch (error) { modelMessage(String(error.message || error), "error","effort"); }
           finally { setModelBusy(false); save.textContent = copy.saveReasoning; }
         });
         actions.append(save);
@@ -819,11 +955,14 @@ const copy = locale === "zh" ? {
         controls.push([check, () => effortSelect.value && !effortSelect.disabled ? "" : copy.reasoningUnavailable]);
         const updateCheck = () => {
           check.disabled = !effortSelect.value || effortSelect.disabled || checkBlocked(model);
+          selectScope(view,checkScope(sdk,model.model_id,effortSelect.value));
           if (!navigationEnabled || checkBlocked(model)) return;
           const status = badges.querySelector(".sdk-status");
           const verified = checkedEfforts.has(effortSelect.value);
           status.className = "sdk-status " + (verified ? "status-ready" : "status-pending");
-          status.textContent = verified ? copy.modelCompatible : copy.modelCheckRequired;
+          status.textContent = verified ? copy.modelCompatible :
+            effortSelect.value === model.reasoning_effort && model.check_status === "runtime_model_probe_timeout"
+              ? state.text : copy.modelCheckRequired;
           if (verified) status.prepend(icon("good"));
         };
         refreshEffort = updateCheck;
@@ -834,8 +973,10 @@ const copy = locale === "zh" ? {
           const key = `sapba.codex.model-check.${model.model_id}.${testedEffort}`;
           let pending = codexCheckPending.has(key);
           try { pending ||= sessionStorage.getItem(key) === "unknown"; } catch { /* optional */ }
+          const scope = checkScope(sdk,model.model_id,testedEffort);
+          checkFeedback(view,scope,pending ? uiText("正在核对原检查结果…","Reading the original result…") : copy.checkingModel,"progress");
           setModelBusy(true);
-          const unknown = () => modelMessage(locale === "zh" ? "检查结果尚未确认。只读取状态，不自动重发；现有接口无法确认原作业时请先核对。" : "Check outcome unconfirmed. Read status only; do not redispatch when the existing API cannot identify the original job.", "error");
+          const unknown = () => checkFeedback(view,scope,locale === "zh" ? "检查结果尚未确认。只读取状态，不自动重发；现有接口无法确认原作业时请先核对。" : "Check outcome unconfirmed. Read status only; do not redispatch when the existing API cannot identify the original job.", "error");
           if (pending) {
             try { await request(`${apiBase}/api/system/sdk-runtimes/${encodeURIComponent(sdk.provider_id)}/models`); } catch { /* retain uncertainty */ }
             unknown(); setModelBusy(false); return;
@@ -845,15 +986,18 @@ const copy = locale === "zh" ? {
           const clearPending = () => { codexCheckPending.delete(key); try { sessionStorage.removeItem(key); } catch { /* optional */ } };
           try {
             const result = await request(`${apiBase}/api/system/sdk-runtimes/${encodeURIComponent(sdk.provider_id)}/models/check`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model_id: model.model_id, reasoning_effort: effortSelect.value }) });
-            if (!result.check) { unknown(); return; }
+            if (!validCheck(result,"codex",model.model_id,testedEffort)) { unknown(); return; }
             clearPending();
             if (result.check.compatible) checkedEfforts.add(testedEffort);
             else checkedEfforts.delete(testedEffort);
             if (view) view.effortProof = result.check.compatible && testedEffort !== model.reasoning_effort ? {key:proofKey,value:testedEffort} : null;
+            const timedOut = result.check.status === "runtime_model_probe_timeout";
+            const message = timedOut ? probeTimeoutText(result.check) : result.check.compatible
+              ? copy.modelCompatible : copy.blockerLabels?.[result.check.status] || copy.modelIncompatible;
+            checkFeedback(view,scope,`${effortLabel(testedEffort)} · ${message}`, timedOut ? "pending" : result.check.compatible ? "success" : "error");
             if (navigationEnabled || testedEffort === model.reasoning_effort) await refreshSavedForm(sdk);
-            modelMessage(`${effortLabel(testedEffort)} · ${result.check.compatible ? copy.modelCompatible : (copy.blockerLabels?.[result.check.status] || copy.modelIncompatible)}`, result.check.compatible ? "success" : "error");
           } catch (error) {
-            if (error.confirmed) { clearPending(); modelMessage(String(error.message || error), "error"); }
+            if (error.confirmed) { clearPending(); checkFeedback(view,scope,String(error.message || error), "error"); }
             else unknown();
           } finally {
             setModelBusy(false);
@@ -866,10 +1010,14 @@ const copy = locale === "zh" ? {
       }
       if (model.selectable && !model.selected && payload.model_catalog_complete && compatibleView(model)) {
         const select = element("button", "sdk-update-button", modelActionText); select.type = "button";
-        effortSelect.addEventListener("change", () => { select.disabled = effortSelect.value !== model.reasoning_effort; });
-        controls.push([select, () => effortSelect.value !== model.reasoning_effort ? uiText("请先核对并保存推理强度。","Check and save reasoning effort first.") : ""]);
+        const selectBlocker = () => effortSelect.value !== model.reasoning_effort
+          ? uiText("请先核对并保存推理强度。","Check and save reasoning effort first.")
+          : checkedEfforts.has(effortSelect.value) ? "" : copy.modelCheckRequired;
+        effortSelect.addEventListener("change", () => { select.disabled = Boolean(selectBlocker()); });
+        controls.push([select, selectBlocker]);
         select.addEventListener("click", async () => {
-          if (modelBusy || modelBlocker(view, model, payload) || effortSelect.value !== model.reasoning_effort) return;
+          if (modelBusy || modelBlocker(view, model, payload) || selectBlocker()) return;
+          feedback(view,"save",copy.settingModel);
           setModelBusy(true); select.disabled = true; select.textContent = copy.settingModel;
           try { await saveModelSetting(sdk, payload, model); modelMessage(copy.modelSet, "success"); }
           catch (error) { modelMessage(String(error.message || error), "error"); }
@@ -879,6 +1027,7 @@ const copy = locale === "zh" ? {
       }
       row.append(actions);
       if (navigationEnabled && effortSelect.value !== effortSelect.dataset.saved) refreshEffort?.();
+      selectScope(view,checkScope(sdk,model.model_id,effortSelect.value));
       bindModelControls(view,row,model,payload,controls);
       list.append(row); modelFooter(sdk, picker, actions);
     };
@@ -942,6 +1091,40 @@ const copy = locale === "zh" ? {
     && auth?.status === "not_checked" && auth?.last_successful_check
     && auth?.authentication_context_status === "check_required" ? "verification_pending" : auth?.status;
   const authenticationSyncPending = auth => ["queued", "checking", "deferred"].includes(auth?.authentication_sync?.status);
+  // During a shared-cache check the server deliberately withholds the identity.
+  // Keep the previous comparison baseline, never its authority or visible account.
+  const maskedForVerification = sdk => sdk.provider_id === "workbuddy" && sdk.authentication?.identity == null
+    && sdk.authentication?.authenticated !== true && authenticationDisplayState(sdk.provider_id,sdk.authentication) === "verification_pending";
+  // Display continuity is stricter than merging a partial projection: two
+  // missing identifiers never establish that a previous identity still applies.
+  const accountPresentation = (sdk, stopped=false) => {
+    const auth = sdk.authentication;
+    const status = authenticationDisplayState(sdk.provider_id, auth);
+    const pending = Boolean(auth?.display_only || unconfirmed(sdk) || status === "verification_pending");
+    const unavailable = accountLost(auth);
+    if (!pending || unavailable || status === "verification_pending" || authenticationSyncPending(auth)) {
+      return {pending, label:authenticationCopy[status] ||
+        (sdk.authenticated === true ? authenticationCopy.authenticated : authenticationCopy.not_checked),
+        identity:!unavailable && auth?.authenticated === true ? auth.identity : null};
+    }
+    const prior = runtimeViews.get(sdk.provider_id)?.boundSDK;
+    const same = (a,b) => a != null && a !== "" && a === b;
+    const retained = auth?.authenticated === true && auth.status === "authenticated"
+      && prior?.authentication?.authenticated === true && same(auth.identity,prior.authentication.identity)
+      && same(auth.revision,prior.authentication.revision)
+      && same(sdk.environment_digest,prior.environment_digest)
+      && ((sdk.provider_id === "codex" && !sdk.service_site_digest && !prior.service_site_digest)
+        || same(sdk.service_site_digest,prior.service_site_digest))
+      && !sdk.display_status?.stale && !auth.failure_code
+      && (!unconfirmed(prior) || auth.verification_pending === true);
+    const reading = !stopped && readPending(sdk);
+    const label = retained ? (reading ? uiText("上次已认证 · 正在核对","Previously signed in · Verifying")
+      : uiText("上次已认证 · 待核对","Previously signed in · Unconfirmed"))
+      : reading ? uiText("正在读取账号状态","Reading account status")
+      : accountReadPending(sdk) ? uiText("暂时无法读取账号","Account temporarily unavailable")
+      : uiText("认证待核对","Verification pending");
+    return {pending, label, identity:retained ? auth.identity : null};
+  };
   const sitePending = new Map();
   const authenticationErrors = Object.fromEntries([
     ["sdk_maintenance_active", "正在维护此 SDK，请等待维护结束后再操作。", "This SDK is under maintenance. Wait for it to finish before continuing."],
@@ -964,6 +1147,7 @@ const copy = locale === "zh" ? {
     ["runtime_authentication_busy", "请先结束活动任务，再调整账号。", "Finish active tasks before changing accounts."],
     ["runtime_authentication_operation_active", "认证操作正在进行，请稍后重试。", "An authentication operation is active."],
     ["runtime_authentication_check_required", "请先刷新认证，确认当前登录有效。", "Refresh authentication before using this Runtime."],
+    ["runtime_authentication_service_unavailable", "认证服务暂不可用，请稍后重新读取账号状态。", "Authentication service unavailable. Read account status again later."],
     ["runtime_authentication_binding_changed", "账号已变化，原会话不能自动换账号；请创建新会话。", "The account changed. Start a new session; the old session cannot switch silently."],
     ["runtime_authentication_install_required", "请先安装已验证的 SDK 环境。", "Install the verified SDK environment first."],
     ["runtime_authentication_action_unavailable", "此 SDK 尚未实现该认证操作。", "This SDK does not implement this authentication action."],
@@ -1030,12 +1214,16 @@ const copy = locale === "zh" ? {
     };
     section.updateSite = (next, auth) => { sdk = next; authentication = auth; refreshSave(); };
     refreshSave(); select.addEventListener("change", refreshSave);
+    placeFeedback(runtimeViews.get(sdk.provider_id),"site",wrapper);
     const submit = async (body) => {
+      const owner = runtimeViews.get(sdk.provider_id);
+      feedback(owner,"site",uiText("正在保存站点…","Saving site…"));
       sitePending.set("workbuddy", body); try { sessionStorage.setItem(key, JSON.stringify(body)); } catch { /* optional */ }
       for (const control of section.closest(".sdk-card")?.querySelectorAll("button, select, input") || []) control.disabled = true;
       try {
         await authRequest(`${apiBase}/api/system/sdk-runtimes/workbuddy/service-site`, {method: "PUT", headers: {"Content-Type": "application/json", "X-SAPBA-Action": "runtime-authentication"}, body: JSON.stringify(body)});
         sitePending.delete("workbuddy"); try { sessionStorage.removeItem(key); } catch { /* optional */ }
+        feedback(owner,"site",uiText("站点已保存","Site saved"),"success");
         await refreshSavedForm(sdk,{resetAccount:true});
       } catch (error) {
         if (error.confirmed) { sitePending.delete("workbuddy"); try { sessionStorage.removeItem(key); } catch { /* optional */ } }
@@ -1045,7 +1233,7 @@ const copy = locale === "zh" ? {
             retry.addEventListener("click", async () => { retry.disabled = true; await submit(body); }); wrapper.append(retry);
           }
         }
-        showMessage(String(error.message || error), "error");
+        feedback(owner,"site",error.confirmed ? String(error.message || error) : text.uncertain,"error");
       }
     };
     save.addEventListener("click", async () => {
@@ -1081,18 +1269,20 @@ const copy = locale === "zh" ? {
       element("dt", "", text.source), element("dd", "", authentication.source === "official_cli" ? (locale === "zh" ? "官方 CLI 共享缓存" : "Official CLI shared cache") : authentication.source === "external_configuration" ? (locale === "zh" ? "外部 SDK 认证配置" : "External SDK authentication configuration") : text.unknown),
       element("dt", "", text.checked), element("dd", "", checkedTime(authentication.checked_at)));
     section.append(facts);
-    const paintAuth = () => {
+    const paintAuth = (stopped=false) => {
       if (!navigationEnabled) return;
-      const status = facts.querySelector("dd");
-      if (authentication.display_only) status.textContent = uiText("待核对", "Verification pending");
-      else if (authentication.authenticated === true) status.prepend(icon("good"));
+      const display = accountPresentation(sdk, stopped);
+      const [status, identity] = facts.querySelectorAll("dd");
+      status.textContent = display.label;
+      identity.textContent = display.identity || (display.pending || accountLost(authentication) ? "—" : text.unknown);
+      if (!display.pending && authentication.authenticated === true) status.prepend(icon("good"));
     };
     paintAuth();
     const savedAuthenticationNote = element("p", "sdk-update-note", locale === "zh"
       ? "上次确认的认证记录；完整状态核对中，尚未确认不等于未登录。"
       : "Last confirmed authentication record; full status check pending. Unconfirmed does not mean signed out.");
-    savedAuthenticationNote.hidden = !authentication.display_only; section.append(savedAuthenticationNote);
-    section.onReadStopped = () => { savedAuthenticationNote.hidden = true; };
+    savedAuthenticationNote.hidden = navigationEnabled || !authentication.display_only; section.append(savedAuthenticationNote);
+    section.onReadStopped = () => { savedAuthenticationNote.hidden = true; paintAuth(true); };
     const authDetails = element("details", "settings-auth-details"); authDetails.append(element("summary", "", locale === "zh" ? "认证详情" : "Authentication details"), extraFacts, element("small", "sdk-update-note", text.quota), element("p", "sdk-update-note", text.note), element("p", "sdk-update-note", text.shared));
     const failureNote = element("p", "sdk-error"), capabilityNote = element("p", "sdk-update-note"), blockerNote = element("p", "sdk-update-note", text.blocked);
     const updateAuthenticationNotes = () => {
@@ -1107,19 +1297,34 @@ const copy = locale === "zh" ? {
     };
     const syncNote = element("p", "sdk-update-note"); syncNote.setAttribute("role", "status"); section.append(syncNote);
     let syncPolls = 0;
-    const scheduleAuthenticationSync = () => {
+    const scheduleAuthenticationSync = (immediate = false) => {
+      if (section.resumeSync !== scheduleAuthenticationSync) return;
       clearTimeout(authenticationSyncTimers.get(provider));
-      const pending = provider === "workbuddy" && authenticationSyncPending(authentication);
+      const pending = provider === "workbuddy" && !owner?.stale && authenticationSyncPending(authentication);
       syncNote.hidden = !pending;
+      const account = owner?.feedback?.account;
+      if (account && !account.hidden && account.dataset.tone==="success" &&
+          (pending || authentication.display_only || authentication.authenticated!==true)) feedback(owner,"account","");
+      if (owner) {
+        owner.syncError = "";
+        owner.syncWaiting = pending;
+        owner.modelSection.updateGates?.();
+      }
+      syncNote.dataset.working = String(pending);
       syncNote.textContent = authentication.authentication_sync?.status === "deferred"
         ? (locale === "zh" ? "等待活动任务或清理结束后自动核对；尚未确认前不会放行。" : "Verification will resume after active work and cleanup; execution remains blocked.")
         : (locale === "zh" ? "正在自动核对共享登录缓存，无需重新登录；尚未确认前不会放行。" : "Automatically verifying the shared sign-in cache; no new sign-in is needed. Execution remains blocked.");
-      if (!pending || document.hidden || !section.isConnected) return;
+      const active = () => !document.hidden && section.isConnected && section.resumeSync === scheduleAuthenticationSync
+        && !owner?.stale && viewedSection === "runtime" && !sdkHidden(provider);
+      if (!pending || !active()) return;
+      const observed = authentication;
       authenticationSyncTimers.set(provider, setTimeout(async () => {
-        if (document.hidden || !section.isConnected) return;
+        if (!active() || authentication !== observed) return;
         try {
           const result = await authRequest(base);
+          if (!active() || authentication !== observed) return;
           const next = result.authentication;
+          if (!next || !agrees(result.provider_id,provider)) throw new Error("authentication_unconfirmed");
           if (next?.revision !== authentication.revision || next?.service_site_digest !== authentication.service_site_digest) {
             await afterRuntimeChange(provider); return;
           }
@@ -1129,13 +1334,22 @@ const copy = locale === "zh" ? {
             await afterRuntimeChange(provider);
           }
         } catch {
+          if (!active() || authentication !== observed) return;
+          syncNote.dataset.working = "false";
           syncNote.hidden = false;
           syncNote.textContent = locale === "zh" ? "自动核对状态读取失败；上次信息已保留，可重新读取状态。" : "Verification status could not be read; previous information is retained. Read status again.";
+          if (owner) { owner.syncError = syncNote.textContent; owner.modelSection.updateGates?.(); }
         }
-      }, ++syncPolls < 6 ? 2000 : syncPolls < 18 ? 5000 : 15000));
+      }, immediate ? 0 : ++syncPolls < 6 ? 2000 : syncPolls < 18 ? 5000 : 15000));
     };
+    section.resumeSync = scheduleAuthenticationSync;
     updateAuthenticationNotes(); section.append(failureNote, capabilityNote, blockerNote);
     const actions = element("div", "plugin-card-actions sdk-authentication-actions"); section.append(actions);
+    const owner = runtimeViews.get(provider);
+    // A temporary placeholder can update the labels, but not the action set
+    // we compare with when the account becomes available again.
+    if (owner) owner.cachedAuthentication = authentication;
+    placeFeedback(owner,"account",section);
     const progress = element("div", "sdk-authentication-progress"); progress.setAttribute("role", "status"); section.append(progress);
     const links = element("div", "sdk-authentication-links");
     for (const [url, label] of [[authentication.account_url, text.account], [authentication.configuration_url, text.config]]) {
@@ -1146,8 +1360,16 @@ const copy = locale === "zh" ? {
     const showOperation = (operation) => {
       activity(section, authenticationActive(operation) ? (locale === "zh" ? "操作进行中" : "Operation in progress") : operation.failure_code ? (locale === "zh" ? "需处理" : "Needs attention") : "");
       clearTimeout(authenticationTimers.get(provider));
-      progress.replaceChildren(element("p", "", text[operation.status] || operation.status));
+      const inlineResult = navigationEnabled && owner?.submittedAuth === operation.operation_id
+        && !authenticationActive(operation) && !operation.failure_code;
+      progress.replaceChildren();
+      if (!inlineResult) progress.append(element("p", "", text[operation.status] || operation.status));
       if (navigationEnabled) progress.hidden = operation.status === "completed" && !operation.failure_code;
+      progress.dataset.working = String(authenticationActive(operation));
+      if (owner?.submittedAuth === operation.operation_id) {
+        feedback(owner,"account",authenticationActive(operation) || operation.failure_code ? "" : text[operation.status] || operation.status,
+          operation.status === "completed" ? "success" : "error");
+      }
       if (operation.failure_code) progress.append(element("p", "sdk-error", authenticationErrors[operation.failure_code] || blockerText(operation.failure_code)));
       if (operation.status === "waiting_authentication" && operation.auth_url?.startsWith("https://")) {
         const link = element("a", "secondary-button", text.link); link.href = operation.auth_url; link.target = "_blank"; link.rel = "noopener noreferrer";
@@ -1155,7 +1377,7 @@ const copy = locale === "zh" ? {
       }
       if (authenticationActive(operation) && operation.status !== "cleanup_pending") {
         const cancel = element("button", "secondary-button", text.cancel); cancel.type = "button";
-        cancel.addEventListener("click", async () => { cancel.disabled = true; try { const result = await authRequest(`${base}/operations/${operation.operation_id}/cancel`, {method: "POST", headers}); showOperation(result.operation); if (!authenticationActive(result.operation)) await afterRuntimeChange(provider,{resetAccount:true}); } catch { showMessage(text.uncertain, "error"); cancel.disabled = false; } });
+        cancel.addEventListener("click", async () => { cancel.disabled = true; try { const result = await authRequest(`${base}/operations/${operation.operation_id}/cancel`, {method: "POST", headers}); showOperation(result.operation); if (!authenticationActive(result.operation)) await afterRuntimeChange(provider,{resetAccount:true}); } catch { feedback(owner,"account",text.uncertain, "error"); cancel.disabled = false; } });
         progress.append(cancel);
         if (++polling <= 220) authenticationTimers.set(provider, setTimeout(async () => {
           try { const result = await authRequest(`${base}/operations/${operation.operation_id}`); showOperation(result.operation); if (!authenticationActive(result.operation)) await afterRuntimeChange(provider,{resetAccount:true}); }
@@ -1164,6 +1386,7 @@ const copy = locale === "zh" ? {
       }
     };
     const submit = async (body) => {
+      feedback(owner,"account",uiText("正在提交账号操作…","Submitting account action…"));
       activity(section, locale === "zh" ? "操作进行中" : "Operation in progress");
       authenticationPending.set(provider, body); try { sessionStorage.setItem(pendingKey, JSON.stringify(body)); } catch { /* memory-only fallback */ }
       for (const button of actions.querySelectorAll("button")) button.disabled = true;
@@ -1172,13 +1395,14 @@ const copy = locale === "zh" ? {
       try {
         const result = await authRequest(`${base}/operations`, {method: "POST", headers, body: JSON.stringify(body)});
         authenticationPending.delete(provider); try { sessionStorage.removeItem(pendingKey); } catch { /* optional */ }
+        if (owner) owner.submittedAuth = result.operation.operation_id;
         showOperation(result.operation);
         if (!authenticationActive(result.operation)) await afterRuntimeChange(provider,{resetAccount:true});
       } catch (error) {
         if (error.confirmed) {
           authenticationPending.delete(provider); try { sessionStorage.removeItem(pendingKey); } catch { /* optional */ }
-          await afterRuntimeChange(provider,{resetAccount:true}); showMessage(String(error.message || error), "error");
-        } else { progress.append(element("p", "sdk-error", text.uncertain)); addRetry(); }
+          await afterRuntimeChange(provider,{resetAccount:true}); feedback(owner,"account",String(error.message || error), "error");
+        } else { feedback(owner,"account",text.uncertain,"error"); addRetry(); }
       }
     };
     const addRetry = () => {
@@ -1199,10 +1423,17 @@ const copy = locale === "zh" ? {
           const owner = runtimeViews.get(provider);
           if (owner) {owner.authChecking=true; owner.modelSection.updateGates?.();}
           try {
-            await authRequest(`${base}/check`, {method: "POST", headers}, 45000);
+            feedback(owner,"account",uiText("正在核对账号…","Verifying account…"));
+            const result = await authRequest(`${base}/check`, {method: "POST", headers}, 45000);
+            const auth = result.authentication;
+            if (!agrees(result.provider_id,provider)) throw new Error(text.uncertain);
+            feedback(owner,"account",auth?.authenticated === true && !authenticationSyncPending(auth)
+              ? uiText("账号已核对","Account verified")
+              : auth?.failure_code ? blockerText(auth.failure_code) : uiText("已请求刷新，账号状态待核对。","Refresh requested. Account not confirmed yet."),
+              auth?.failure_code ? "error" : auth?.authenticated === true && !authenticationSyncPending(auth) ? "success":"pending");
             await afterRuntimeChange(provider);
           } catch (error) {
-            showMessage(String(error.message || error), "error");
+            feedback(owner,"account",String(error.message || error), "error");
           } finally {
             const view = runtimeViews.get(provider);
             if (view) {view.authChecking=false; view.modelSection.updateGates?.();}
@@ -1223,13 +1454,14 @@ const copy = locale === "zh" ? {
     section.updateAuthenticationSummary = (nextSDK, nextAuthentication) => {
       // Same-binding refresh: update facts/actions only, preserving site inputs,
       // focus and expansion state. Changed bindings use the existing form guard.
-      authentication = nextAuthentication; sdk = nextSDK;
+      authentication = nextAuthentication; sdk = {...nextSDK, authentication};
       section.updateSite?.(sdk, authentication);
       const values = facts.querySelectorAll("dd");
       values[0].textContent = text[authenticationDisplayState(provider, authentication)] || text.not_checked;
       values[1].textContent = authentication.identity || text.unknown;
+      extraFacts.querySelectorAll("dd")[2].textContent = checkedTime(authentication.checked_at);
       paintAuth();
-      savedAuthenticationNote.hidden = !authentication.display_only;
+      savedAuthenticationNote.hidden = navigationEnabled || !authentication.display_only;
       updateAuthenticationNotes();
       scheduleAuthenticationSync();
       const nowActive = authenticationActive(authentication.operation);
@@ -1247,7 +1479,7 @@ const copy = locale === "zh" ? {
   const runtimeViews = new Map();
   let listedProviders = new Set();
   let latestDefault = null;
-  const bindingSignature = sdk => JSON.stringify([sdk.runtime_configuration_revision, sdk.default_model_id, sdk.service_site_digest, sdk.authentication?.authentication_revision, sdk.authentication?.revision, sdk.authentication?.identity, sdk.environment_digest]);
+  const bindingSignature = (sdk, omitIdentity=false) => JSON.stringify([sdk.runtime_configuration_revision, sdk.default_model_id, sdk.service_site_digest, sdk.authentication?.authentication_revision, sdk.authentication?.revision, omitIdentity ? null : sdk.authentication?.identity, sdk.environment_digest]);
   const formSignature = sdk => sdk.display_status ? bindingSignature(sdk)
     : JSON.stringify([bindingSignature(sdk), sdk.authenticated, sdk.authentication?.status, sdk.authentication?.capabilities, sdk.authentication?.blockers, sdk.authentication?.failure_code, sdk.service_site_switch_allowed, sdk.service_site_external_configuration]);
   const organizeView = (view) => {
@@ -1256,10 +1488,8 @@ const copy = locale === "zh" ? {
     if (!navigationEnabled) return;
     const {card, maintenance, mainActions, maintenanceActions, modelSection, accountSection} = view;
     const auth = view.sdk.authentication;
-    const status = authenticationDisplayState(view.sdk.provider_id, auth);
-    const pending = auth?.display_only || view.sdk.status_refresh?.stale || status === "verification_pending";
-    card.dataset.login = pending ? uiText("认证待核对", "Verification pending") : authenticationCopy[status] ||
-      (view.sdk.authenticated === true ? authenticationCopy.authenticated : authenticationCopy.not_checked);
+    const {pending,label} = accountPresentation(view.sdk,Boolean(view.readFailure));
+    card.dataset.login = label;
     card.dataset.authenticated = String(!pending && (auth?.authenticated ?? view.sdk.authenticated) === true);
     const unavailable = view.sdk.provider_implemented === false || view.sdk.platform_supported === false;
     card.querySelector('.settings-overview').hidden = unavailable;
@@ -1694,6 +1924,7 @@ const copy = locale === "zh" ? {
     controls.recoveryReason.textContent = !reason ? "" : (sdk.provider_id==="workbuddy" && workbuddyRecoveryReason(reason)) || `${maintenanceCopy.recoveryBlocked} ${updatePhaseMessage({status:"failed",error:{code:reason}})}${/^[a-z][a-z0-9_]{1,127}$/.test(reason) ? ` (${reason})` : ""}`;
     if (view.sdk.update_status?.status === "completed" && view.sdk.update_status.phase === "restart_pending") controls.note.textContent += ` · ${copy.restart}`;
     controls.status.textContent = state?.message || (sdk.version_check?.status === "failed" ? copy.failedState : "");
+    controls.status.dataset.working = String(state?.status === "running" && state.kind !== "update");
     controls.status.className = ["unknown","needs_review","cleanup_pending","failed"].includes(state?.status) || sdk.version_check?.status === "failed" ? "sdk-error" : "sdk-update-note";
     const failure = state?.code ? state : sdk.version_check?.error;
     controls.error.hidden = !failure?.code;
@@ -1811,7 +2042,7 @@ const copy = locale === "zh" ? {
     controls.reread.addEventListener("click", () => requestDisplayRead(sdk.provider_id));
     controls.status.setAttribute("role", "status"); controls.status.setAttribute("aria-live", "polite");
     controls.error.append(element("summary", "", locale === "zh" ? "失败诊断" : "Failure diagnostics"), controls.errorCode, controls.errorPhase);
-    section.append(versions, controls.time, actions, controls.note, controls.recoveryReason, controls.status, controls.error, controls.reread); section.controls = controls;
+    section.append(versions, controls.time, actions, controls.status, controls.note, controls.recoveryReason, controls.error, controls.reread); section.controls = controls;
     return section;
   };
   const renderRuntime = (sdk) => {
@@ -1844,10 +2075,10 @@ const copy = locale === "zh" ? {
       const actions = element("footer", "plugin-card-actions sdk-card-actions");
       if (sdk.enabled === true) {
         const disable = element("button", "danger-outline-button", copy.disable); disable.type = "button";
-        disable.addEventListener("click", async () => { const confirmation = window.prompt(`${copy.confirmDisable}\n${sdk.provider_id}`); if (confirmation !== sdk.provider_id) return; disable.disabled = true; disable.textContent = copy.disabling; try { const payload = await request(`${apiBase}/api/system/sdk-runtimes/${encodeURIComponent(sdk.provider_id)}/disable`, { method: "POST", headers: { "Content-Type": "application/json", "X-SAPBA-Action": "runtime-disable" }, body: JSON.stringify({ confirm_provider_id: confirmation }) }); applyRuntimeResult(payload); showMessage(copy.disabledDone, "success"); await afterRuntimeChange(sdk.provider_id,{enabled:payload.item?.enabled}); } catch (error) { showMessage(String(error.message || error), "error"); disable.disabled = false; } }); actions.append(disable);
+        disable.addEventListener("click", async () => { const confirmation = window.prompt(`${copy.confirmDisable}\n${sdk.provider_id}`); if (confirmation !== sdk.provider_id) return; disable.disabled = true; disable.textContent = copy.disabling; const owner = runtimeViews.get(sdk.provider_id); feedback(owner,"runtime",copy.disabling); try { const payload = await request(`${apiBase}/api/system/sdk-runtimes/${encodeURIComponent(sdk.provider_id)}/disable`, { method: "POST", headers: { "Content-Type": "application/json", "X-SAPBA-Action": "runtime-disable" }, body: JSON.stringify({ confirm_provider_id: confirmation }) }); applyRuntimeResult(payload,sdk.provider_id,false); feedback(owner,"runtime",copy.disabledDone, "success"); await afterRuntimeChange(sdk.provider_id,{enabled:payload.item?.enabled}); } catch (error) { feedback(owner,"runtime",String(error.message || error), "error"); disable.disabled = false; disable.textContent = copy.disable; } }); actions.append(disable);
       } else {
         const enable = element("button", "secondary-button", copy.enable); enable.type = "button"; enable.disabled = sdk.enabled == null || !sdk.can_enable;
-        enable.addEventListener("click", async () => { enable.disabled = true; enable.textContent = copy.enabling; try { const payload = await request(`${apiBase}/api/system/sdk-runtimes/${encodeURIComponent(sdk.provider_id)}/enable`, { method: "POST" }); applyRuntimeResult(payload); showMessage(copy.enabledDone, "success"); await afterRuntimeChange(sdk.provider_id,{enabled:payload.item?.enabled}); } catch (error) { showMessage(String(error.message || error), "error"); enable.disabled = false; } }); actions.append(enable);
+        enable.addEventListener("click", async () => { enable.disabled = true; enable.textContent = copy.enabling; const owner = runtimeViews.get(sdk.provider_id); feedback(owner,"runtime",copy.enabling); try { const payload = await request(`${apiBase}/api/system/sdk-runtimes/${encodeURIComponent(sdk.provider_id)}/enable`, { method: "POST" }); applyRuntimeResult(payload,sdk.provider_id,true); feedback(owner,"runtime",copy.enabledDone, "success"); await afterRuntimeChange(sdk.provider_id,{enabled:payload.item?.enabled}); } catch (error) { feedback(owner,"runtime",String(error.message || error), "error"); enable.disabled = false; enable.textContent = copy.enable; } }); actions.append(enable);
       }
       if (sdk.selectable && !sdk.selected) {
         const select = element("button", "secondary-button", navigationEnabled ? uiText("设为默认", "Set default") : copy.select);
@@ -1858,16 +2089,18 @@ const copy = locale === "zh" ? {
           if (view?.dirty || view?.stale || view?.card.dataset.busy === "true" || !view?.sdk.selectable) return;
           if (!window.confirm(`${localized(sdk.name) || sdk.provider_id} · ${view.sdk.default_model_id || copy.notChecked}\n${copy.switchConfirm}`)) return;
           view.switching = true; select.disabled = true; select.textContent = copy.selecting;
+          feedback(view,"runtime",copy.selecting);
           try {
             const receipt = await request(`${apiBase}/api/system/sdk-runtimes/default`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ provider_id: sdk.provider_id }) });
-            if (navigationEnabled && receipt.default_provider_id === sdk.provider_id) {
+            if (receipt.default_provider_id !== sdk.provider_id) throw new Error(uiText("默认项变更未确认，请重新读取。","Default change not confirmed. Read status again."));
+            if (navigationEnabled) {
               const items = [...runtimeViews.values()].filter(v => listedProviders.has(v.sdk.provider_id))
                 .map(v => ({...v.sdk, selected:v.sdk.provider_id === sdk.provider_id}));
               render(items, sdk.provider_id, true, true);
             }
             await afterRuntimeChange(sdk.provider_id);
-            showMessage(copy.switched, "success");
-          } catch (error) { showMessage(String(error.message || error), "error"); }
+            feedback(view,"runtime",copy.switched, "success");
+          } catch (error) { feedback(view,"runtime",String(error.message || error), "error"); }
           finally { view.switching = false; select.textContent = navigationEnabled ? uiText("设为默认", "Set default") : copy.select; select.disabled = false; }
         });
         actions.append(select);
@@ -1876,11 +2109,12 @@ const copy = locale === "zh" ? {
       return {runtimeSection, actions};
   };
   const maybeLoadAuthentication = (sdk, view) => {
-    if (sdk.provider_id !== "workbuddy" || !sdk.display_status || !sdk.authentication || view.stale
+    if ((!navigationEnabled && (sdk.provider_id !== "workbuddy" || !sdk.display_status))
+        || !sdk.authentication || typeof sdk.authentication !== "object" || view.stale
         || authenticationPending.has(sdk.provider_id) || sitePending.has(sdk.provider_id)) return;
     // The complete background projection already performs authentication.view().
     // A second GET would repeat installation, activity and context inspection.
-    const key = JSON.stringify([sdk.authentication,sdk.service_site_switch_allowed,sdk.service_site_external_configuration,sdk.service_site_migration_required,sdk.enabled]);
+    const key = JSON.stringify([sdk.authentication,sdk.service_site_switch_allowed,sdk.service_site_external_configuration,sdk.service_site_migration_required,sdk.enabled,readPending(sdk)]);
     if (view.authenticationKey === key || view.card.dataset.busy === "true") return;
     const old = view.cachedAuthentication;
     const sameAccount = old && old.authenticated === sdk.authentication.authenticated
@@ -1888,7 +2122,7 @@ const copy = locale === "zh" ? {
       && old.capabilities?.reason === sdk.authentication.capabilities?.reason;
     // Rendering saved operation progress synchronously notifies SDK navigation.
     // Publish the key first so its selection event cannot re-enter this update.
-    view.authenticationKey = key; view.cachedAuthentication = sdk.authentication;
+    view.authenticationKey = key;
     const siteDraft = navigationEnabled && view.dirty && [...view.accountSection.querySelectorAll("select[data-saved]")].some(c => c.value !== c.dataset.saved);
     if ((sameAccount || siteDraft || sdk.authentication.display_only) && view.accountSection.updateAuthenticationSummary)
       view.accountSection.updateAuthenticationSummary(sdk, sdk.authentication);
@@ -1944,6 +2178,11 @@ const copy = locale === "zh" ? {
         if (old.savedModel && unconfirmed(sdk)) sdk = {...sdk,default_model_id:old.savedModel};
         if (old.confirmedEnabled !== undefined && unconfirmed(sdk)) sdk = {...sdk,enabled:old.confirmedEnabled};
       }
+      if (navigationEnabled && supported(sdk) && unconfirmed(sdk) && !accountLost(sdk.authentication)
+          && !authenticationSyncPending(sdk.authentication) && !authenticationActive(sdk.authentication?.operation)) {
+        const auth = typeof sdk.authentication === "object" && sdk.authentication || {};
+        sdk = {...sdk, authentication:{...auth,display_only:true}};
+      }
       const state = stateFor(sdk);
       const parts = renderRuntime(sdk);
       if ((incremental || navigationEnabled) && old) {
@@ -1974,9 +2213,10 @@ const copy = locale === "zh" ? {
           const confirmed = !unconfirmed(sdk);
           const prior = old.boundSDK;
           const selfSave = old.savedModel && old.savedModel === sdk.default_model_id;
-          const contextChanged = !agrees(prior?.display_status?.instance_id,sdk.display_status?.instance_id)
+          const environmentChanged = !agrees(prior?.display_status?.instance_id,sdk.display_status?.instance_id)
             || !agrees(prior?.service_site_digest,sdk.service_site_digest)
-            || !agrees(prior?.environment_digest,sdk.environment_digest)
+            || !agrees(prior?.environment_digest,sdk.environment_digest);
+          const contextChanged = environmentChanged
             || !agrees(prior?.authentication?.identity,sdk.authentication?.identity)
             || !agrees(prior?.authentication?.revision,sdk.authentication?.revision)
             || !agrees(prior?.authentication?.authentication_revision,sdk.authentication?.authentication_revision);
@@ -1996,9 +2236,22 @@ const copy = locale === "zh" ? {
             && agrees(old.catalog?.display_status?.binding, sdk.display_status?.binding)
             && agrees(old.catalog?.service_site_digest, sdk.service_site_digest)
             && agrees(old.catalog?.environment_digest, sdk.environment_digest);
-          const changed = contextChanged || (!firstBinding && !selfSave && !ownRevision && old.binding !== bindingSignature(sdk));
-          if (confirmed && changed && old.dirty && (!old.resetAccount || old.modelDirty)) {
+          const cacheTransition = (maskedForVerification(sdk) || maskedForVerification(prior))
+            && sdk.authentication?.revision != null && bindingSignature(prior,true) === bindingSignature(sdk,true);
+          const changed = contextChanged || (!cacheTransition && !firstBinding && !selfSave && !ownRevision && old.binding !== bindingSignature(sdk));
+          if (contextChanged || accountLost(sdk.authentication) ||
+              (confirmed && !cacheTransition && sdk.authentication?.authentication_context_status === "check_required")) {
+            old.followCheck = null;
+            old.interruptedCheck = false;
+            feedback(old,"compatibility","");
+          }
+          // Losing the account blocks model changes, not explicit sign-in. A
+          // different site, installation or a new login still needs review.
+          const needsLogin = accountLost(sdk.authentication) && !environmentChanged
+            && prior.default_model_id === sdk.default_model_id;
+          if (confirmed && changed && !needsLogin && old.dirty && (!old.resetAccount || old.modelDirty)) {
             old.stale = true;
+            if (sdk.authentication) old.accountSection.updateAuthenticationSummary?.(sdk,sdk.authentication);
             old.accountSection.onReadStopped?.();
             old.modelSection.onReadStopped?.();
             for (const button of old.card.querySelectorAll("button,input,select")) button.disabled = true;
@@ -2009,7 +2262,7 @@ const copy = locale === "zh" ? {
               reload.addEventListener("click", () => { if (!window.confirm(locale === "zh" ? "放弃此 SDK 的未保存输入并读取当前配置？" : "Discard this SDK's unsaved input and read its current configuration?")) return; modelSelections.delete(sdk.provider_id); customModelIds.delete(sdk.provider_id); old.effortDraft=null; old.effortProof=null; refreshViewForms(old); old.actionSignature = null; requestDisplayRead(sdk.provider_id); }); warning.append(reload); old.card.prepend(warning); old.bindingWarning = warning;
             }
             old.bindingWarning.querySelector("button").disabled = false;
-          } else if (confirmed) {
+          } else if (confirmed && !(cacheTransition && maskedForVerification(sdk))) {
             if (changed && !old.dirty) {
               modelSelections.delete(sdk.provider_id);
               old.effortDraft = null; old.effortProof = null;
@@ -2036,7 +2289,6 @@ const copy = locale === "zh" ? {
       titleWrap.append(element("h2", "", localized(sdk.name) || sdk.sdk_id)); heading.append(titleWrap, badge);
       const versionSection = renderMaintenanceVersions(sdk);
       const accountSection = element("section", "sdk-settings-section sdk-authentication-section");
-      if (sdk.authentication) renderAuthentication(sdk, accountSection, sdk.authentication);
       const modelSection = element("section", "sdk-settings-section sdk-model-section");
       const maintenance = element("details", "settings-maintenance"); maintenance.append(element("summary", "", locale === "zh" ? "高级维护" : "Advanced maintenance"));
       const mainActions = element("div", "settings-main-actions"), maintenanceActions = element("div", "settings-maintenance-actions");
@@ -2078,6 +2330,7 @@ const copy = locale === "zh" ? {
           && !event.target.closest?.(".sdk-update-feedback-entry")) { event.preventDefault(); event.stopImmediatePropagation(); } }, true);
       }
       runtimeViews.set(sdk.provider_id, view);
+      if (sdk.authentication) renderAuthentication(sdk, accountSection, sdk.authentication);
       modelSection.append(element("h3", "", copy.modelCatalog), element("p", "sdk-update-note", locale === "zh" ? "正在读取已保存状态…" : "Loading saved status…"));
       maybeLoadModels(sdk, view);
       maybeLoadAuthentication(sdk, view);
@@ -2085,8 +2338,9 @@ const copy = locale === "zh" ? {
     }
     notifySettings();
   };
-  const applyRuntimeResult = (payload) => {
-    if (!payload.item) return;
+  const applyRuntimeResult = (payload, provider, enabled) => {
+    if (payload?.item?.provider_id !== provider || payload.item.enabled !== enabled)
+      throw new Error(uiText("运行状态变更未确认，请重新读取。","Runtime change not confirmed. Read status again."));
     stateGeneration++;
     const item = {...payload.item, status_refresh: navigationEnabled ? {status:"unknown",stale:true}
       : {status: "ready", stale: false, running: false, checked_at: new Date().toISOString()}};
@@ -2177,8 +2431,9 @@ const copy = locale === "zh" ? {
       view.reading = false;
       if (!active.finished) {
         view.needsRead = true;
-        view.readFailure = stoppedText();
+        view.readFailure = accountStoppedText(view);
         readNotice(provider, view.readFailure, true);
+        if (view.syncWaiting && !view.syncError) readNotice(provider);
       }
       if (view.readFailure) {
         if (view.blockers && unconfirmed(view.sdk)) {
@@ -2188,6 +2443,10 @@ const copy = locale === "zh" ? {
         }
         view.accountSection.onReadStopped?.();
         view.modelSection.onReadStopped?.();
+        if (navigationEnabled && readPending(view.sdk)) {
+          view.card.dataset.login = accountPresentation(view.sdk,true).label;
+          notifySettings();
+        }
       }
       view.modelSection.updateGates?.();
     }
@@ -2237,25 +2496,33 @@ const copy = locale === "zh" ? {
     const {signal} = active.controller;
     active.promise = new Promise(resolve => {active.resolve=resolve;});
     displayReads.set(provider,active);
-    const remaining = () => 10000 - (Date.now()-started);
     const view = runtimeViews.get(provider);
+    // A confirmed check can start a slower background qualification. Only
+    // follow an explicitly running job; an old/unknown snapshot alone is idle.
+    const following = view?.followCheck && view.followCheck === view.checkScope;
+    const remaining = () => (active.following ? 120000 : 10000) - (Date.now()-started);
     const current = () => displayReads.get(provider) === active;
     const finish = (message="") => {
       if (!current()) return;
       active.finished = true;
       if (view) {
         view.needsRead = Boolean(message);
+        view.followCheck = null;
+        view.interruptedCheck = false;
         view.readFailure = message;
         if (!message) view.lastReadAt = new Date().toISOString();
         if (message && !view.modelSection.querySelector("select") && supported(view.sdk))
           view.modelSection.replaceChildren(element("p","sdk-update-note",message));
       }
-      readNotice(provider,message,Boolean(message));
+      if (accountReadPending(view?.sdk) && view.modelSection.updateGates && !view.syncWaiting)
+        readNotice(provider);
+      else if (view?.syncWaiting && !view.syncError && message === stoppedText()) readNotice(provider);
+      else readNotice(provider,message,Boolean(message));
       stopDisplayRead(provider);
     };
     const retry = (next, exhausted) => {
       if (!current()) return;
-      const delay = [1000,2000,5000][active.reads-1];
+      const delay = [1000,2000,5000][active.reads-1] ?? (active.following ? 5000 : null);
       if (delay == null || delay >= remaining()) { finish(exhausted); return; }
       readNotice(provider,checkingText());
       active.timer = setTimeout(next,delay);
@@ -2293,12 +2560,19 @@ const copy = locale === "zh" ? {
       }
       if (view?.stale) return finish();
       if (readPending(item)) {
+        const follow = Boolean(following && view.followCheck && view.followCheck === view.checkScope &&
+            item.status_refresh?.running && item.status_refresh.stale && !item.status_refresh.error_code);
+        if (Boolean(active.following) !== follow) {
+          active.following = follow;
+          clearTimeout(active.deadline);
+          active.deadline = setTimeout(()=>finish(accountStoppedText(view)),Math.max(1,remaining()));
+        }
         if (navigationEnabled && view && supported(item) && item.provider_id === "workbuddy" && item.display_status
             && !view.catalog && !active.catalogs) {
           // A slow preview must not delay the next status read or replace the final catalog.
           readCatalog(item,true).catch(()=>{});
         }
-        retry(run,stoppedText());
+        retry(run,accountStoppedText(view));
         return;
       }
       if (unconfirmed(item)) {
@@ -2306,6 +2580,9 @@ const copy = locale === "zh" ? {
           await readCatalog(item,true).catch(()=>false);
         return finish(stoppedText());
       }
+      // The authentication reader owns this transition. Replacing an existing
+      // picker with the masked catalog would discard the original check receipt.
+      if (view?.catalog && maskedForVerification(item)) return finish();
       if (navigationEnabled && view && supported(item) && (item.model_discovery_supported || item.display_status)
           && !authenticationActive(item.authentication?.operation) && !sitePending.has(provider)
           && !authenticationPending.has(provider)) {
@@ -2337,9 +2614,11 @@ const copy = locale === "zh" ? {
         finish(uiText("读取失败，已保留上次信息。请重试读取。","Read failed. Previous information retained. Retry reading."));
       }
     };
-    active.deadline = setTimeout(()=>finish(stoppedText()),Math.max(1,remaining()));
+    active.deadline = setTimeout(()=>finish(accountStoppedText(view)),Math.max(1,remaining()));
     if (view) {
       view.reading = true; view.readFailure = "";
+      view.syncError = "";
+      readNotice(provider,checkingText());
       view.authenticationKey = null; view.modelSummaryKey = null; view.modelsLoaded = false;
       view.modelSection.updateGates?.();
     }
@@ -2363,12 +2642,36 @@ const copy = locale === "zh" ? {
     },delay);
   };
   document.addEventListener("visibilitychange",()=>{
+    const currentView = runtimeViews.get(currentProvider());
+    if (document.hidden && currentView?.reading && currentView.followCheck) currentView.interruptedCheck = true;
     for(const provider of [...displayReads.keys()])stopDisplayRead(provider);
     pauseUpdateTracking();for(const timer of authenticationSyncTimers.values())clearTimeout(timer);
     if(trackingVisible())rereadUpdate(updateDialog.provider);
+    if (!document.hidden && viewedSection === "runtime") {
+      const view = runtimeViews.get(currentProvider());
+      if (view?.syncWaiting) view.accountSection.resumeSync?.(true);
+      else if (view?.interruptedCheck) requestDisplayRead(view.sdk.provider_id);
+    }
   });
   window.addEventListener("pagehide",()=>{for(const provider of [...displayReads.keys()])stopDisplayRead(provider);pauseUpdateTracking();for(const timer of authenticationSyncTimers.values())clearTimeout(timer);});
-  root?.querySelector("[data-check-all]")?.addEventListener("click", async (event) => { const button = event.currentTarget; button.disabled = true; showMessage(copy.checking); try { const payload = await request(apiBase + "/api/system/sdk-runtimes/check", { method: "POST" }); render(payload.items || [], payload.default_provider_id); } catch (error) { showMessage(String(error.message || error), "error"); } finally { button.disabled = false; } });
+  const allChecks = {};
+  root?.querySelector("[data-check-all]")?.addEventListener("click", async event => {
+    const button = event.currentTarget;
+    placeFeedback(allChecks, "all", button.parentElement);
+    const report = (message,tone) => feedback(allChecks,"all",message,tone);
+    button.disabled = true; report(copy.checking);
+    try {
+      const payload = await request(apiBase + "/api/system/sdk-runtimes/check", {method:"POST"});
+      const items = payload.items || [];
+      render(items, payload.default_provider_id);
+      const pending = items.filter(item=>supported(item) && (unconfirmed(item) || item.check_status === "failed" ||
+        item.installed !== true || item.authenticated !== true || authenticationSyncPending(item.authentication)));
+      report(!items.length ? copy.unavailable : pending.length
+        ? uiText("下列环境未通过或待核对：","Failed or unconfirmed: ") + pending.map(item=>localized(item.name) || item.provider_id).join(", ")
+        : maintenanceCopy.complete, !items.length || pending.length ? "error" : "success");
+    } catch(error) { report(String(error.message || error),"error"); }
+    finally { button.disabled = false; }
+  });
   if (navigationEnabled) {
     document.addEventListener("sapba:settings-request-state", notifySettings);
     document.addEventListener("sapba:settings-select", event => {
@@ -2381,7 +2684,14 @@ const copy = locale === "zh" ? {
       if(changed){for(const provider of [...displayReads.keys()])stopDisplayRead(provider);pauseUpdateTracking();if(updateDialog.node?.open)updateDialog.hide();}
       for (const view of runtimeViews.values()) view.card.hidden = sdkHidden(view.sdk.provider_id);
     });
-    document.addEventListener("sapba:settings-read",event=>requestDisplayRead(event.detail.provider));
+    document.addEventListener("sapba:settings-read", async event=>{
+      const {provider,manual} = event.detail;
+      const view = runtimeViews.get(provider);
+      if (manual) feedback(view,"runtime",checkingText());
+      await requestDisplayRead(provider);
+      if (manual && view && !sdkHidden(provider)) feedback(view,"runtime",
+        view.readFailure || view.stale ? "" : uiText("展示状态已更新。","Displayed status updated."),"success");
+    });
   }
   const navigationStarted=Date.now();
   load().then(payload=>{

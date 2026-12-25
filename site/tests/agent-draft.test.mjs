@@ -914,7 +914,7 @@ test("input overview derives names from Schema and keeps requirement badges sepa
     assert.match(html, locale === "zh" ? /设置查询条件与输出/ : /Set query conditions and output/);
     assert.match(html, locale === "zh" ? /<h2>结果结构预览<\/h2>/ : /<h2>Result structure preview<\/h2>/);
     assert.doesNotMatch(html, /<button[^>]*>(?:让 AI 调整|Ask AI to adjust)<\/button>/);
-    assert.match(html, locale === "zh" ? /让 AI 调整此字段/ : /Ask AI to adjust this field/);
+    assert.doesNotMatch(html, /让 AI 调整此字段|Ask AI to adjust this field/);
     assert.doesNotMatch(html, /错误旧展示|Stale display/);
   }
 });

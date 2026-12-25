@@ -1,5 +1,15 @@
 # 普通启动与修改后激活
 
+## v0.2.0 Preview 升级与回退 / Upgrade and rollback
+
+1. 先核对当前 API、依赖环境、前台及正式发布区版本。确认没有在途任务、发布写入或待清理进程后，备份本机数据库、工作流、配置及当前版本，保留可解密本机凭据的原 Windows 账户。备份不得放入源码仓库。
+2. 在独立目录核对标签和[安装依赖](../README.md#首次安装与启动)。不要覆盖现有配置、在活动环境中升级依赖或把旧运行库打进候选。已有部署按下文“完成修改的收尾”验证和显式激活同一候选；安装完成或双击启动不等于已经切换。
+3. 旧邮箱连接不会自动迁移。需要迁移时重新授权、核对账号绑定，另存工作流新修订并验证后再发布。发现异常先停用相关邮件连接。回退时恢复原源码和对应环境、必要时切回原前台；保留最新审批、发送回执与未决状态，不能用旧库覆盖后重发。
+
+Before upgrading, identify the active API, environment, site and publication revision. Wait for tasks, publishers and cleanup to finish. Back up the local database, workflows, configuration and working release outside Git; retain access to the original Windows account. Verify the tag and [install dependencies separately](../README.md#first-installation-and-startup). Preserve existing settings and explicitly verify and activate the same candidate. Normal startup does not deploy changes.
+
+Existing mail connections are not migrated automatically. To migrate, authorize the connection, check the account binding and validate a new workflow revision before publishing. Disable affected connections if needed. Roll back source and environment together and restore the previous site if necessary. Keep current approvals, send receipts and unresolved deliveries; never replay mail from a stale database backup.
+
 ## 首次安装
 
 安装README声明的Python和前端依赖后，没有部署历史的新目录会在首次普通启动时完成初始化：校验本机`.venv`、冻结源码与环境、执行原接入审核、构建和探测前端，再在维护锁及原切换日志保护下启动并登记健康的API/前端组合。不复制其他机器的数据，不自动安装依赖，不调用SDK模型或SAP，不授予业务执行资格。

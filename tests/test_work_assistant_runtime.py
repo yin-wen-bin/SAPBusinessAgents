@@ -56,7 +56,12 @@ def sdk_fixture(monkeypatch, results):
     async def relay(self,*,operation,mode,snapshot,payload,tool_handler,**kwargs):
         site=make_configuration("china",1)
         loop=asyncio.get_running_loop()
+        if kwargs.get("emit"):
+            for event in ("agent_runtime_tool_started","agent_runtime_tool_finished"):
+                kwargs["emit"](event, {"private":"do not forward"})
         def send(kind,**frame):
+            if kind=="event" and kwargs.get("emit"):
+                kwargs["emit"](frame["event"],frame["data"])
             if kind=="tool_call":
                 def read():
                     job=asyncio.run_coroutine_threadsafe(tool_handler(frame["tool"],frame["arguments"]),loop)
@@ -181,6 +186,8 @@ def test_one_scoped_run_and_registered_tools(tmp_path, monkeypatch, provider):
         assert name=="inspect_record" and args=={"section":"counts"}
         return {"ok":True,"count":2}
     tools = NativeTools({"inspect_record": "Read a saved count"},inspect)
+    phases=[]
+    tools.notify=phases.append
     async def scenario():
         binding = await resolve_binding(state, target)
         async with work_scope(state, binding, "work-turn-offline") as deadline:
@@ -192,6 +199,7 @@ def test_one_scoped_run_and_registered_tools(tmp_path, monkeypatch, provider):
         client, = clients
         assert client.closed and "private-fixture" not in client.prompt
         if provider=="workbuddy":
+            assert phases[:2]==["tool","tool_finished"] and "connected" in phases and "waiting" in phases
             assert client.options.allowed_tools == ["StructuredOutput","mcp__sapba__inspect_record"]
             assert client.options.max_turns is None and client.options.resume is None
             assert set(client.options.mcp_servers["sapba"])=={"inspect_record"}

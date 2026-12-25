@@ -405,7 +405,7 @@ def serve(mode: str, participant=None) -> None:
                 result = {
                     "protocolVersion": protocol,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": f"sapbusinessagents-{mode}", "version": "0.1.0"},
+                    "serverInfo": {"name": f"sapbusinessagents-{mode}", "version": "0.2.0"},
                 }
             elif method == "ping":
                 result = {}

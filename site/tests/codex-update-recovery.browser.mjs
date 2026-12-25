@@ -4,7 +4,7 @@ import {mkdir, readFile, writeFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import path from 'node:path';
 const require = createRequire(import.meta.url);
-const {chromium} = require(process.env.SAPBA_PLAYWRIGHT || 'C:/Users/wenbi/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
+const {chromium} = require(process.env.SAPBA_PLAYWRIGHT || process.env.SAPBA_PLAYWRIGHT_MODULE || 'playwright');
 const dist = path.resolve(process.env.SAPBA_BROWSER_DIST), out = path.resolve(process.env.SAPBA_BROWSER_REPORT);
 const origin = 'http://127.0.0.1:4339', results = [];
 await mkdir(out,{recursive:true});

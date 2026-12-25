@@ -185,7 +185,7 @@
 .draft-blockers { padding-left: 20px; }
 .draft-blockers details { font-size: .875rem; }
 .draft-blockers code { overflow-wrap: anywhere; }
-@media (max-width: 1023px) {
+@container business (max-width: 1023px) {
   .draft-wizard-layout { grid-template-columns: 160px minmax(0,1fr); }
   .draft-rail .draft-wizard-nav button { padding: 6px 8px; gap: 5px; min-height: 38px; border-radius: 3px; }
   .draft-wizard-nav > span { margin-left: 11px; }
@@ -196,7 +196,7 @@
   .draft-wizard-main .draft-basic-grid { grid-template-columns: minmax(0,1fr); }
   .draft-wizard-main .draft-section-heading { flex-wrap: wrap; }
 }
-@media (max-width: 679px) {
+@container business (max-width: 679px) {
   .draft-wizard-layout { grid-template-columns: minmax(0,1fr); grid-template-rows: auto 1fr; --editor-gutter: 16px; }
   .draft-rail .draft-wizard-nav { display: none; }
   .draft-rail { border: 0; }

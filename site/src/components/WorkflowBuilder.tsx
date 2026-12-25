@@ -1141,8 +1141,7 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
   </main>;
 
   return (
-    <main ref={annotationRoot} data-work-kind="workflow" data-work-step={activeStep} data-work-dirty={dirty} data-work-id={draft?.draft_id} data-work-revision={draft?.revision} className="workflow-builder-shell">
-      <button type="button" className="workflow-assistant-toggle" aria-haspopup="dialog" onClick={()=>openWork()}>{locale==="zh"?"打开工作助手":"Open work assistant"}</button>
+    <main ref={annotationRoot} data-work-kind="workflow" data-work-name={draft?.workflow.title[locale]} data-work-step={activeStep} data-work-dirty={dirty} data-work-id={draft?.draft_id} data-work-revision={draft?.revision} className="workflow-builder-shell">
       {draft && <PreviousWorkflowAssistant key={draft.draft_id} draftId={draft.draft_id} apiBase={apiBase} locale={locale}/>}
       {draft && <WorkPageAnnotations key={draft.draft_id} locale={locale} enabled={!busy && !dirty} open={openWork} leave={annotationLeaveGuard} host={workflowAnnotationHost({
         workflow:draft.workflow,draftId:draft.draft_id,revision:draft.revision,root:()=>annotationRoot.current,
@@ -1151,11 +1150,6 @@ export default function WorkflowBuilder({ apiBase, locale, runPath, askPath, onP
       <header className="workflow-builder-heading">
         <div><p className="eyebrow">Workflow Factory</p><h1>{t.title}</h1><p>{t.lead}</p></div>
       </header>
-      {draft && <div className="workflow-assistant-buttons">
-        <button type="button" onClick={()=>openWork(locale==="zh"?"只调整工作流名称（/title）。":"Adjust only the workflow name (/title).")}>{locale === "zh" ? "让 AI 调整名称" : "Adjust name with AI"}</button>
-        <button type="button" onClick={()=>openWork(locale==="zh"?"只调整工作流描述（/description）。":"Adjust only the workflow description (/description).")}>{locale === "zh" ? "让 AI 调整描述" : "Adjust description with AI"}</button>
-      </div>}
-
       <nav className="workflow-wizard" aria-label={locale === "zh" ? "工作流构建步骤" : "Workflow authoring steps"}>
         <ol>{(["compose", "review", "validate", "publish"] as WizardStep[]).map((step, index) => {
           const enabled = step === "compose" || step === "review" && Boolean(draft) || step === "validate" && canValidate || step === "publish" && publishable;

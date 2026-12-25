@@ -219,6 +219,66 @@ def confirmed_account(f):
     until(lambda: not f.summary.models()['status_refresh']['stale'])
 
 
+def test_account_lock_busy_is_retryable_and_recovers_without_another_full_inspection(fixture):
+    f = fixture
+    confirmed_account(f)
+    service = f.manager.authentication_service
+    service.lock = threading.Lock()
+    checks = len(f.checks)
+    # Simulate a model check updating the catalog while the authentication
+    # service holds its lock. The qualification can finish before this GET.
+    with service.lock:
+        f.summary.invalidate()
+        ready(f)
+        until(lambda: not f.complete._slots['workbuddy']['running'])
+        item = f.summary.get()
+        for data in (item, f.summary.models()):
+            status = data['status_refresh']
+            assert status['account_read_pending'] and status['stale'] and not status['running']
+            assert 'masked-account' not in json.dumps(data)
+        assert item['authenticated'] is None and not item['model_check_supported']
+        assert not item['selectable'] and not item['can_enable']
+        assert not any(item['authentication']['capabilities'].values())
+    restored = f.summary.get()
+    assert restored['authentication']['identity'] == 'masked-account'
+    assert not restored['status_refresh']['stale']
+    assert not restored['status_refresh'].get('account_read_pending')
+    assert f.summary.models()['items'][0]['selectable']
+    assert len(f.checks) == checks
+
+
+def test_account_lock_release_after_sign_out_never_revives_old_confirmation(fixture):
+    f = fixture
+    confirmed_account(f)
+    service = f.manager.authentication_service
+    service.lock = threading.Lock()
+    with service.lock:
+        f.summary.invalidate()
+        ready(f)
+        service.state['accounts']['workbuddy'].update(
+            revision=2, status='signed_out', authenticated=False, identity=None)
+    result = f.summary.get()
+    assert result['authentication']['status'] == 'signed_out'
+    assert not result['status_refresh'].get('account_read_pending')
+    assert not result['can_enable'] and not result['selectable']
+    assert 'masked-account' not in json.dumps(result)
+    assert not any(item.get('last_confirmed') for item in f.summary.models()['items'])
+
+
+def test_missing_account_service_does_not_reuse_old_identity_or_signal_temporary_contention(fixture):
+    f = fixture
+    confirmed_account(f)
+    f.manager.authentication_service = None
+    result = f.summary.get()
+    assert result['authentication']['failure_code'] == 'runtime_authentication_service_unavailable'
+    assert 'masked-account' not in json.dumps(result)
+    assert not result['can_enable'] and not result['model_check_supported']
+    catalog = f.summary.models()
+    assert not catalog['items'][0]['selectable']
+    for data in (result, catalog):
+        assert not data['status_refresh'].get('account_read_pending')
+
+
 def test_refresh_retains_confirmed_identity_and_model_without_granting_actions(fixture):
     f = fixture; confirmed_account(f)
     f.gate.clear(); f.complete.invalidate(['workbuddy'])

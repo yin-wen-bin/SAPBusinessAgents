@@ -50,7 +50,7 @@ def watch(thread, tools, web=None):
                             if getattr(action,"type",None) in {"openPage","findInPage"}:
                                 web["events"].append({"url":action.url,"opened":True})
                             tools.notify("web")
-                        elif kind == "agentMessage":
+                        elif kind == "agentMessage" and web is None:
                             tools.notify("reply")
                     yield event
             finally:

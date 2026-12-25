@@ -59,10 +59,16 @@ export default function AgentDraftWorkspace({ initialDraft, apiBase, locale, run
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [wideInfo, setWideInfo] = useState(() => typeof window !== "undefined" && window.matchMedia("(min-width: 680px)").matches);
   useEffect(() => {
-    const wide = window.matchMedia("(min-width: 680px)");
-    const update = () => setWideInfo(wide.matches);
-    wide.addEventListener("change", update);
-    return () => wide.removeEventListener("change", update);
+    const host = document.querySelector<HTMLElement>("[data-site-workspace]");
+    if (!host) return;
+    let wide = host.clientWidth >= 680;
+    setWideInfo(wide);
+    const observer = new ResizeObserver(([entry]) => {
+      const next = entry.contentRect.width >= 680;
+      if (wide !== next) { wide = next; setWideInfo(next); }
+    });
+    observer.observe(host);
+    return () => observer.disconnect();
   }, []);
   const assistantWidth = useAssistantWidth("draft", 360);
   const [annotationMode, setAnnotationMode] = useState(false);
@@ -1202,7 +1208,7 @@ export default function AgentDraftWorkspace({ initialDraft, apiBase, locale, run
         {step === "io" && <div className="agent-document-body">
           <section className="agent-panel">
             {title}
-            <p>{tr("编辑已有查询条件的名称、说明、必填状态和默认值。字段结构、类型和复杂依赖请交给 AI 助手。", "Edit the names, descriptions, required state and defaults of existing query conditions. Use the AI assistant for structure, types and complex dependencies.")}</p>
+            <p>{tr("编辑已有查询条件的名称、说明、必填状态和默认值。如需修改结构、类型或复杂依赖，可在工作助手中标注字段。", "Edit the names, descriptions, required state and defaults of existing query conditions. Mark a field in the work assistant to change structure, types or dependencies.")}</p>
             <ul className="draft-input-definition-list">
               {Object.entries(schema.properties || {}).filter(([, property]: [string, any]) => publicInput(property)).map(([key, property]: [string, any]) => {
                 const type = Array.isArray(property.type) ? property.type.find((item: string) => item !== "null") : property.type;
@@ -1226,10 +1232,9 @@ export default function AgentDraftWorkspace({ initialDraft, apiBase, locale, run
                         </div>)}
                       </div>
                       <label className="draft-checkbox"><input type="checkbox" checked={(schema.required || []).includes(key)} disabled={locked || complexRequired} onChange={(event) => updateInputProperty(key, (_next, root) => { const required = new Set(root.required || []); event.target.checked ? required.add(key) : required.delete(key); root.required = [...required]; })} />{tr("根级必填", "Required at root")}</label>
-                      {complexRequired && <p>{tr("该字段参与条件必填或依赖关系，请通过 AI 助手调整。", "This field participates in conditional requirements; use the AI assistant to adjust it.")}</p>}
+                      {complexRequired && <p>{tr("该字段参与条件必填或依赖关系，此处不能直接更改必填状态。", "This field participates in conditional requirements; its required state cannot be changed here.")}</p>}
                       {editableDefault && <label>{tr("默认值", "Default value")}{type === "boolean" ? <select value={defaultValue} disabled={locked} onChange={(event) => setInputDefault(key, event.target.value, property)}><option value="__unset__">{tr("未设置", "Not set")}</option><option value="true">true</option><option value="false">false</option></select> : type === "array" ? <><textarea rows={3} disabled={locked} value={defaultValue === "__unset__" ? "" : defaultValue} onChange={(event) => setInputDefault(key, event.target.value, property)} /><button type="button" className="agent-secondary-action" disabled={locked || property.default === undefined} onClick={() => setInputDefault(key, "__unset__", property)}>{tr("清除默认值", "Clear default")}</button></> : <><input type={type === "number" || type === "integer" ? "number" : "text"} disabled={locked} value={defaultValue === "__unset__" ? "" : defaultValue} onChange={(event) => setInputDefault(key, event.target.value, property)} /><button type="button" className="agent-secondary-action" disabled={locked || property.default === undefined} onClick={() => setInputDefault(key, "__unset__", property)}>{tr("清除默认值", "Clear default")}</button></>}</label>}
-                      {!editableDefault && <p>{property["x-sapba-sensitive"] ? tr("敏感字段不保存默认值。", "Sensitive fields do not store defaults.") : property["x-sapba-server-default"] ? tr("默认值由服务端提供。", "The server provides this default.") : tr("复杂默认值请通过 AI 助手调整。", "Use the AI assistant for complex defaults.")}</p>}
-                      <button type="button" className="agent-secondary-action" disabled={!actionable} onClick={() => openAssistant(tr("请调整输入字段 " + key + "。", "Please adjust input field " + key + "."), { fieldPath: "/manifest/execution/inputSchema/properties/" + key })}>{tr("让 AI 调整此字段", "Ask AI to adjust this field")}</button>
+                      {!editableDefault && <p>{property["x-sapba-sensitive"] ? tr("敏感字段不保存默认值。", "Sensitive fields do not store defaults.") : property["x-sapba-server-default"] ? tr("默认值由服务端提供。", "The server provides this default.") : tr("此处不支持直接编辑复杂默认值。", "Complex defaults cannot be edited here.")}</p>}
                     </div>
                   </details>
                 </li>;
@@ -1243,7 +1248,7 @@ export default function AgentDraftWorkspace({ initialDraft, apiBase, locale, run
           </section>
         </div>}
 
-        {step === "logic" && <div className="agent-document-body"><section className="agent-panel"><div className="draft-section-heading"><div>{title}<p>{tr("核对业务步骤、SAP 范围、规则和只读安全边界。", "Review business steps, SAP scope, rules and read-only guardrails.")}</p></div><button className="agent-secondary-action" onClick={() => openAssistant(tr("请调整 Agent 的处理逻辑。", "Please adjust the Agent processing logic."))}>{tr("让 AI 调整", "Ask AI to adjust")}</button></div><dl><dt>{tr("自动检查", "Automatic checks")}</dt><dd>{staticLabel}</dd></dl>{staticChecks.errors?.length > 0 && <ul className="draft-blockers">{staticChecks.errors.map((item: any, index: number) => <li key={index} data-draft-ref={`/errors/${index}`} data-draft-annotation-kind="static_issue" data-draft-source-digest={draft.feedback_sources?.static?.digest}>{item.message || item.code} {item.path && <code>{item.path}</code>}</li>)}</ul>}<button className="agent-secondary-action" disabled={!actionable} onClick={check}>{tr("重新运行自动检查", "Run automatic checks again")}</button></section><AgentDefinitionDetails agent={manifest} presentation={presentation} locale={locale} idPrefix="draft" annotatable /><section className="agent-panel"><h2>{tr("安全边界", "Guardrails")}</h2><ul>{(manifest.guardrails?.[locale] || []).map((item: string, index: number) => <li key={index} data-draft-ref={`/manifest/guardrails/${locale}/${index}`}>{item}</li>)}</ul></section><details className="agent-panel draft-advanced"><summary>{tr("高级技术编辑", "Advanced technical editing")}</summary><p>{tr("仅在了解数据契约时使用。所有修改仍须通过安全检查。", "Use only when familiar with the contracts. Every change remains subject to safety checks.")}</p><label>Agent JSON<textarea disabled={locked} rows={20} spellCheck={false} value={manifestText} onChange={(event) => setManifestText(event.target.value)} /></label><label data-draft-ref="/readme" data-draft-annotation-kind="readme" data-assistant-label={tr("说明文档", "README")}>README<textarea disabled={locked} rows={8} value={readme} onChange={(event) => setReadme(event.target.value)} /></label><label data-draft-ref="/rules" data-draft-annotation-kind="rules" data-assistant-label={tr("受控规则源码", "Managed rule source")}>{tr("受控规则源码", "Managed rule source")}<textarea disabled={locked} rows={10} value={rules} onChange={(event) => setRules(event.target.value)} /></label></details></div>}
+        {step === "logic" && <div className="agent-document-body"><section className="agent-panel"><div className="draft-section-heading"><div>{title}<p>{tr("核对业务步骤、SAP 范围、规则和只读安全边界。", "Review business steps, SAP scope, rules and read-only guardrails.")}</p></div></div><dl><dt>{tr("自动检查", "Automatic checks")}</dt><dd>{staticLabel}</dd></dl>{staticChecks.errors?.length > 0 && <ul className="draft-blockers">{staticChecks.errors.map((item: any, index: number) => <li key={index} data-draft-ref={`/errors/${index}`} data-draft-annotation-kind="static_issue" data-draft-source-digest={draft.feedback_sources?.static?.digest}>{item.message || item.code} {item.path && <code>{item.path}</code>}</li>)}</ul>}<button className="agent-secondary-action" disabled={!actionable} onClick={check}>{tr("重新运行自动检查", "Run automatic checks again")}</button></section><AgentDefinitionDetails agent={manifest} presentation={presentation} locale={locale} idPrefix="draft" annotatable /><section className="agent-panel"><h2>{tr("安全边界", "Guardrails")}</h2><ul>{(manifest.guardrails?.[locale] || []).map((item: string, index: number) => <li key={index} data-draft-ref={`/manifest/guardrails/${locale}/${index}`}>{item}</li>)}</ul></section><details className="agent-panel draft-advanced"><summary>{tr("高级技术编辑", "Advanced technical editing")}</summary><p>{tr("仅在了解数据契约时使用。所有修改仍须通过安全检查。", "Use only when familiar with the contracts. Every change remains subject to safety checks.")}</p><label>Agent JSON<textarea disabled={locked} rows={20} spellCheck={false} value={manifestText} onChange={(event) => setManifestText(event.target.value)} /></label><label data-draft-ref="/readme" data-draft-annotation-kind="readme" data-assistant-label={tr("说明文档", "README")}>README<textarea disabled={locked} rows={8} value={readme} onChange={(event) => setReadme(event.target.value)} /></label><label data-draft-ref="/rules" data-draft-annotation-kind="rules" data-assistant-label={tr("受控规则源码", "Managed rule source")}>{tr("受控规则源码", "Managed rule source")}<textarea disabled={locked} rows={10} value={rules} onChange={(event) => setRules(event.target.value)} /></label></details></div>}
 
         {step === "trial" && <section className="agent-run-panel">{title}<p>{tr("填写业务参数，使用已保存草稿执行只读查询。试运行不会修改默认值，也不代表正式验收通过。", "Enter business parameters to run the saved draft read-only. A trial does not change defaults or establish formal acceptance.")}</p>
           <details className="agent-panel" open={draft.debug ? true : undefined}>

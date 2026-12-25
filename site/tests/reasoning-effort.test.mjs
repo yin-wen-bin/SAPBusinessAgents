@@ -27,7 +27,8 @@ test("checking and independently saving send explicit chosen effort", () => {
 test("WorkBuddy uses SDK catalog candidates and cannot probe before authentication", () => {
   const branch = source.slice(source.indexOf('if (sdk.provider_id === "workbuddy")'), source.indexOf('const statusText = payload.catalog_status'));
   assert.match(branch, /refresh\.disabled = !sdk\.installed/);
-  assert.match(branch, /\/workbuddy\/models\/refresh/);
+  assert.match(branch, /setupRefresh\(heading, refresh\)/);
+  assert.match(source, /encodeURIComponent\(sdk\.provider_id\) \+ "\/models\/refresh", \{method:"POST"\}/);
   assert.match(branch, /check\.disabled = !sdk\.model_check_supported \|\| sdk\.authenticated !== true/);
   assert.match(branch, /modelPicker\(sdk, payload\)/);
   assert.doesNotMatch(branch, /modelPicker\(sdk, payload, true\)|__custom__|input\.value\.trim\(\)/);

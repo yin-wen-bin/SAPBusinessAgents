@@ -694,6 +694,7 @@ class SDKManager:
                 result = {
                     "compatible": False,
                     "status": str(getattr(exc, "code", "runtime_model_probe_failed")),
+                    "probe_diagnostics": getattr(exc, "probe_diagnostics", None),
                     "error": {
                         "code": str(getattr(exc, "code", "runtime_model_probe_failed")),
                         "message": str(exc) or type(exc).__name__,
@@ -739,6 +740,9 @@ class SDKManager:
             record["check_digest"] = _stable_digest(
                 {key: value for key, value in record.items() if key != "checked_at"}
             )
+            # Observed timings are not part of the compatibility binding.
+            if isinstance(result.get("probe_diagnostics"), dict):
+                record["probe_diagnostics"] = result["probe_diagnostics"]
             self._runtime_config.setdefault("model_checks", {})[
                 self._model_check_key(provider_id, model_id, effort)
             ] = record
@@ -766,13 +770,24 @@ class SDKManager:
                                   code="runtime_reasoning_effort_invalid")
         return value, source
 
+    async def _check_for_model_save(
+        self, definition: SDKDefinition, model_id: str, effort: str | None = None
+    ) -> dict[str, Any]:
+        check = self._current_model_check(definition, model_id, effort)
+        if check and check.get("status") == "runtime_model_probe_timeout":
+            raise SDKManagerError(
+                "Compatibility is unconfirmed. Run the compatibility check again before saving.",
+                code="runtime_model_probe_timeout",
+            )
+        if not check or check.get("compatible") is not True:
+            check = (await self.check_model(definition.provider_id, model_id, effort))["check"]
+        return check
+
     async def set_reasoning_effort(self, provider_id: str, model_id: str, reasoning_effort: str) -> dict[str, Any]:
         definition = self._get_provider(provider_id)
         model_id = _validate_model_id(model_id)
         effort, _ = self.reasoning_configuration(provider_id, model_id, reasoning_effort)
-        check = self._current_model_check(definition, model_id, effort)
-        if not check or check.get("compatible") is not True:
-            check = (await self.check_model(provider_id, model_id, effort))["check"]
+        check = await self._check_for_model_save(definition, model_id, effort)
         if check.get("compatible") is not True:
             raise SDKManagerError("The selected model and reasoning effort did not pass compatibility checks.",
                                   code=str(check.get("status") or "runtime_model_incompatible"))
@@ -801,10 +816,7 @@ class SDKManager:
         definition = self._get_provider(provider_id)
         model_id = _validate_model_id(model_id)
         self._catalog_model(definition, model_id)
-        check = self._current_model_check(definition, model_id)
-        if not check or check.get("compatible") is not True:
-            result = await self.check_model(provider_id, model_id)
-            check = result["check"]
+        check = await self._check_for_model_save(definition, model_id)
         if check.get("compatible") is not True:
             error = check.get("error") or {}
             raise SDKManagerError(

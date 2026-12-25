@@ -1,3 +1,4 @@
+.sdk-model-row .sdk-status[hidden], .settings-catalog-snapshot[hidden] { display:none; }
 /* Settings-only presentation: does not style execution or authoring surfaces. */
 .settings-shell { grid-template-columns: 210px minmax(0,1fr); }
 .settings-shell [hidden] { display:none !important; }
@@ -106,6 +107,20 @@
 .settings-shell .sdk-model-identity .sdk-status { font-size:15px; flex:0 1 auto; line-height:1.6; font-weight:600; border:0; background:transparent; padding:0; white-space:normal; text-align:left; }
 .settings-shell .sdk-model-identity .status-ready { color:#087b45; }
 .settings-shell .sdk-model-actions { margin-top:12px; justify-content:flex-start; }
+.settings-feedback { font-size:14px;line-height:1.55;min-width:0;overflow-wrap:anywhere;flex:1 0 100%;color:#354f72; }
+.settings-feedback[data-tone=success] {color:#087447}
+.settings-feedback[data-tone=error] {color:#a72424}
+.environment-summary > .settings-feedback {grid-column:1/-1}
+.settings-shell .sdk-model-actions,.settings-shell .settings-editor-footer { flex-wrap:wrap; }
+.settings-shell :is(.settings-feedback[data-tone=progress],[data-working=true])::before {
+  content:""; display:inline-block; width:1em;height:1em; margin-right:.5em;
+  border:2px solid currentColor; border-inline-end-color:transparent; border-radius:50%; vertical-align:-.16em;
+  animation:settings-working .85s linear infinite;
+}
+@keyframes settings-working {to {transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce) {
+  .settings-shell :is(.settings-feedback,[data-working=true])::before {animation:none}
+}
 .settings-shell .settings-editor-footer { display:flex; gap:18px; align-items:center; flex-wrap:wrap; border-top:1px solid var(--color-border); padding:14px 0; }
 .settings-shell .settings-saved { color:#087b45; font-size:15px; font-weight:600; min-height:36px; }
 .settings-editor-footer .settings-effect { display:flex; align-items:center; gap:10px; font-size:14px; color:#49607f; flex:1 1 250px; }

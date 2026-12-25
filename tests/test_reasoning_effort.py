@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from sap_business_agents_platform.sdk_manager import SDKManager, SDKManagerError, _normalize_model
-from sap_business_agents_platform.runtime import RuntimeRouter
+from sap_business_agents_platform import runtime
+from sap_business_agents_platform.runtime import CodexRuntimeProbe, RuntimeRouter, RuntimeUnavailableError
 from sap_business_agents_platform.codex_planner import CodexPlanner
 from tests.test_sdk_manager import FakeAdapter, FakeRuntimeProbe, _write_runtime_registry
 from tests.test_runtime_router import FakeManager
@@ -94,6 +96,145 @@ def test_invalid_or_removed_effort_and_timeout_do_not_save(tmp_path):
     assert manager.models("codex")["items"][0]["reasoning_effort_error"] == "runtime_reasoning_effort_invalid"
     with pytest.raises(SDKManagerError):
         asyncio.run(manager.check_model("codex", "test-model"))
+
+
+@pytest.fixture
+def probe_client(monkeypatch):
+    class Client:
+        now = 0
+        delay = 25
+        calls = 0
+        closed = 0
+        failure = None
+        body = '{"status":"ok"}'
+
+        async def __aenter__(self):
+            self.now += 1
+            if self.failure == "connect":
+                raise TimeoutError
+            return self
+
+        async def __aexit__(self, *args):
+            self.closed += 1
+            self.now += 0.25
+
+        async def thread_start(self, **kwargs):
+            assert kwargs["ephemeral"] and kwargs["sandbox"] == "ro"
+            assert kwargs["approval_mode"] == "deny"
+            self.now += 0.5
+            return self
+
+        async def run(self, prompt, *, effort, output_schema):
+            self.calls += 1
+            assert effort == "medium" and output_schema["additionalProperties"] is False
+            if self.failure == "hang":
+                await asyncio.Event().wait()
+            if self.failure == "upgrade":
+                raise RuntimeError("requires a newer version")
+            self.now += self.delay
+            return SimpleNamespace(final_response=self.body)
+
+    client = Client()
+    monkeypatch.setitem(sys.modules, "openai_codex", SimpleNamespace(
+        ApprovalMode=SimpleNamespace(deny_all="deny"), Sandbox=SimpleNamespace(read_only="ro")))
+    monkeypatch.setattr("sap_business_agents_platform.codex_planner._agent_authoring_codex", lambda _: client)
+    clock = runtime.monotonic
+    monkeypatch.setattr(runtime, "monotonic", lambda: clock() if client.failure == "hang" else client.now)
+    return client
+
+
+def test_codex_probe_has_its_own_budget_and_timings_not_in_binding(tmp_path, probe_client):
+    manager, adapter = manager_fixture(tmp_path)
+    probe = CodexRuntimeProbe()
+    assert (probe.timeout_seconds, probe.model_timeout_seconds, probe.compatibility_timeout_seconds) == (10, 20, 120)
+    adapter.check_model = probe.check_model
+    first = asyncio.run(manager.check_model("codex", "test-model"))["check"]
+    assert first["compatible"] is True
+    assert first["probe_diagnostics"] == {
+        "phase": "completed", "timeout_seconds": 120, "elapsed_ms": 26750,
+        "timings_ms": {"sdk_connect": 1000, "session_start": 500, "model_response": 25000,
+                       "validation": 0, "cleanup": 250},
+    }
+    probe_client.delay = 1
+    other = asyncio.run(manager.check_model("codex", "test-model"))["check"]
+    assert other["check_digest"] == first["check_digest"]
+    assert other["probe_diagnostics"]["timings_ms"]["model_response"] == 1000
+
+
+def test_codex_probe_timeout_persists_without_retry_or_permission_to_save(tmp_path, probe_client):
+    manager, adapter = manager_fixture(tmp_path)
+    adapter.check_model = CodexRuntimeProbe(compatibility_timeout_seconds=0.03).check_model
+    probe_client.failure = "hang"
+    record = asyncio.run(manager.check_model("codex", "test-model"))["check"]
+    assert record["status"] == "runtime_model_probe_timeout"
+    assert record["compatible"] is False
+    assert record["probe_diagnostics"]["phase"] == "model_response"
+    assert record["probe_diagnostics"]["timeout_source"] == "platform"
+    assert "cleanup" in record["probe_diagnostics"]["timings_ms"]
+    assert probe_client.closed == 1
+    assert not list((tmp_path / "probes" / "codex").iterdir())
+
+    reloaded, _ = manager_fixture(tmp_path, adapter)
+    item = reloaded.models("codex")["items"][0]
+    assert not item["selectable"] and item["check"] == record
+    assert item["compatibility_applicability"]["status"] == "check_required"
+    assert item["compatibility_applicability"]["reason"] == "runtime_model_probe_timeout"
+    for save in [reloaded.set_default_model("codex", "test-model"),
+                 reloaded.set_reasoning_effort("codex", "test-model", "medium")]:
+        with pytest.raises(SDKManagerError) as failure:
+            asyncio.run(save)
+        assert failure.value.code == "runtime_model_probe_timeout"
+    assert probe_client.calls == 1
+    assert not reloaded.models("codex")["items"][0]["saved_reasoning_effort"]
+    probe_client.failure = None
+    adapter.check_model = CodexRuntimeProbe().check_model
+    assert asyncio.run(reloaded.check_model("codex", "test-model"))["check"]["compatible"]
+    asyncio.run(reloaded.set_default_model("codex", "test-model"))
+    assert probe_client.calls == 2
+
+
+@pytest.mark.parametrize("failure, phase, code", [
+    ("connect", "sdk_connect", "runtime_model_probe_timeout"),
+    ("upgrade", "model_response", "runtime_model_incompatible"),
+    ("invalid", "validation", "runtime_model_probe_invalid_response"),
+])
+def test_codex_probe_reports_failed_stage(tmp_path, probe_client, failure, phase, code):
+    probe_client.failure = failure
+    probe_client.body = '{"status":"ok","extra":true}'
+    with pytest.raises(RuntimeUnavailableError) as exc:
+        asyncio.run(CodexRuntimeProbe().check_model(None, "test-model", tmp_path, reasoning_effort="medium"))
+    assert exc.value.code == code
+    detail = exc.value.probe_diagnostics
+    assert detail["phase"] == phase and phase in detail["timings_ms"]
+    if failure == "connect":
+        assert detail["timeout_source"] == "sdk" and not probe_client.calls
+
+
+def test_codex_session_and_response_share_one_budget(tmp_path, probe_client):
+    probe_client.delay = 119
+    with pytest.raises(RuntimeUnavailableError) as exc:
+        asyncio.run(CodexRuntimeProbe().check_model(None, "test-model", tmp_path, reasoning_effort="medium"))
+    assert exc.value.code == "runtime_model_probe_timeout"
+    detail = exc.value.probe_diagnostics
+    assert detail["phase"] == "model_response" and detail["timeout_source"] == "platform"
+    assert detail["timings_ms"]["model_response"] == 119000
+    assert detail["timings_ms"]["cleanup"] == 250
+    assert probe_client.calls == probe_client.closed == 1
+
+
+def test_codex_probe_cancellation_is_not_a_timeout(tmp_path, probe_client):
+    probe_client.failure = "hang"
+
+    async def cancel():
+        task = asyncio.create_task(CodexRuntimeProbe().check_model(
+            None, "test-model", tmp_path, reasoning_effort="medium"))
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(cancel())
+    assert probe_client.calls == probe_client.closed == 1
 
 
 def test_router_has_isolated_concurrent_effort_instances_and_pins_snapshot():

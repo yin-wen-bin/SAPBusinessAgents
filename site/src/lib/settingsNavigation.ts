@@ -92,9 +92,9 @@ export function initializeSettingsNavigation() {
       const target = new URL(url); target.searchParams.set("section", link.dataset.settingsSection!); link.href = target.href;
     });
   }
-  function requestRead() {
+  function requestRead(manual = false) {
     if (!collapsed && section === "runtime" && active)
-      document.dispatchEvent(new CustomEvent("sapba:settings-read", {detail: {provider: active}}));
+      document.dispatchEvent(new CustomEvent("sapba:settings-read", {detail: {provider: active, manual}}));
   }
   function display() {
     const grouped = runtimeGroups(items, currentDefault, previous);
@@ -124,7 +124,7 @@ export function initializeSettingsNavigation() {
     group.addEventListener("click", event => {
       const button = (event.target as Element).closest<HTMLButtonElement>("[data-expand],[data-runtime-tab],[data-reread]");
       if (!button) return;
-      if (button.hasAttribute("data-reread")) { requestRead(); return; }
+      if (button.hasAttribute("data-reread")) { requestRead(true); return; }
       const row = button.closest<HTMLElement>("[data-environment]")!;
       const id = row.dataset.environment!;
       collapsed = id === active && !collapsed;

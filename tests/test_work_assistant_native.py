@@ -30,6 +30,7 @@ def test_auto_only_once_and_reconcile_disconnected_write(tmp_path, monkeypatch, 
     assert turn["applied"] and turn["readback"]=="matched" and turn["reconciled"]
     assert service.start(request)["turnId"] == turn["turnId"] and len(attempts)==1
     assert turn["resultRevision"] == target["revision"]+1
+    assert [e["kind"] for e in turn["progressEvents"]][-3:]==["saving","readback","end"]
     assert state.workflow_drafts.get(target["id"]).workflow["title"]["en"] == "New"
     # Crash after business CAS, before closing the assistant record.
     service.records.update({**turn,"status":"running","progress":"saving_revision","applied":False,"resultRevision":None})
@@ -56,6 +57,13 @@ def test_sample_question_corrected_incrementally_without_deleting_checks(tmp_pat
     assert len(result["testCorrections"])==1 and result["verification"]["completed"]==2
     assert len(result["coverage"]["items"])==8 and result["coverage"]["issues"]==[]
     assert result["usage"]["calls"]==1 and result["usage"]["tools"]==2
+    events=result["progressEvents"]
+    assert [e["seq"] for e in events]==sorted({e["seq"] for e in events})
+    assert [e["kind"] for e in events if e["kind"] in {"candidate","verification"}]==["candidate","verification"]*2
+    assert any(e["kind"]=="verification" and e["state"]=="attention" for e in events)
+    assert any(e.get("completed")==e.get("total")==2 and e["state"]=="done" for e in events)
+    assert all(set(e)<={"kind","state","operation","seq","at","completed","total"} for e in events)
+    assert service.records.session(req.sessionId)[-1]["progressEvents"]==events
     assert service.start(req)["turnId"]==result["turnId"]
     saved = service.state.store.get_agent_authoring_revision(target["id"],result["resultRevision"])
     assert saved["package"]["manifest"]["title"]=={"zh":values["title_zh"],"en":values["title_en"]}

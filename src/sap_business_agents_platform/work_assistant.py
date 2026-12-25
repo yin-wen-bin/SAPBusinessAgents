@@ -111,6 +111,65 @@ def local_checkpoint(item):
             and not item.get("dispatching") and v.get("budgetEndsAt",0) > time.time())
 
 
+def _tool_stage(name, operation):
+    # Public vocabulary only: no tool arguments, identifiers, messages or outputs.
+    if name == "prepare":
+        return "candidate"
+    if operation:
+        return "editing" if operation == "editing" else "verification"
+    if name in {"catalog_search", "catalog_read"}:
+        return "catalog"
+    if name in {"run_read", "evidence_read"}:
+        return "evidence"
+    if name in {"source_search", "source_read", "project_search", "project_read"}:
+        return "source"
+    if name == "test_browser":
+        return "browser"
+    return "reading"
+
+
+def _progress(turn, kind, state="running", operation=None):
+    """Called under the turn writer lock. A GET never appends or infers events."""
+    events = turn.get("progressEvents", [])
+    last = events[-1] if events else {}
+    data = {"kind": kind, "state": state}
+    if operation is not None:
+        data["operation"] = operation
+    if kind == "verification" and operation is None:
+        check = turn.get("verification") or {}
+        if check.get("total", 0) > 0:
+            data.update(completed=check["completed"], total=check["total"])
+    if data == {k: v for k, v in last.items() if k not in ("at", "seq")}:
+        return
+    # Compact the current count, or an immediately finished read, not another
+    # attempt. Out-of-order parallel completions carry their own operation id.
+    merge = (kind == last.get("kind") and last.get("state") == "running"
+             and operation == last.get("operation"))
+    seq = last.get("seq", 0) + 1
+    prefix = events[:-1] if merge else events
+    if (state == "done" and kind in {"reading", "source", "catalog", "evidence"}
+            and prefix and prefix[-1]["kind"] == kind and prefix[-1]["state"] == state):
+        prefix = prefix[:-1]
+    # Copy on write: the queued POST and running task initially share a snapshot.
+    turn["progressEvents"] = [*prefix, dict(data, seq=seq, at=utc_now())]
+
+
+def _end_progress(turn):
+    if "progressEvents" not in turn:
+        return  # historic turn
+    status = turn["status"]
+    if status == "completed":
+        if turn.get("applied"):
+            # The GET rechecks the receipt; never persist a promise of success here.
+            _progress(turn, "readback", "done" if turn.get("readback") == "matched" else "attention")
+        outcome = turn.get("editOutcome")
+        status = ("waiting" if outcome in {"awaiting_input", "awaiting_action"} else
+                  "attention" if outcome in {"unresolved", "verification_incomplete"} else "done")
+    if status in {"done", "waiting", "attention", "failed", "interrupted"}:
+        if turn["progressEvents"][-1]["kind"] != "end":
+            _progress(turn, "end", status)
+
+
 class CheckJournal:
     """An ordered passed prefix in the turn row. The private plan is immutable and content-addressed."""
     def __init__(self, task, records, turn, budget_end, *, safe, prior=None):
@@ -176,7 +235,7 @@ class CheckJournal:
             # Keep the existing diagnostic tool, never its results as a candidate receipt.
             self.task.put("proposal.json",proposal)
         self.turn.update(progress="validating",editOutcome="verification_incomplete",checkpointSafe=False)
-        self.records.update(self.turn)
+        self.records.update(self.turn, event=("verification",))
 
     def begin(self, binding):
         v = self.turn["verification"]
@@ -213,7 +272,7 @@ class CheckJournal:
         v.update(phase=phase, completed=completed, currentIndex=index, itemSeconds=round(elapsed,3),
                  remainingSeconds=max(0,round(self.end-time.time(),2)),
                  safeBoundary=bool(self.safe and phase=="between_checks"))
-        self.records.update(self.turn)
+        self.records.update(self.turn, event=("verification",))
 
     def cache_name(self, key):
         return self.artifact(content_digest(["fixture",self.scope,key]))
@@ -371,13 +430,17 @@ class Records:
                     payload["target"] = dict(previous["target"])
                     if previous.get("applied") and previous.get("resultRevision"):
                         payload["target"]["revision"] = previous["resultRevision"]
+            _progress(payload, "queued")
             db.execute("""INSERT INTO work_assistant_turns(session_id,request_id,turn_id,input_hash,status,payload_json)
                           VALUES (?,?,?,?,'queued',?)""", (req.sessionId, req.requestId, payload["turnId"], digest, dumped(payload)))
             return payload, True
 
-    def update(self, turn, *, candidate=None, sources=None):
+    def update(self, turn, *, candidate=None, sources=None, event=None):
         encoded=dumped(candidate,preserve_order=True) if candidate is not None else None
         with self.store._lock, self.store._connect() as db:
+            if event:
+                _progress(turn, *event)
+            _end_progress(turn)
             db.execute("""UPDATE work_assistant_turns SET status=?,payload_json=?,
                         candidate_json=COALESCE(?,candidate_json),sources_json=COALESCE(?,sources_json) WHERE turn_id=?""",
                        (turn["status"], dumped(turn), encoded,
@@ -425,6 +488,7 @@ class Records:
                         item.update(localResume=True, resumable=local_checkpoint(item), editOutcome="verification_incomplete")
                 else:
                     item.update(status="completed",progress="completed",applied=True,editOutcome="saved",resultRevision=revision)
+                _end_progress(item)
                 db.execute("UPDATE work_assistant_turns SET status=?,payload_json=? WHERE turn_id=?",
                            (item["status"],dumped(item), row[0]))
 
@@ -772,7 +836,7 @@ class Assistant:
         original = turn if source == turn["turnId"] else json.loads(self.records.get(turn["sessionId"], source)["payload_json"])
         self.check_origin(original)
         turn.update(sourceTurnId=source, progress="saving_revision", saveDigest=candidate["digest"])
-        self.records.update(turn, candidate=candidate if source == turn["turnId"] or turn.get("receiptTurnId") else None)
+        self.records.update(turn, event=("saving",), candidate=candidate if source == turn["turnId"] or turn.get("receiptTurnId") else None)
         try:
             saved = self.candidates.apply(self.state, candidate["target"], candidate)
             if (saved.get("digest") != candidate["digest"] or saved.get("status") != "saved"
@@ -803,8 +867,10 @@ class Assistant:
         started = time.monotonic()
         try:
             turn.update(status="running", progress="reading_context")
-            self.records.update(turn)
+            self.records.update(turn, event=("context",))
             history = [t for t in self.records.session(sid) if t["turnId"] != tid]
+            for previous in history:
+                previous.pop("progressEvents", None)
             if req.applyTurnId:
                 if req.pageContext and req.pageContext.hasLocalChanges:
                     raise ValueError("work_unsaved_local_changes")
@@ -992,7 +1058,7 @@ class Assistant:
                 tools["inspect_fields"] = ("For a read-only scope assessment: "
                     "{items:[{path,status,reason?}]}, one per page.scope, no edits. Use retained, recommend, "
                     "separate, needs_confirmation or blocked. Include your summary in text.")
-            def checkpoint(safe):
+            def checkpoint(safe, event=None):
                 if safe:
                     task.put(tid+".json", {"safe":True,"savePolicy":turn["savePolicy"],"message":origin,"budget_end":budget_end,"obs":goals.transient_safe(obs),"history":transcript,
                         "steps":turn.get("stepCount",0),"segments":turn.get("providerHistory",[]),"run_ids":sorted(box.run_ids),
@@ -1000,7 +1066,7 @@ class Assistant:
                         "goal":goals.portable(goal),"candidate":pending,"coverage":turn.get("coverage"),
                         "decisions":decisions,"verification":turn.get("verification"),"outstanding":list(unresolved_tools.items())})
                 turn["checkpointSafe"]=safe
-                self.records.update(turn)
+                self.records.update(turn, event=event)
             def starting(snapshot):
                 usage["calls"] += 1
                 turn["dispatching"]={"provider":snapshot["provider_id"],"model":snapshot.get("model"),
@@ -1016,6 +1082,7 @@ class Assistant:
                 selecting = True
                 admission_started = time.monotonic()
                 turn["progress"] = "checking_default"
+                self.records.update(turn, event=("binding",))
                 binding = await self.runtime.resolve_binding(self.state, turn["target"])
                 deadline = await stack.enter_async_context(self.runtime.work_scope(self.state, binding, tid))
                 if budget_end is not None:
@@ -1070,7 +1137,7 @@ class Assistant:
                 verified = False
                 verified_supplements = 0
                 inspection = None
-                checkpoint(False)
+                checkpoint(False, ("working",))
 
                 async def invoke(name, args, invalid=None):
                     at, reply = time.monotonic(), None
@@ -1091,7 +1158,8 @@ class Assistant:
                     key = content_digest([name, args])
                     operation = attempt_kind(name, args)
                     turn["progress"] = operation or "reading:" + name
-                    self.records.update(turn)
+                    stage_name, op_id = _tool_stage(name, operation), usage["tools"]
+                    self.records.update(turn, event=(stage_name, "running", op_id))
                     result = None
                     proposal = None
                     try:
@@ -1123,6 +1191,7 @@ class Assistant:
                                 turn["recommendations"] = dict(journal.advice)
                             elif not args.get("base"):
                                 turn.pop("recommendations",None)
+                            self.records.update(turn, event=("candidate", "done", op_id))
                             candidate = await local_work(self.checked_proposal, task, turn, proposal, journal, deadline=deadline)
                             verified_issue(turn, name, proposal.get("checks"), key, owner)
                             report = goals.evaluate(goal, candidate, origin, keep=args.get("keep",[]),
@@ -1289,6 +1358,10 @@ class Assistant:
                                 record_investigation(turn, entry)
                     if name not in INVESTIGATION:
                         transcript.append({"tool":name,"source":result.get("source"),"error":result.get("error")})
+                    issue_found = bool(result.get("error")) or (name == "prepare" and not verified)
+                    finish = (stage_name, "attention" if issue_found else "done", op_id)
+                    if name == "prepare" and proposal is not None:
+                        finish = ("verification", finish[1])
                     if not operation:
                         # Searches (including A/B/A), re-reads and diagnostic errors are not retries.
                         previous_failure = None
@@ -1309,12 +1382,12 @@ class Assistant:
                         if previous_failure == signature:
                             turn["progress"] = operation
                             turn["repeatBlocker"] = {"tool":name,"stage":operation,"cause":issue["error"]}
-                            checkpoint(not getattr(box,"browser_used",False))
+                            checkpoint(not getattr(box,"browser_used",False), finish)
                             raise ValueError("work_repeated_step_without_progress")
                         previous_failure = signature
                     else:
                         previous_failure = None
-                    checkpoint(not getattr(box,"browser_used",False))
+                    checkpoint(not getattr(box,"browser_used",False), finish)
                     return {"ok":not bool(result.get("error")), **result}
 
                 # Materialize oversized text once under this task. Never truncate the user goal.
@@ -1387,7 +1460,11 @@ class Assistant:
                         return
                     turn["nativePhase"] = phase
                     turn["canSteer"] = bool(native.steer and not native.closed)
-                    self.records.update(turn)
+                    # Tool callbacks carry the operation identity and checked result.
+                    # SDK tool notifications are hints only, not extra completions.
+                    hint = {"connected":"connected", "ready":"connected", "waiting":"waiting",
+                            "web":"web", "reply":"reply"}.get(phase)
+                    self.records.update(turn, event=(hint,) if hint else None)
                 native.notify = notify
                 self.live_tools[tid] = (native,turn)
                 dispatch_started = time.monotonic()

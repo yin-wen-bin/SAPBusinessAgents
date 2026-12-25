@@ -214,7 +214,8 @@ class WorkBuddyPlanner(SharedPlanner):
                 upstream = event_sink
                 def event_sink(event, data):
                     phase = {"agent_runtime_connected":"connected","agent_runtime_query_submitted":"waiting",
-                             "agent_runtime_tool_started":"tool","agent_runtime_turn_completed":"reply"}.get(event)
+                             "agent_runtime_tool_started":"tool","agent_runtime_tool_finished":"tool_finished",
+                             "agent_runtime_turn_completed":"reply"}.get(event)
                     if phase:
                         native.notify(phase)
                     if upstream:

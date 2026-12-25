@@ -62,7 +62,7 @@ try {
       if(path==="/api/work-assistant/turns" && request.method()==="POST"){
         const b=request.postDataJSON();assert.ok(!("intent" in b));assert.equal(b.target.id,draftId);
         state.requests.push(b);const turn={turnId:"t"+state.requests.length,requestId:b.requestId,message:b.message,status:"completed",target:b.target,answer:"Synthetic workspace result",references:[]};
-        if(b.applyTurnId){turn.applied=true;turn.sourceTurnId=b.applyTurnId;turn.resultRevision=++state.draft.revision;}else turn.candidate={summary:"Verified synthetic candidate",changes:["/title"],validation:["offline"]};
+        if(b.applyTurnId){turn.applied=true;turn.readback="matched";turn.sourceTurnId=b.applyTurnId;turn.resultRevision=++state.draft.revision;}else turn.candidate={summary:"Verified synthetic candidate",changes:["/title"],validation:["offline"]};
         state.turns.push(turn);return respond(turn);
       }
       if (request.method() === "GET" && path === "/api/agents/catalog") return respond([]);
@@ -114,7 +114,7 @@ try {
       await page.goto(`${origin.origin}${siteBase}/${locale}/agent-management/?draft=${draftId}&step=trial`);
       if(process.env.SAPBA_TEST_LEGACY_RELEASE!=="1"){
         await page.locator("[data-open-work-assistant]").click();
-        const panel=page.getByRole("dialog",{name:tr("工作助手","Work assistant"),exact:true});
+        const panel=page.getByRole("complementary",{name:tr("工作助手","Work assistant"),exact:true});
         await panel.locator("#work-assistant-message").fill("explain and fix");
         await panel.getByRole("button",{name:tr("发送","Send"),exact:true}).click();
         await panel.getByText("Verified synthetic candidate").waitFor();assert.equal(state.draft.revision,1);

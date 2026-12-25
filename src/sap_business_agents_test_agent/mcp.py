@@ -62,7 +62,7 @@ def response(store, request):
         return None
     if method == "initialize":
         result = {"protocolVersion": (request.get("params") or {}).get("protocolVersion", "2025-06-18"),
-                  "capabilities": {"tools": {}}, "serverInfo": {"name": "sapba-auto-test", "version": "0.1.0"}}
+                  "capabilities": {"tools": {}}, "serverInfo": {"name": "sapba-auto-test", "version": "0.2.0"}}
     elif method == "ping":
         result = {}
     elif method == "tools/list":

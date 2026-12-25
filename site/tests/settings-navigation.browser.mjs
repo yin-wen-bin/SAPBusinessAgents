@@ -238,7 +238,8 @@ for (const locale of ['zh','en']) for (const width of [1440,1024,690,550,390]) {
  await input.selectOption('ready-model');
  await page.evaluate(()=>{window.fixture.rejectSave=true;});
  await saveModel.click();
- await page.locator('[data-sdk-alert][data-tone=error]').waitFor();
+ await card.locator('[data-feedback=save][data-tone=error]').waitFor();
+ assert.equal(await page.locator('[data-sdk-alert]').isVisible(),false);
  assert.equal(await input.inputValue(),'ready-model');
  assert.equal(await wbRow.locator('.environment-model strong').innerText(),'deepseek-v4.1-flash');
  await page.evaluate(()=>{window.fixture.rejectSave=false;});

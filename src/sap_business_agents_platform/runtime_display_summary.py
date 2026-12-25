@@ -4,8 +4,8 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import platform
 import re
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -42,15 +42,21 @@ class WorkBuddyDisplaySummary:
         value = {'status': 'not_checked', 'authenticated': None, 'identity': None,
                  'capabilities': {key: False for key in ('login', 'check', 'logout', 'switch_account')},
                  'blockers': [], 'operation': None, 'display_only': True}
-        if service is None or not service.lock.acquire(blocking=False):
-            return value
+        if service is None:
+            return {**value, 'failure_code': 'runtime_authentication_service_unavailable'}
+        if not service.lock.acquire(blocking=False):
+            # A busy reader is neither a signed-out account nor a running probe.
+            return None
         try:
             account = service.state.get('accounts', {}).get('workbuddy', {})
             for key in ('status', 'authenticated', 'identity', 'method', 'source', 'checked_at', 'revision', 'failure_code'):
                 if key in account:
                     value[key] = copy.deepcopy(account[key])
             if service.invalid_state or account.get('invalidation_pending'):
-                value.update(status='not_checked', authenticated=None, failure_code='runtime_authentication_check_required')
+                value.update(status='not_checked', authenticated=None, identity=None,
+                             failure_code='runtime_authentication_check_required')
+            if value['authenticated'] is not True:
+                value['identity'] = None
             # This is saved progress, never adapter capabilities()/observation().
             operations = [op for op in service.state.get('operations', {}).values()
                           if op.get('provider_id') == 'workbuddy']
@@ -112,9 +118,9 @@ class WorkBuddyDisplaySummary:
                     'selectable': False, 'check_status': 'not_checked', 'display_pending': True,
                     'last_check_status': check.get('status'), 'last_check_at': check.get('checked_at')})
         return {'enabled': enabled, 'revision': revision, 'binding': source_binding,
-                'update_preparation_supported': bool(state.get('installation')) and platform.system() == 'Windows',
+                'update_preparation_supported': bool(state.get('installation')) and sys.platform == 'win32',
                 'update_activation_automatic': True,'version_check_supported':True,
-                'update_supported':bool(state.get('installation')) and platform.system()=='Windows',
+                'update_supported':bool(state.get('installation')) and sys.platform == 'win32',
                 'snapshot_id': self._sequence, 'default_model_id': state.get('default_model_id'),
                 'environment_digest': key, 'runtime_configuration_revision': state.get('configuration_revision', 0),
                 'authentication': self._account(), 'models': models, **site, **versions,
@@ -123,19 +129,30 @@ class WorkBuddyDisplaySummary:
 
     def _values(self):
         metadata = self.cache.get('workbuddy')
+        # A lock miss must not be cached as a real account for the metadata TTL.
+        # Only retry the in-memory projection, not authentication or inspection.
         # Unknown/failed metadata must not launch another full inspection.
         complete = self.qualification.get('workbuddy', refresh=not metadata['status_refresh']['stale'])
+        service = getattr(self.manager, 'authentication_service', None)
+        if service is None:
+            metadata['authentication'] = complete['authentication'] = self._account()
+        elif 'authentication' in metadata and metadata['authentication'] is None:
+            metadata['authentication'] = self._account()
+            if metadata['authentication'] is None:
+                complete['status_refresh']['account_read_pending'] = True
+                return metadata, complete, False
         fresh = (not metadata['status_refresh']['stale'] and not complete['status_refresh']['stale']
                  and metadata.get('binding') == complete.get('_settings_binding'))
-        if fresh and getattr(self.manager, 'authentication_service', None):
+        if fresh and service is not None:
             account, checked = metadata.get('authentication') or {}, complete.get('authentication') or {}
             # A completed negative context check is authoritative display data,
             # not an unfinished refresh. Never promote a positive old result
             # over a changed account/revision. Execution still checks context.
             reviewed_negative = (isinstance(checked, dict) and checked.get('authenticated') is not True
                 and checked.get('authentication_context_status') == 'check_required')
-            fresh = isinstance(account, dict) and isinstance(checked, dict) and account.get('revision') == checked.get('revision') and (
-                account.get('status') == checked.get('status') or reviewed_negative)
+            fresh = (self._same_binding(metadata, complete) or (
+                reviewed_negative and isinstance(account, dict) and account.get('revision') is not None
+                and account['revision'] == checked.get('revision')))
         return metadata, complete, fresh
 
     def _status(self, metadata):
@@ -149,7 +166,8 @@ class WorkBuddyDisplaySummary:
         account, checked = metadata.get('authentication'), complete.get('authentication')
         return (bool(metadata.get('binding')) and metadata['binding'] == complete.get('_settings_binding')
                 and isinstance(account, dict) and isinstance(checked, dict)
-                and all(account.get(key) == checked.get(key) for key in ('revision', 'status')))
+                and account.get('revision') is not None
+                and all(account.get(key) == checked.get(key) for key in ('revision', 'status', 'authenticated', 'identity')))
 
     def get(self):
         metadata, complete, fresh = self._values()
@@ -157,7 +175,7 @@ class WorkBuddyDisplaySummary:
         for key in ('_settings_catalog', '_settings_binding'):
             value.pop(key, None)
         value.update(display_status=self._status(metadata), provider_implemented=True,
-                     platform_supported=platform.system() == 'Windows', model_discovery_supported=True,
+                     platform_supported=sys.platform == 'win32', model_discovery_supported=True,
                      selected=self.manager.default_provider_id == 'workbuddy')
         for key in ('default_model_id', 'environment_digest', 'runtime_configuration_revision',
                     'update_preparation_supported', 'update_activation_automatic', 'version_check_supported', 'update_supported',
@@ -174,13 +192,17 @@ class WorkBuddyDisplaySummary:
                 account.update(display_only=True, verification_pending=True,
                                capabilities={key: False for key in ('login', 'check', 'logout', 'switch_account')})
                 value['authentication'] = account
+            elif value['authentication'].get('authenticated') is True:
+                # A saved identity by itself does not prove the current site/environment.
+                value['authentication'] = {**value['authentication'], 'identity': None,
+                                           'authenticated': None, 'status': 'not_checked'}
             value['status_refresh'] = {**complete['status_refresh'], 'stale': True}
             value['blockers'] = list(dict.fromkeys([*value.get('blockers', []), 'runtime_status_pending']))
-        elif (getattr(self.manager, 'authentication_service', None)
-              and (value.get('authentication') or {}).get('authenticated') is not True):
+        elif (value.get('authentication') or {}).get('authenticated') is not True:
             # A finished display check may report a real authentication blocker.
             # Its capabilities permit explicit review, never model use/enablement.
             value.update(can_enable=False, selectable=False, authenticated=None, model_check_supported=False)
+            value['authentication']['identity'] = None
             value['blockers'] = list(dict.fromkeys([*value.get('blockers', []), 'runtime_authentication_check_required']))
         value['display_status']['last_confirmed_enabled'] = metadata.get('enabled')
         value['control_status'] = {'status': 'ready' if not metadata['status_refresh']['stale'] else 'unknown',
@@ -203,8 +225,7 @@ class WorkBuddyDisplaySummary:
                 result.update(catalog_status='pending', display_only=True)
                 for item in result.get('items', []):
                     item.update(selectable=False, display_pending=True, last_confirmed=True)
-            elif (getattr(self.manager, 'authentication_service', None)
-                  and (complete.get('authentication') or {}).get('authenticated') is not True):
+            elif (complete.get('authentication') or {}).get('authenticated') is not True:
                 for item in result.get('items', []):
                     item.update(selectable=False, compatibility_applicability={'status': 'authentication_required'})
         else:

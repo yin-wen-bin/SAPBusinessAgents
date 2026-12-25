@@ -107,7 +107,7 @@ async function harness(locale = "zh", {clock = false, provider, serve} = {}) {
     maintenance: provider => context.settingsUI.runtimeViews.get(provider).versionSection.controls,
     maintenanceValue: sdk => context.settingsUI.maintenanceSDK(sdk),
     loadRuntimes: (options = {incremental: true}) => context.settingsUI.load(false, options),
-    applyRuntimeResult: (payload) => context.settingsUI.applyRuntimeResult(payload),
+    applyRuntimeResult: (...args) => context.settingsUI.applyRuntimeResult(...args),
     updateAuthentication: (sdk, view) => context.settingsUI.maybeLoadAuthentication(sdk, view),
     refreshForms: provider => context.settingsUI.refreshViewForms(context.settingsUI.runtimeViews.get(provider)),
     visible: async (visible) => {document.hidden = !visible; documentEvents.visibilitychange?.(); await settle();},
@@ -640,6 +640,27 @@ test("Codex unknown check response persists across rerender and only reads on an
   assert.match(ui.root.textContent, /不自动重发/);
 });
 
+for (const locale of ["zh","en"]) test(locale + ": Codex timeout is unconfirmed, including older records without timings", async () => {
+  const ui = await harness(locale);
+  const check_status = "runtime_model_probe_timeout";
+  const item = {...model("model-a", true), check_status, selectable:false,
+    check:{compatible:false,status:check_status}, compatibility_applicability:{status:"failed"}};
+  let section = ui.render(sdk,{...catalog, items:[item]});
+  const badge = () => section.querySelector(".sdk-status").textContent;
+  assert.match(badge(), locale==="zh" ? /兼容性尚未确认/ : /Compatibility is unconfirmed/);
+  assert.doesNotMatch(badge(),/不兼容|incompatible|120|SDK/);
+  item.compatibility_applicability.status="check_required";
+  item.check.probe_diagnostics={phase:"sdk_connect",timeout_seconds:120,timeout_source:"sdk"};
+  section=ui.render(sdk,{...catalog, items:[item]});
+  assert.match(badge(), locale==="zh" ? /连接 SDK/ : /Connecting to the SDK/);
+  assert.doesNotMatch(badge(), /120/);
+  item.compatibility_applicability.status="authentication_required";
+  section=ui.render(sdk,{...catalog, items:[item]});
+  assert.equal(button(section, locale==="zh"?"检查兼容性":"Check compatibility").disabled,true);
+  assert.doesNotMatch(badge(), /SDK/);
+  assert.equal(ui.calls.length,0);
+});
+
 test("Codex new effort needs an explicit light check before save, preserving request bodies", async () => {
   const ui = await harness();
   ui.respond(async (url, options) => url.endsWith("/models/check") ? {check: {compatible: true}}
@@ -887,7 +908,7 @@ test("a GET already in flight before a confirmed mutation cannot overwrite that 
   let release; const held = new Promise(resolve => {release = resolve;});
   ui.respond(async () => {await held; return {items: [runtimeItem({enabled: false})], default_provider_id: "codex"};});
   const reading = ui.loadRuntimes();
-  ui.applyRuntimeResult({item: runtimeItem({enabled: true, runtime_configuration_revision: 3})});
+  ui.applyRuntimeResult({item: runtimeItem({enabled: true, runtime_configuration_revision: 3})}, 'workbuddy', true);
   release(); await reading;
   assert.ok(button(ui.root, "停用 Runtime"));
   assert.equal(button(ui.root, "启用 Runtime"), undefined);
@@ -1074,7 +1095,7 @@ test("WorkBuddy control fact revision is not replaced by model configuration rev
   const wb = {provider_id: "workbuddy", enabled: false, can_enable: true, installed: true,
     control_status: {revision: 299, status: "ready"}, runtime_configuration_revision: 0};
   ui.renderRuntimes([wb]);
-  ui.applyRuntimeResult({item: {...wb, enabled: true, control_status: {revision: 300, status: "ready"}}});
+  ui.applyRuntimeResult({item: {...wb, enabled: true, control_status: {revision: 300, status: "ready"}}}, 'workbuddy', true);
   assert.ok(button(ui.root, "停用 Runtime"));
   assert.equal(button(ui.root, "启用 Runtime"), undefined);
 });
@@ -1415,6 +1436,98 @@ test("SY04 a previous binding error cannot terminate an active WorkBuddy metadat
   assert.deepEqual(ui.writes(),[]);
 });
 
+const cacheBinding = {service_site_digest:"site",environment_digest:"env",runtime_configuration_revision:37};
+const currentAccount = {status:"authenticated",authenticated:true,revision:9,identity:"fixture",
+  service_site_digest:"site",authentication_context_status:"current",capabilities:{check:true},blockers:[]};
+const cacheChecking = () => ({...cacheBinding,model_check_supported:false,authenticated:null,
+  authentication:{...currentAccount,status:"not_checked",authenticated:null,identity:null,
+    last_successful_check:"2026-12-25T01:54:48Z",authentication_context_status:"check_required",
+    failure_code:"runtime_authentication_check_required",authentication_sync:{status:"checking"}}});
+const spinning = ui => ui.view.accountSection.querySelectorAll("p").some(p=>!p.hidden && p.dataset.working==="true");
+
+for (const compatible of [false,true]) test("WorkBuddy masked account during cache verification preserves check receipt: "+compatible,async()=>{
+  const initial={...cacheBinding,authentication:currentAccount};
+  const ui=await runtimePage("workbuddy","ready",{extra:initial});
+  await ui.pick("model-c");
+  let polls=0;
+  ui.respond(async(url,opt)=>{
+    if(url.endsWith("/models/check")){
+      ui.state.extra=cacheChecking();
+      ui.state.checked=compatible;
+      return {check:{model_id:"model-c",compatible,status:compatible?"compatible":"workbuddy_terminal_correction_stalled"}};
+    }
+    if(url.endsWith("/authentication")){
+      if(++polls===2) ui.state.extra=initial;
+      return {provider_id:"workbuddy",authentication:ui.state.extra.authentication};
+    }
+    return ui.serve(url,opt);
+  });
+  await ui.check().fire("click"); await settle();
+  assert.equal(Boolean(ui.view.stale),false);
+  assert.equal(spinning(ui),true);
+  assert.equal(ui.check().disabled,true);
+  assert.equal(ui.view.feedback.compatibility.hidden,false);
+  assert.equal(ui.view.boundSDK.authentication.identity,"fixture");
+  assert.doesNotMatch(ui.view.accountSection.querySelector(".sdk-facts").textContent,/fixture/);
+  await ui.advance(600000);
+  assert.equal(polls,2);
+  assert.equal(spinning(ui),false);
+  assert.equal(ui.view.bindingWarning,undefined);
+  assert.equal(ui.view.modelSection.querySelector("select").value,"model-c");
+  assert.equal(ui.view.sdk.default_model_id,"model-a");
+  assert.equal(ui.check().disabled,false);
+  assert.equal(ui.view.feedback.compatibility.hidden,false);
+  assert.equal(ui.view.feedback.compatibility.dataset.tone,compatible?"success":"error");
+  if (!compatible) assert.match(ui.view.feedback.compatibility.textContent,/未收到符合要求的最终结果/);
+  assert.equal(button(ui.view.card,"保存模型")?.disabled===false,compatible);
+  assert.deepEqual(ui.writes(),["POST"]);
+  assert.deepEqual(ui.timeouts(),[]);
+});
+
+test("WorkBuddy cache verification does not hide real changes or spin on a locked form",async()=>{
+  for(const change of [{environment_digest:"new"},{service_site_digest:"new"},{runtime_configuration_revision:38},
+    {default_model_id:"model-b"},{revision:10},{identity:"another"}]){
+    const ui=await runtimePage("workbuddy","ready",{extra:{...cacheBinding,authentication:currentAccount}});
+    await ui.pick("model-c");
+    ui.state.extra=cacheChecking();
+    if(change.identity) {
+      await reread(ui);
+      assert.equal(spinning(ui),true);
+      ui.state.extra={...cacheBinding,authentication:{...currentAccount,...change}};
+    } else if(change.revision) Object.assign(ui.state.extra.authentication,change);
+    else Object.assign(ui.state.extra,change);
+    await reread(ui);
+    await ui.advance(60000);
+    assert.equal(ui.view.stale,true);
+    assert.equal(spinning(ui),false);
+    assert.equal(ui.view.modelSection.querySelector("select").value,"model-c");
+    assert.equal(ui.check().disabled,true);
+    assert.deepEqual(ui.writes(),[]);
+    assert.deepEqual(ui.timeouts(),[]);
+  }
+});
+
+test("WorkBuddy cache verification read failure stops the spinner and allows a GET retry",async()=>{
+  const initial={...cacheBinding,authentication:currentAccount};
+  const ui=await runtimePage("workbuddy","ready",{extra:initial});
+  await ui.pick("model-c");
+  ui.state.extra=cacheChecking();
+  ui.respond(async(url,opt)=>{
+    if(url.endsWith("/authentication")) throw new Error("offline");
+    return ui.serve(url,opt);
+  });
+  await reread(ui); await ui.advance(60000);
+  assert.equal(spinning(ui),false);
+  assert.match(ui.view.syncError,/读取失败/);
+  assert.equal(ui.check().disabled,true);
+  ui.state.extra=initial;
+  await button(ui.view.card,"重新读取账号状态").fire("click"); await settle();
+  assert.equal(ui.check().disabled,false);
+  assert.equal(ui.view.modelSection.querySelector("select").value,"model-c");
+  assert.deepEqual(ui.writes(),[]);
+  assert.deepEqual(ui.timeouts(),[]);
+});
+
 test("AU03 AU07 deferred external verification retains a candidate until the same account is confirmed",async()=>{
   const auth={identity:"fixture",revision:1,authenticated:true,status:"authenticated",capabilities:{check:true},blockers:[]};
   const ui=await runtimePage("workbuddy","ready",{extra:{authentication:{...auth,authentication_sync:{status:"queued"}}}});
@@ -1658,14 +1771,178 @@ test("AC03 AC04 AC05 save and read errors are independent and never redispatch",
     assert.equal(ui.view.modelSection.querySelector("select").value,"model-b");
     if(fail==="accepted") {
       assert.equal(ui.view.readRetry.hidden,false);
-      assert.match(ui.root.querySelector("[data-sdk-alert]").textContent,/已更新/);
+      assert.match(ui.view.footer.querySelector('[data-feedback="save"]').textContent,/已更新/);
     }
-    if(fail==="unconfirmed") assert.match(ui.root.querySelector("[data-sdk-alert]").textContent,/保存结果尚未确认/);
-    if(fail==="rejected") assert.match(ui.root.querySelector("[data-sdk-alert]").textContent,/rejected/);
+    assert.equal(ui.root.querySelector("[data-sdk-alert]").hidden,true);
+    if(fail==="unconfirmed") assert.match(ui.view.feedback.save.textContent,/保存结果尚未确认/);
+    if(fail==="rejected") assert.match(ui.view.feedback.save.textContent,/rejected/);
     ui.state.phase="ready";ui.respond(ui.serve);await reread(ui);
     assert.deepEqual(ui.writes(),["PUT"]);
   }
 });
+
+const busyAccount = () => ({
+  authenticated:null, model_check_supported:false,
+  authentication:{status:"not_checked",authenticated:null,identity:null,display_only:true,capabilities:{}},
+  status_refresh:{status:"ready",running:false,stale:true,account_read_pending:true}
+});
+for (const provider of ["codex","workbuddy"]) {
+  test(provider+" recovers a busy account with GET, keeping the check separate from save", async()=>{
+    const ui=await runtimePage(provider);
+    await ui.pick("model-c");
+    const details=ui.view.accountSection.querySelector("details");
+    details.open=true;
+    ui.state.extra=busyAccount();
+    await ui.check().fire("click"); await settle();
+    const facts=()=>ui.view.accountSection.querySelector(".sdk-facts").textContent;
+    assert.match(facts(),/正在读取账号状态/);
+    assert.doesNotMatch(facts(),/身份未知|fixture/);
+    assert.equal(ui.view.reading,true);
+    assert.equal(ui.check().disabled,true);
+    assert.match(ui.view.feedback.compatibility.textContent,/model-c.*兼容性检查通过/);
+    ui.state.phase="ready";ui.state.extra={};
+    await ui.advance(999); assert.equal(ui.reads(),2);
+    await ui.advance(1);
+    assert.equal(ui.view.reading,false);
+    assert.match(facts(),/fixture/);
+    assert.equal(ui.view.accountSection.querySelector("details").open,true);
+    assert.equal(ui.check().disabled,false);
+    assert.equal(button(ui.view.card,"保存模型").disabled,false);
+    assert.equal(ui.view.modelSection.querySelector("select").value,"model-c");
+    assert.equal(ui.view.sdk.default_model_id,"model-a");
+    assert.match(ui.view.feedback.compatibility.textContent,/model-c.*兼容性检查通过/);
+    await ui.advance(600000);
+    assert.equal(ui.reads(),3);
+    assert.deepEqual(ui.writes(),["POST"]);
+    assert.deepEqual(ui.timeouts(),[]);
+  });
+  test(provider+" busy account cannot inherit the long qualification timer",async()=>{
+    const ui=await runtimePage(provider);
+    await ui.pick("model-c");await ui.check().fire("click");await settle();
+    ui.state.extra=busyAccount();
+    for(const ms of [1000,2000,5000]) await ui.advance(ms);
+    assert.equal(ui.reads(),5);
+    assert.equal(ui.view.reading,false);
+    assert.equal(ui.view.readRetry.hidden,true);
+    assert.match(ui.view.modelSection.textContent,/暂时无法读取账号.*兼容性检查结果已保留/);
+    assert.doesNotMatch(ui.view.accountSection.querySelector(".sdk-facts").textContent,/正在|fixture|身份未知/);
+    assert.equal(ui.check().disabled,true);
+    await ui.advance(600000); assert.equal(ui.reads(),5);
+    ui.state.extra={};ui.state.phase="ready";
+    await button(ui.view.modelSection,"重新读取账号状态").fire("click");await settle();
+    assert.equal(ui.reads(),6);assert.equal(ui.check().disabled,false);
+    assert.deepEqual(ui.writes(),["POST"]);
+    assert.deepEqual(ui.timeouts(),[]);
+  });
+  test(provider+" stale identity requires an exact account, site and environment match",async()=>{
+    const binding={environment_digest:"env",service_site_digest:"CN"};
+    for (const change of [{},{environment_digest:null},{service_site_digest:"INT"},{revision:2}]) {
+      const ui=await runtimePage(provider,"ready",{extra:{...binding}});
+      await ui.pick("model-c");
+      ui.state.extra={...binding,...change,authentication:{...ui.view.sdk.authentication,revision:change.revision??1}};
+      await ui.check().fire("click");await settle();
+      const facts=ui.view.accountSection.querySelector(".sdk-facts").textContent;
+      if (!Object.keys(change).length) assert.match(facts,/上次已认证 · 正在核对.*fixture/);
+      else assert.doesNotMatch(facts,/fixture/);
+      assert.equal(ui.check().disabled,true);
+      await ui.visible(false);
+    }
+  });
+  test(provider+" sign-out during a check retires the receipt without discarding the picker",async()=>{
+    const ui=await runtimePage(provider);
+    await ui.pick("model-c");
+    ui.state.extra=busyAccount();
+    await ui.check().fire("click"); await settle();
+    ui.state.phase="ready";ui.state.extra={authenticated:false,authentication:{
+      status:"signed_out",authenticated:false,identity:null,revision:2,capabilities:{login:true,check:true}}};
+    await ui.advance(1000);
+    assert.equal(ui.view.feedback.compatibility.hidden,true);
+    assert.doesNotMatch(ui.view.accountSection.querySelector(".sdk-facts").textContent,/fixture|已认证/);
+    assert.equal(ui.view.modelSection.querySelector("select").value,"model-c");
+    assert.equal(ui.check().disabled,true);
+    assert.equal(ui.view.accountSection.querySelector('[data-auth-action="login"]').disabled,false);
+    assert.deepEqual(ui.writes(),["POST"]);
+    assert.deepEqual(ui.timeouts(),[]);
+  });
+}
+
+for (const provider of ["codex","workbuddy"]) test(provider+" keeps a scoped receipt while a real qualification runs beyond the idle read budget", async()=>{
+  const ui=await runtimePage(provider);
+  await ui.pick("model-c");
+  const check=ui.check();
+  const sent=check.fire("click");
+  assert.equal(ui.view.feedback.compatibility.dataset.tone,"progress");
+  assert.ok(ui.view.modelSection.contains(ui.view.feedback.compatibility));
+  await sent; await settle();
+  await ui.advance(11000);
+  assert.match(ui.view.feedback.compatibility.textContent,/兼容性检查通过/);
+  assert.equal(ui.view.reading,true);
+  assert.equal(ui.check().disabled,true);
+  await ui.visible(false);
+  const paused=ui.reads(); await ui.advance(60000);
+  assert.equal(ui.reads(),paused);
+  ui.state.phase="ready";await ui.visible(true);await settle();
+  assert.equal(ui.view.reading,false);
+  assert.equal(ui.check().disabled,false);
+  assert.equal(button(ui.view.card,"保存模型").disabled,false);
+  assert.match(ui.view.modelSection.textContent,/可以保存，尚未切换/);
+  assert.equal(ui.view.sdk.default_model_id,"model-a");
+  await ui.pick("model-a");
+  assert.equal(ui.view.feedback.compatibility.hidden,true);
+  assert.deepEqual(ui.writes(),["POST"]);
+  assert.deepEqual(ui.timeouts(),[]);
+});
+
+test("WorkBuddy resumes deferred account verification without repeating a check",async()=>{
+  const ui=await runtimePage("workbuddy");
+  await ui.pick("model-c");
+  const auth={...ui.view.sdk.authentication,authentication_sync:{status:"deferred"}};
+  ui.state.extra={authentication:auth};
+  let reads=0;
+  ui.respond(async(url,opt)=>{
+    if(url.endsWith("/authentication")){
+      reads++;
+      if(reads===1)return {authentication:auth};
+      ui.state.extra={};ui.state.phase="ready";
+    }
+    return ui.serve(url,opt);
+  });
+  await ui.check().fire("click"); await settle(); await ui.advance(2000);
+  assert.equal(reads,1);
+  await ui.visible(false);await ui.advance(15000);assert.equal(reads,1);
+  await ui.visible(true);await ui.advance(1);await settle();
+  assert.equal(reads,2);
+  assert.equal(ui.view.feedback.compatibility.dataset.tone,"success");
+  assert.equal(ui.check().disabled,false);
+  assert.deepEqual(ui.writes(),["POST"]);
+  assert.deepEqual(ui.timeouts(),[]);
+});
+
+for (const provider of ["workbuddy","codex"]) {
+  test(provider+" rejects foreign model checks, even if the other job is compatible", async()=>{
+    const ui=await runtimePage(provider);
+    await ui.pick("model-c");
+    ui.respond(async(url,opt)=>opt.method==="POST" ?
+      {check:{compatible:true,model_id:"another",source_job_id:"old"},request:{job_id:"new",status:"completed"}} : ui.serve(url,opt));
+    await ui.check().fire("click");
+    assert.equal(ui.view.feedback.compatibility.dataset.tone,"error");
+    assert.match(ui.view.feedback.compatibility.textContent,/尚未确认/);
+    assert.equal(ui.view.sdk.default_model_id,"model-a");
+    assert.deepEqual(ui.writes(),["POST"]);
+  });
+  test(provider+" rejects a mismatched save or activation receipt", async()=>{
+    const ui=await runtimePage(provider);
+    await ui.pick("model-b");
+    ui.respond(async(url,opt)=>opt.method==="PUT" ?
+      {item:{provider_id:provider,default_model_id:"other"}} : ui.serve(url,opt));
+    await button(ui.view.card,"保存模型").fire("click");await settle();
+    assert.match(ui.view.feedback.save.textContent,/保存结果尚未确认/);
+    assert.equal(ui.view.sdk.default_model_id,"model-a");
+    assert.deepEqual(ui.writes(),["PUT"]);
+    assert.throws(()=>ui.applyRuntimeResult({item:{provider_id:provider,enabled:true}},provider,false),/未确认/);
+    assert.throws(()=>ui.applyRuntimeResult({item:{provider_id:"other",enabled:true}},provider,true),/未确认/);
+  });
+}
 
 test("WB10 only the original model and request can resolve an uncertain check",async()=>{
   const ui=await runtimePage("workbuddy");
@@ -1691,6 +1968,7 @@ test("WB10 only the original model and request can resolve an uncertain check",a
   status="completed"; ui.state.checked=true;
   await ui.check().fire("click"); await settle();
   assert.ok(!ui.stored.has("sapba.workbuddy.model-check.model-c"));
+  assert.match(ui.view.feedback.compatibility.textContent,/尚未确认/,"job completion without a check is not compatibility");
   assert.equal(button(ui.view.card,"保存模型").disabled,false);
   assert.deepEqual(ui.writes(),["POST"]);
 });
@@ -1708,7 +1986,7 @@ test("CX07 opening another page with an uncertain effort never dispatches a seco
   await next.check().fire("click");
   assert.equal(next.calls.length,calls+1);
   assert.match(next.calls.at(-1).url,/codex\/models$/);
-  assert.match(next.root.querySelector("[data-sdk-alert]").textContent,/检查结果尚未确认/);
+  assert.match(next.view.feedback.compatibility.textContent,/检查结果尚未确认/);
   assert.deepEqual(next.writes(),[]);
 });
 
@@ -1721,7 +1999,7 @@ test("CX08 eligibility changed during the save preflight rejects all writes",asy
     const ui=await runtimePage(provider);
     await ui.pick("model-b");ui.state.catalog=change;
     await button(ui.view.card,"保存模型").fire("click");
-    assert.match(ui.root.querySelector("[data-sdk-alert]").textContent,/绑定已变化/);
+    assert.match(ui.view.feedback.save.textContent,/绑定已变化/);
     assert.equal(ui.view.sdk.default_model_id,"model-a");
     assert.deepEqual(ui.writes(),[]);
   }
