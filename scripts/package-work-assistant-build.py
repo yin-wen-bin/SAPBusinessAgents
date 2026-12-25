@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import stat
@@ -50,8 +51,9 @@ def package(src,index,kit,node,output):
             raise ValueError("unsafe package")
         if json.loads((folder/"package.json").read_bytes())["version"]!=entry["version"]:
             raise ValueError("unlocked package: "+name)
-        for d,dirs,names in folder.walk(follow_symlinks=False):
-            if any((d/n).is_symlink() or (d/n).is_junction() for n in dirs):
+        for directory,dirs,names in os.walk(folder, followlinks=False):
+            d=Path(directory)
+            if any((d/n).is_symlink() or (d/n).lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT for n in dirs):
                 raise ValueError("package link")
             dirs[:]=[n for n in dirs if n!="node_modules" and n not in {".git",".cache"}]
             for n in names:

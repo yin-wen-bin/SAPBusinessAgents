@@ -211,7 +211,9 @@ def test_401_without_worker_terminal_is_fast_and_cleanup_is_owned(tmp_path, monk
     owner, binding = supervisor(tmp_path, monkeypatch)
     release = owner.environment.release()
     if scenario.startswith('trace'):
-        release.update(cli_version='2.141.0', cli_path=str(getattr(sys, '_base_executable', sys.executable)))
+        # Windows reports the image behind a managed Python installation's
+        # directory alias. Bind the fixture to that image, not the alias.
+        release.update(cli_version='2.141.0', cli_path=str(Path(release['python_path']).resolve(strict=True)))
         from sap_business_agents_platform import workbuddy_failure_watch as module
         original = module.OwnedFailureWatch
         monkeypatch.setattr(module, 'OwnedFailureWatch', lambda *args, **kw: original(*args, **kw, root=tmp_path/'traces'))

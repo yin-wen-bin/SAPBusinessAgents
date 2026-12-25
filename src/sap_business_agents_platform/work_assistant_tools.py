@@ -613,7 +613,9 @@ def _verified_browser_files(root):
         raise ValueError("work_test_browser_not_installed")
     files, dirs = {}, set()
     for p in root.rglob("*"):
-        if p != p.resolve() or p.is_symlink() or p.is_junction():
+        # lstat detects Windows reparse points on Python 3.11 as well.
+        if (p != p.resolve() or p.is_symlink()
+                or getattr(p.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
             raise ValueError("work_test_browser_asset_unverified")
         name = p.relative_to(root).as_posix()
         if p.is_dir():
