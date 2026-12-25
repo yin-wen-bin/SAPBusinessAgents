@@ -2,3 +2,6 @@ data/catalog-seed/catalog.json text eol=lf
 data/catalog-seed/migration-report.json text eol=lf
 data/catalog-seed/sha256-manifest.json text eol=lf
 config/odata-services.json text eol=lf
+# Runtime compatibility checks these two approved files byte for byte.
+src/sap_business_agents_platform/runtime_validation.py text eol=lf
+src/sap_business_agents_platform/runtime_validation_checker.py text eol=lf
