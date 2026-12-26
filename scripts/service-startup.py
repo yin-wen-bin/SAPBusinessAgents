@@ -1701,7 +1701,8 @@ def activate_sdk(args):
     manifest=json.loads((Path(record['base']['archive'])/'manifest.json').read_bytes())
     bind_frozen_imports(Path(record['base']['archive']),manifest)
     from sap_business_agents_platform.sdk_activation_handoff import inventory, verify_executor
-    identity_record=verify_executor(inventory(pids=[os.getpid(),ticket['api']['pid']]),os.getpid(),ticket['api']['pid'],ticket['api'],ticket['command'])
+    identity_record=verify_executor(inventory(pids=[os.getpid(),os.getppid(),ticket['api']['pid']]),
+        os.getpid(),ticket['api']['pid'],ticket['api'],ticket['command'],environment=record['base']['environment'])
     control.atomic(area/'executor-ready.json',{'ticket_digest':ticket['digest'],'identity':identity_record})
     while time.time()<ticket['expires_at']:
         accepted_path=area/'executor-accepted.json'

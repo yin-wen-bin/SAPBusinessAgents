@@ -10,6 +10,7 @@ import ntpath
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 import uuid
 
@@ -55,13 +56,44 @@ def create_executor(command,root,run=subprocess.run):
     return created
 
 
-def verify_executor(rows,executor_pid,api_pid,expected_api,expected_command):
+def _base_images(env):
+    # Runtime records store the resolved path. A Python distribution may
+    # have launched through a junction. Never resolve paths supplied by a PID.
+    base=env['base_python']
+    yield base
+    alias=getattr(sys,'_base_executable',None)
+    if alias and not _same_image(alias,base):
+        try:
+            if _same_image(str(Path(alias).resolve(strict=True)),base):
+                yield alias
+        except (OSError,RuntimeError):
+            return
+
+
+def _redirected(child,parent,command,env):
+    # Windows venv launchers replace argv[0], leaving one or two spaces
+    # before the original flags. Match the *entire* remaining command verbatim.
+    if (not env or not parent or not parent['birth'] or parent['birth']>child['birth']
+            or parent['sid']!=child['sid'] or parent['command']!=command
+            or not _same_image(parent.get('image'),env['python'])):
+        return False
+    prefix=subprocess.list2cmdline([env['python']])+' '
+    if not command.startswith(prefix+'-I -B -X sapba_handoff='):
+        return False
+    args=command[len(prefix):]
+    images=tuple(_base_images(env))
+    return (any(_same_image(child.get('image'),path) for path in images)
+            and any(child['command']==f'"{path}"{space}{args}' for path in images for space in (' ','  ')))
+
+
+def verify_executor(rows,executor_pid,api_pid,expected_api,expected_command,*,environment=None):
     by_id={int(row['pid']):row for row in rows['processes']}
     child=by_id.get(executor_pid);api=by_id.get(api_pid)
     if (not child or not api or child is api or not rows['sid'] or not api['birth'] or not child['birth']
             or api['birth']!=expected_api['birth'] or api['sid']!=expected_api['sid'] or api['sid']!=rows['sid']
             or api['command']!=expected_api['command']
-            or child['sid']!=rows['sid'] or child['command']!=expected_command):
+            or child['sid']!=rows['sid'] or (child['command']!=expected_command
+                and not _redirected(child,by_id.get(child['parent']),expected_command,environment))):
         raise blocked('identity')
     seen=set();row=child
     while row and row['parent']:
@@ -92,17 +124,17 @@ def verify_ready(rows,created,ready,api,command,env):
             or any(launcher[k]!=created.get(k) for k in ('pid','birth','sid','command'))):
         raise blocked('identity')
     verify_executor(rows,created['pid'],api['pid'],api,command)
-    identity=verify_executor(rows,claimed['pid'],api['pid'],api,command)
+    identity=verify_executor(rows,claimed['pid'],api['pid'],api,command,environment=env)
     child=by_id[claimed['pid']]
     if (identity!=claimed or (child is not launcher and
             (child['parent']!=launcher['pid'] or child['birth']<launcher['birth']
-             or not _same_image(child.get('image'),env['base_python'])))):
+             or not any(_same_image(child.get('image'),path) for path in _base_images(env))))):
         raise blocked('identity')
     # On Windows the *old API* may also be a venv child. Reject a sibling
     # underneath its verified redirector: stopping that tree would kill both.
     api_parent=by_id.get(by_id[api['pid']]['parent'])
     if (api_parent and _same_image(api_parent.get('image'),env['python'])
-            and api_parent['birth']<=api['birth'] and api_parent['command']==api['command']):
+            and api_parent['birth']<=api['birth']):
         cursor=launcher
         while cursor:
             if cursor['pid']==api_parent['pid']:

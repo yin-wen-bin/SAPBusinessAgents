@@ -148,7 +148,8 @@ def _environment(scratch, tool):
 
 @contextmanager
 def _disposable(root):
-    work=Path(tempfile.mkdtemp(prefix="execution-",dir=root))
+    # Leave room for extension DLL names in the Windows loader's path buffer.
+    work=Path(tempfile.mkdtemp(prefix="x-",dir=root))
     if work.parent != root or work.resolve()!=work:
         raise IsolationError("workspace_root")
     try:
@@ -204,6 +205,11 @@ def run_engineering(ws, mode, rel, arguments, stop_check):
         _acl(work, src, "/grant", "*"+ident[2]+":(OI)(CI)RX")
         _acl(work, scratch, "/grant", "*"+ident[2]+":(OI)(CI)M")
         _acl(work, scratch, "/setintegritylevel", "(OI)(CI)L")
+        if mode == "pytest":
+            # pytest inspects the parent of rootdir for collection hooks. Keep
+            # that parent inside the read-only source ACL, not the private root.
+            src = src / "p"
+            src.mkdir()
         py=_python_tools(tool,mode=="pytest",stop)
         _source_copy(ws,src,stop)
         env=_environment(scratch,tool)
