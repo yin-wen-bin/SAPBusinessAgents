@@ -137,7 +137,9 @@ def test_real_worker_mcp_report_to_native_terminal_without_second_report(tmp_pat
         ToolUseBlock=Use, ToolResultBlock=type('ToolResult',(),{}), PermissionResultAllow=SimpleNamespace,
         PermissionResultDeny=SimpleNamespace, HookMatcher=SimpleNamespace,tool=decorate,
         create_sdk_mcp_server=lambda name,tools:SimpleNamespace(tools=tools)))
-    monkeypatch.setattr(worker,'read_frame',lambda: replies.get(timeout=3))
+    # The real pipe blocks while the supervisor validates the report. Let
+    # run_worker's existing 10 s deadline control the whole exchange.
+    monkeypatch.setattr(worker,'read_frame',replies.get)
     def send(kind,**value):
         if kind in {'tool_call','schema_check'}: frames.put_nowait((kind,value))
         outputs.append((kind,value))
@@ -166,7 +168,12 @@ def test_real_worker_mcp_report_to_native_terminal_without_second_report(tmp_pat
                 'payload':{'cwd':str(tmp_path),'prompt':'Synthetic','output_schema':schema,'timeout_ms':1800000,
                     'tools':[{'name':'sap_final_report_validate','description':'fixture','inputSchema':{}}]}},send),timeout=10)
         finally:
-            task.cancel(); await asyncio.gather(task,return_exceptions=True)
+            # Release the single blocking read even on timeout or cancellation.
+            replies.put_nowait(None)
+            task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
+            if not task.cancelled():
+                task.result()
     if native:
         result=asyncio.run(run_worker())
         assert checks.accepts_native_result(result['text'])

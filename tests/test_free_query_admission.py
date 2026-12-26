@@ -173,6 +173,13 @@ def test_dispatch_rechecks_after_slow_admission_without_spawning(tmp_path, monke
             if change == "cancel": assert await supervisor.cancel("offline")
             elif change == "site": current.update(make_configuration("international", 2))
             elif change == "auth": current["authentication_revision"] = 5
+            elif change == "deadline":
+                # Windows Python 3.11 may still be on the same monotonic tick
+                # after the event loop yields. Expire the 1 ms budget within
+                # the blocked admission, before allowing the worker to return.
+                expire = time.monotonic() + .001
+                while time.monotonic() < expire:
+                    await asyncio.sleep(.001)
         finally: release.set()
         with pytest.raises(WorkBuddyError) as caught: await task
         assert caught.value.code == code
