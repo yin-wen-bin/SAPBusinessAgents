@@ -71,6 +71,32 @@ def test_drain_closes_admissions_and_never_holds_deployment_lock(tmp_path):
     assert not (directory(tmp_path) / 'maintenance.json').exists()
 
 
+def test_ack_reader_excludes_maintenance_marker_removal(tmp_path, monkeypatch):
+    marker = directory(tmp_path) / 'maintenance.json'
+    reading, release = threading.Event(), threading.Event()
+    original = Path.read_bytes
+    with participant(tmp_path) as p:
+        def pause_read(path):
+            if path == marker and threading.current_thread() is p.thread:
+                with path.open('rb') as stream:
+                    reading.set()
+                    assert release.wait(5)
+                    return stream.read()
+            return original(path)
+
+        monkeypatch.setattr(Path, 'read_bytes', pause_read)
+        with c.mcp_maintenance(tmp_path):
+            try:
+                assert reading.wait(5)
+                # The same exclusive lock protects removal of maintenance.json.
+                with pytest.raises(c.StartupBlocked, match='startup_coordination_busy'):
+                    with c.file_lock(directory(tmp_path) / 'control.lock'):
+                        pass
+            finally:
+                release.set()
+    assert not marker.exists()
+
+
 def test_live_nonce_is_required_and_source_bound(tmp_path):
     with participant(tmp_path) as p:
         assert c.mcp_quiescent_pids(tmp_path, [row(os.getpid())], ROOT) == set()

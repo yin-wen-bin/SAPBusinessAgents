@@ -331,9 +331,12 @@ class MCPParticipant:
     def _acknowledge(self):
         while not self.stop.wait(.05):
             try:
-                marker = _mcp_file(self.directory, 'maintenance.json')
-                if not marker.exists(): continue
-                value = json.loads(marker.read_bytes())
+                if not (self.directory / 'maintenance.json').exists(): continue
+                # Windows cannot unlink an open marker. Share the same lock
+                # its owner uses for replacement/removal, only while reading.
+                with file_lock(_mcp_file(self.directory, 'control.lock'), shared=True):
+                    marker = _mcp_file(self.directory, 'maintenance.json')
+                    value = json.loads(marker.read_bytes())
                 if value.get('protocol') != MCP_PROTOCOL or value.get('root') != str(self.root): continue
                 # The launcher separately owns the exclusive operation lock.
                 # This live nonce response proves a participant, not idleness.
