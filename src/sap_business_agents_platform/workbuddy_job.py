@@ -9,6 +9,7 @@ from ctypes import wintypes as w
 class WindowsJob:
     def __init__(self):
         self.handle = None
+        self._exit_handles = []
         if os.name != "nt":
             return
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -61,14 +62,14 @@ class WindowsJob:
             self.kernel.CloseHandle(process)
 
     def close(self) -> None:
+        for handle in self._exit_handles:
+            self.kernel.CloseHandle(handle)
+        self._exit_handles.clear()
         if self.handle:
             self.kernel.CloseHandle(self.handle)
             self.handle = None
 
-    def cli_processes(self, cli_path):
-        """Only matching images inside this exact Job Object; no global scan."""
-        if self.handle is None:
-            return {}
+    def _member_pids(self):
         class Members(ctypes.Structure):
             _fields_ = [('assigned', w.DWORD), ('count', w.DWORD), ('pids', ctypes.c_size_t * 256)]
         members = Members()
@@ -76,10 +77,42 @@ class WindowsJob:
             raise OSError(ctypes.get_last_error(), 'job_members_unavailable')
         if members.count > 256:
             raise OSError('job_members_limit')
+        return members.pids[:members.count]
+
+    def track_exits(self) -> None:
+        """Pin current members before termination. Job accounting can reach
+        zero before Windows has signalled the individual process objects."""
+        if self.handle is None:
+            return
+        kernel = self.kernel
+        kernel.IsProcessInJob.argtypes = [w.HANDLE, w.HANDLE, ctypes.POINTER(w.BOOL)]
+        kernel.IsProcessInJob.restype = w.BOOL
+        for pid in self._member_pids():
+            handle = kernel.OpenProcess(0x100000 | 0x0400, False, pid)  # synchronize + query only
+            if not handle:
+                error = ctypes.get_last_error()
+                if error == 87:  # process object already gone
+                    continue
+                raise OSError(error, "job_exit_handle_unavailable")
+            member = w.BOOL()
+            try:
+                if not kernel.IsProcessInJob(handle, self.handle, ctypes.byref(member)):
+                    raise OSError(ctypes.get_last_error(), "job_membership_unconfirmed")
+                if member.value:
+                    self._exit_handles.append(handle)
+                    handle = None
+            finally:
+                if handle:
+                    kernel.CloseHandle(handle)
+
+    def cli_processes(self, cli_path):
+        """Only matching images inside this exact Job Object; no global scan."""
+        if self.handle is None:
+            return {}
         self.kernel.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, ctypes.POINTER(w.DWORD)]
         self.kernel.QueryFullProcessImageNameW.restype = w.BOOL
         result = {}
-        for pid in members.pids[:members.count]:
+        for pid in self._member_pids():
             handle = self.kernel.OpenProcess(0x1000, False, pid)
             if not handle:
                 continue
@@ -108,7 +141,14 @@ class WindowsJob:
         value = Accounting()
         if not self.kernel.QueryInformationJobObject(self.handle, 1, ctypes.byref(value), ctypes.sizeof(value), None):
             return False
-        return value.active == 0
+        return value.active == 0 and all(_signalled(self.kernel, handle) is True for handle in self._exit_handles)
+
+
+def _signalled(kernel, handle) -> bool | None:
+    kernel.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
+    kernel.WaitForSingleObject.restype = w.DWORD
+    status = kernel.WaitForSingleObject(handle, 0)
+    return True if status == 0 else False if status == 258 else None
 
 
 def process_identity(pid: int) -> str | None:
@@ -125,7 +165,7 @@ def process_identity(pid: int) -> str | None:
     kernel.OpenProcess.restype = w.HANDLE
     kernel.CloseHandle.argtypes = [w.HANDLE]
     kernel.GetProcessTimes.argtypes = [w.HANDLE] + [ctypes.POINTER(w.FILETIME)] * 4
-    handle = kernel.OpenProcess(0x1000, False, pid)
+    handle = kernel.OpenProcess(0x100000 | 0x1000, False, pid)
     if not handle:
         # Access denied cannot be treated as absence.
         if ctypes.get_last_error() == 5:
@@ -135,6 +175,10 @@ def process_identity(pid: int) -> str | None:
     try:
         if not kernel.GetProcessTimes(handle, *(ctypes.byref(value) for value in values)):
             return "unknown"
+        # A retained handle can keep the PID and birth time visible after exit.
+        exited = _signalled(kernel, handle)
+        if exited is not False:
+            return None if exited else "unknown"
         return str((values[0].dwHighDateTime << 32) | values[0].dwLowDateTime)
     finally:
         kernel.CloseHandle(handle)

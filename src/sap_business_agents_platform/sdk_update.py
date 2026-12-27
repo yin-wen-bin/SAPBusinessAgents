@@ -119,6 +119,11 @@ class OwnedPip:
         finally:
             deadline=self.clock()+self.cleanup_seconds
             # The gated helper cannot spawn pip if Job attachment failed.
+            tracked=True
+            try:
+                if not job.empty(): job.track_exits()
+            except OSError:
+                tracked=False  # still terminate the owned job; never issue a clean receipt
             try:
                 if not job.empty(): job.terminate()
                 if process is not None and process.poll() is None: process.kill()
@@ -133,6 +138,9 @@ class OwnedPip:
             job.close()
             if reader: reader.join(timeout=1)
             if process and process.stdout: process.stdout.close()
+            if not tracked:
+                progress(phase='cleanup',status='cleanup_pending',cleanup_complete=False)
+                raise failure('sdk_update_cleanup_unconfirmed','cleanup',cleanup_complete=False) from error
             progress(phase=phase,status='running',cleanup_complete=True,process_id=None,process_identity=None)
         if error:
             error.detail['cleanup_complete']=True

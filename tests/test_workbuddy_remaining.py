@@ -281,7 +281,9 @@ def test_harness_denies_before_business_read_and_uses_native_schema(tmp_path, mo
     from tests.runtime_native_trace_fixture import inconclusive_terminal
     # Advance only the owning modules' clock, leaving asyncio's clock intact.
     # Preparation must consume the request budget even when it exceeds a second.
-    clock = [time.monotonic()]
+    # Use an exactly representable origin: a fractional host uptime can lose
+    # a millisecond when converting (deadline - now) back to integer ms.
+    clock = [1024.0]
     preparation_seconds = 1.25
     controlled_time = SimpleNamespace(monotonic=lambda: clock[0])
     for timed_module in (module, runtime_contract, runtime_harness):

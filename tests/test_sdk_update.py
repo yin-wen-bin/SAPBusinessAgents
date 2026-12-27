@@ -238,8 +238,9 @@ def test_explicit_review_keeps_original_error_but_not_false_current_failure(tmp_
 
 
 @pytest.mark.skipif(os.name!='nt',reason='Codex staged installer is Windows-only')
-@pytest.mark.parametrize('timeout_kind',['budget','stall'])
+@pytest.mark.parametrize('timeout_kind',['budget','stall','unobservable'])
 def test_owned_job_cleans_synthetic_descendants_on_timeout(tmp_path,monkeypatch,timeout_kind):
+    import _winapi
     import subprocess
     from sap_business_agents_platform.sdk_update import OwnedPip
     from sap_business_agents_platform.workbuddy_job import process_identity
@@ -261,9 +262,38 @@ def test_owned_job_cleans_synthetic_descendants_on_timeout(tmp_path,monkeypatch,
         now=time.monotonic()
         if ready[0] is None and record.is_file():ready[0]=now
         return now-ready[0] if ready[0] is not None else (20 if now-started>10 else 0)
-    with pytest.raises(SDKManagerError) as caught:
-        OwnedPip(clock=clock).run(['fixture-hang',str(record)],phase='downloading',seconds=.8 if timeout_kind=='budget' else 10,
-                       idle_seconds=.8 if timeout_kind=='stall' else None,progress=lambda **v:events.append(v))
+    # Another observer can keep the process object (and PID) alive after exit.
+    tracked = module.WindowsJob.track_exits
+    handles = []
+    def observe(job):
+        pid = json.loads(record.read_bytes())['child']
+        handles.append(_winapi.OpenProcess(0x100000, False, pid))  # SYNCHRONIZE
+        assert _winapi.WaitForSingleObject(handles[0], 0) == _winapi.WAIT_TIMEOUT
+        assert process_identity(pid) not in {None, 'unknown'}
+        tracked(job)
+        if timeout_kind == 'unobservable':
+            raise OSError('job_membership_unconfirmed')
+    def progress(**event):
+        events.append(event)
+        if event.get('cleanup_complete'):
+            assert _winapi.WaitForSingleObject(handles[0], 0) == _winapi.WAIT_OBJECT_0
+    monkeypatch.setattr(module.WindowsJob, 'track_exits', observe)
+    try:
+        with pytest.raises(SDKManagerError) as caught:
+            OwnedPip(clock=clock).run(['fixture-hang',str(record)],phase='downloading',seconds=10 if timeout_kind=='stall' else .8,
+                           idle_seconds=.8 if timeout_kind=='stall' else None,progress=progress)
+        assert len(handles) == 1
+        assert _winapi.WaitForSingleObject(handles[0], 0) == _winapi.WAIT_OBJECT_0
+        assert process_identity(json.loads(record.read_bytes())['child']) is None
+    finally:
+        for handle in handles:
+            _winapi.CloseHandle(handle)
+    if timeout_kind == 'unobservable':
+        assert caught.value.code == 'sdk_update_cleanup_unconfirmed'
+        assert caught.value.detail['cleanup_complete'] is False
+        assert events[-1]['status'] == 'cleanup_pending'
+        assert not any(event.get('cleanup_complete') for event in events)
+        return
     assert caught.value.code==('sdk_download_timeout' if timeout_kind=='budget' else 'sdk_download_stalled')
     assert caught.value.detail['cleanup_complete']
     assert record.is_file() and process_identity(json.loads(record.read_bytes())['child']) is None

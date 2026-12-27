@@ -26,7 +26,9 @@ def main() -> int:
         if importlib.util.find_spec("pip_audit") is None:
             parser.error('pip-audit is missing; install the project with .[dev] in your validation environment.')
         commands.extend([
-            ([sys.executable, "-m", "pytest", "-q"], ROOT),
+            # Collection imports packaged Agent modules. Their approved trees
+            # must not acquire .pyc files before the integrity checks run.
+            ([sys.executable, "-B", "-m", "pytest", "-q"], ROOT),
             ([sys.executable, "-m", "pip_audit", "--local", "--skip-editable", "--progress-spinner", "off"], ROOT),
         ])
     if args.scope in {"all", "site"}:

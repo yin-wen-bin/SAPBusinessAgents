@@ -195,7 +195,7 @@ def test_protected_core_cannot_be_disabled_or_replaced(tmp_path):
     manifest = next(item for item in official_plugin_manifests() if item.plugin_id == "embedded-sap-odata")
     altered = manifest.model_copy(update={"version": "9.0.0"})
     instance.manifest_root.mkdir()
-    (instance.manifest_root / "replacement.json").write_text(altered.model_dump_json())
+    (instance.manifest_root / "replacement.json").write_text(altered.model_dump_json(), encoding="utf-8")
     assert instance.rescan()["errors"]
     assert instance.get("embedded-sap-odata")["version"] == "2.0.0"
     assert instance.get("embedded-sap-odata")["enabled"] is True

@@ -27,6 +27,22 @@ def test_prepush_stops_after_failed_documentation(monkeypatch):
     assert 'scripts/documentation.py' in calls[0]
 
 
+def test_prepush_keeps_agent_packages_bytecode_free(monkeypatch):
+    entry = _entry()
+    monkeypatch.setattr(sys, 'argv', ['prepush.py', '--scope', 'python'])
+    monkeypatch.setattr(entry.__globals__['importlib'].util, 'find_spec', lambda name: object())
+    calls = []
+
+    def record(command, **kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, 'run', record)
+    assert entry() == 0
+    assert calls[0][:4] == [sys.executable, '-B', '-m', 'pytest']
+    assert calls[1][1:3] == ['-m', 'pip_audit']
+
+
 def test_prepush_requires_sdk_free_environment_when_requested(monkeypatch):
     entry = _entry()
     monkeypatch.setattr(sys, 'argv', ['prepush.py', '--scope', 'python', '--require-no-workbuddy'])

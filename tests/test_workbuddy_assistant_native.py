@@ -2,7 +2,7 @@
 import asyncio
 import base64
 import json
-
+import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -149,8 +149,22 @@ def fixture_binding(ctx, binding, *features):
     return binding
 
 
-def test_workbuddy_verified_multimodal_and_private_resume(tmp_path,monkeypatch):
+@pytest.mark.parametrize("aliased_temp", [False, True])
+def test_workbuddy_verified_multimodal_and_private_resume(tmp_path,monkeypatch,aliased_temp):
     import hashlib
+    if aliased_temp:
+        # Exercise a non-canonical TEMP on every OS, including Windows volumes
+        # with 8.3 names disabled. The worker must still receive a canonical root.
+        child = tmp_path / "long-directory-name"
+        child.mkdir()
+        alias = str(child / "..")
+        if sys.platform == "win32":
+            import ctypes
+            buf = ctypes.create_unicode_buffer(32768)
+            size = ctypes.windll.kernel32.GetShortPathNameW(str(child), buf, len(buf))
+            if 0 < size < len(buf) and buf.value != str(child):
+                alias = buf.value
+        monkeypatch.setattr(tempfile, "tempdir", alias)
     from sap_business_agents_platform.work_assistant import Assistant
     from tests.test_work_assistant_continuity import state
     from tests.test_work_assistant_flow import ask, finish
@@ -176,6 +190,7 @@ def test_workbuddy_verified_multimodal_and_private_resume(tmp_path,monkeypatch):
         assert clients[0].options.cwd == clients[1].options.cwd
         images=[picture(610000),picture(600000)]
         third=await finish(app,ask("images","r3",screenshots=images))
+        assert third["status"] == "completed" and len(clients) == 3, third.get("error")
         assert third.get("imageStatus")=="included" and not third["continuedSession"] and not clients[2].options.resume
         assert "base64" not in str(third)
         packet=await anext(clients[2].prompt)

@@ -42,7 +42,10 @@ def binding_key(binding):
 @contextmanager
 def native_context():
     # Even SDK-created files are identity-local. The portable project copy is controller-owned.
-    with tempfile.TemporaryDirectory(prefix="sapba-work-native-") as directory:
+    # TEMP can be an 8.3 alias on Windows. Resolve the parent *before*
+    # creation, so the worker can still reject redirected attachment roots.
+    parent = Path(tempfile.gettempdir()).resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="sapba-work-native-", dir=parent) as directory:
         token = _native.set({"cwd": Path(directory), "key": None})
         try:
             yield
